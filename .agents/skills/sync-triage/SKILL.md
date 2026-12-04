@@ -192,6 +192,7 @@ x2y.py，Y 滞后一个上游版本）。
 
 - **pin 区间列举**：基准 = superproject HEAD 的 gitlink（上轮同步点），新侧 = submodule HEAD（本轮 checkout 的 ref），区间精确到 commit。导出区间内逐卷新 commit 列表（含 body）至 `.triage/upstream_context.txt`；origin/master 领先本轮同步点时附注（属下轮内容）。
 - **块级预注**：`★ commit <sha>: <subject>` 插入审查材料块尾（prepare_review 解析时跳过），标出块的引入 commit（块文本在区间 commit 的 diff 纯文本中整段逐字命中，时间序；短块要求双侧命中同一 commit，整句逐字巧合概率可忽略故无需统计门槛）。2+ 个 = 振荡链（旧文命中首改、新文命中末改）/多区域段落块/聚合块拆分波次。`未定位` = 无逐字命中（1 字块、ruby 隔断、规则交叠等）——宁可空缺不错指。body 在 `upstream_context.txt` 区间列表查。
+- **历史重写区间**：上游重写历史会使旧 pin 不再是新 HEAD 祖先，默认门禁必须保留。先在新 HEAD 历史中按 author/committer 时间与 subject 定位旧 pin 的唯一等价 commit，再运行 `uv run python scripts/sync/upstream_context.py --context-base <COMMIT>`（在途重跑同样用此单步命令）。脚本强制候选是新 HEAD 祖先、与真实旧 pin 的 EPUB 文本（xhtml/opf/ncx）零差异，只允许图片等非文本差异，并在 `upstream_context.txt` 记录映射与差异数；实际 X/Y diff 始终仍取真实 pin。映射不唯一或存在文本差异时中止报用户，不绕过门禁、不伪造归属。
 
 提交记录是上游的**自报证据，不免检**。使用分四层：
 

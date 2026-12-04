@@ -15,7 +15,9 @@
   commit 归属——块文本在区间内逐 commit 的 diff 纯文本中整段逐字命中，
   标出引入 commit（短 sha + subject，时间序；2+ 个 = 振荡链/多区域块/拆分波次）。
 --fetch：先 git fetch（起新轮时 run_all 带入）；在途重跑不带，离线幂等。
-用法: uv run python scripts/sync/upstream_context.py [--fetch]
+用法: uv run python scripts/sync/upstream_context.py [--fetch] [--context-base COMMIT]
+`--context-base` 仅用于上游历史重写：候选须为新 HEAD 祖先，且与真实旧 pin
+的 EPUB 文本（xhtml/opf/ncx）零差异；实际 X/Y diff 始终仍用真实 pin。
 """
 
 import os
@@ -26,6 +28,7 @@ from typing import NamedTuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from lib_triage import (
     STATE_DIR,
+    TEXT_EXT,
     X_PREFIX,
     git,
     gitx,
@@ -184,10 +187,40 @@ def annotate(path: str, commits: list[CommitDiff]) -> int:
     return n_commit
 
 
+def rewritten_context_base(base: str, head: str, candidate: str) -> tuple[str, int]:
+    """校验历史重写后的上下文基线：是 head 祖先，且 EPUB 文本与旧 pin 一致。
+
+    返回（候选 commit 全 sha, 两基线间的非文本改动数）。实际 X/Y diff 仍使用
+    旧 pin；这里只允许改变 commit 记录与块归属的检索起点。
+    """
+    resolved = gitx("rev-parse", f"{candidate}^{{commit}}").decode().strip()
+    merge_base = gitx("merge-base", resolved, head).decode().strip()
+    if merge_base != resolved:
+        raise RuntimeError("上下文基线不是新 HEAD 的祖先")
+    paths = [
+        p
+        for p in gitx("diff", "--name-only", "-z", base, resolved, "--", X_PREFIX)
+        .decode("utf-8")
+        .split("\0")
+        if p
+    ]
+    text_paths = [p for p in paths if os.path.splitext(p)[1] in TEXT_EXT]
+    if text_paths:
+        raise RuntimeError(
+            "上下文基线与旧 pin 存在 EPUB 文本差异：\n" + "\n".join(text_paths[:20])
+        )
+    return resolved, len(paths)
+
+
 def main() -> int:
     parser = triage_parser(__doc__)
     parser.add_argument(
         "--fetch", action="store_true", help="先 git fetch index-X（起新轮时用）"
+    )
+    parser.add_argument(
+        "--context-base",
+        metavar="COMMIT",
+        help="历史重写时指定旧 pin 的等价上下文基线（须为 HEAD 祖先且 EPUB 文本一致）",
     )
     args = parser.parse_args()
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -206,18 +239,39 @@ def main() -> int:
         merge_base = gitx("merge-base", base, head).decode().strip()
     except RuntimeError:
         merge_base = ""
+    context_base = base
+    rewrite_note = ""
     if merge_base != base:
-        print(
-            "错误：仅支持 pin 为新 HEAD 祖先的正向区间；"
-            f"拒绝反向/分叉区间 {base[:8]}..{head[:8]}"
+        if not args.context_base:
+            print(
+                "错误：仅支持 pin 为新 HEAD 祖先的正向区间；"
+                f"拒绝反向/分叉区间 {base[:8]}..{head[:8]}；"
+                "历史重写可用 --context-base 指定经校验的等价基线"
+            )
+            return 2
+        try:
+            context_base, n_nontext = rewritten_context_base(
+                base, head, args.context_base
+            )
+        except RuntimeError as e:
+            print(f"错误：--context-base 校验失败：{e}")
+            return 2
+        rewrite_note = (
+            f"# 上游历史重写：旧 pin {base[:8]} 的上下文等价基线为 "
+            f"{context_base[:8]}；两基线 EPUB 文本一致，仅 {n_nontext} 个非文本差异，"
+            "commit 区间从等价基线起算。"
         )
+        print(rewrite_note)
+    elif args.context_base:
+        print("错误：pin 已是新 HEAD 祖先，无须 --context-base")
         return 2
 
     vols = changed_vols()
     commits = {
-        v: [(s, commit_brief(s)) for s in vol_commits(base, head, v)] for v in vols
+        v: [(s, commit_brief(s)) for s in vol_commits(context_base, head, v)]
+        for v in vols
     }
-    policies = policy_changes(base, head)
+    policies = policy_changes(context_base, head)
     master = gitx("rev-parse", "origin/master").decode().strip()
     ahead = gitx("rev-list", "--count", f"{head}..{master}").decode().strip()
 
@@ -226,6 +280,10 @@ def main() -> int:
         f"# 上游上下文（index-X pin 区间 {base[:8]}..{head[:8]}"
         + (f"，tag {max(tags)}" if tags else "")
         + "）",
+    ]
+    if rewrite_note:
+        w.append(rewrite_note)
+    w += [
         "# 提交记录是上游自报证据，不免检：机械比对已做，",
         "# 「引文→改动」的语义支持关系仍需审查者逐条判断。",
     ]
@@ -255,7 +313,8 @@ def main() -> int:
     )
 
     n_commit = annotate(
-        os.path.join(STATE_DIR, "review_changes.txt"), commit_corpus(base, head)
+        os.path.join(STATE_DIR, "review_changes.txt"),
+        commit_corpus(context_base, head),
     )
     print(f"review_changes.txt: {n_commit} 块归属上游 commit（★ 预注）")
     return 0

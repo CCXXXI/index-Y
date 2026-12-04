@@ -387,6 +387,73 @@ def test_upstream_rejects_non_forward_ranges(
     assert not (tmp_path / ".triage" / "upstream_context.txt").exists()
 
 
+def test_upstream_rewritten_context_base_accepts_nontext_only_differences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, head, candidate = "b" * 40, "a" * 40, "d" * 40
+
+    def fake_gitx(*args: str) -> bytes:
+        if args[0] == "rev-parse":
+            assert args[1] == f"{candidate}^{{commit}}"
+            return f"{candidate}\n".encode()
+        if args[0] == "merge-base":
+            assert args[1:] == (candidate, head)
+            return f"{candidate}\n".encode()
+        if args[0] == "diff":
+            assert args[1:] == (
+                "--name-only",
+                "-z",
+                base,
+                candidate,
+                "--",
+                "EPUB",
+            )
+            return "EPUB/卷/a.jpg\0EPUB/卷/b.png\0".encode()
+        raise AssertionError(f"unexpected gitx call: {args}")
+
+    monkeypatch.setattr(uc, "gitx", fake_gitx)
+
+    assert uc.rewritten_context_base(base, head, candidate) == (candidate, 2)
+
+
+def test_upstream_rewritten_context_base_rejects_text_differences(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base, head, candidate = "b" * 40, "a" * 40, "d" * 40
+
+    def fake_gitx(*args: str) -> bytes:
+        if args[0] == "rev-parse":
+            return f"{candidate}\n".encode()
+        if args[0] == "merge-base":
+            return f"{candidate}\n".encode()
+        if args[0] == "diff":
+            return "EPUB/卷/a.jpg\0EPUB/卷/nav.xhtml\0".encode()
+        raise AssertionError(f"unexpected gitx call: {args}")
+
+    monkeypatch.setattr(uc, "gitx", fake_gitx)
+
+    with pytest.raises(RuntimeError, match="(?s)EPUB 文本差异.*nav.xhtml"):
+        uc.rewritten_context_base(base, head, candidate)
+
+
+def test_upstream_rewritten_context_base_rejects_nonancestor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidate = "d" * 40
+    monkeypatch.setattr(
+        uc,
+        "gitx",
+        lambda *args: (
+            f"{candidate}\n".encode()
+            if args[0] == "rev-parse"
+            else b"not-the-candidate\n"
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="不是新 HEAD 的祖先"):
+        uc.rewritten_context_base("b" * 40, "a" * 40, candidate)
+
+
 def test_review_prompts_use_portable_repository_paths() -> None:
     for prompt in (pr.PROMPT, pr.PROMPT_ALIGNED):
         assert "C:\\Users\\" not in prompt
