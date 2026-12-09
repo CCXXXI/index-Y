@@ -11,7 +11,7 @@
   每页一行前缀〔p-NNN〕）；index-jp 缺卷时列出并警告（报用户补充原文）
 - review_chunks/task_NN.json：每任务约 50 块（同形态簇整簇不拆分装箱）；
   逐块挂载 jp_loc（bw_aligned pass 卷行号直读，定位失败块走关键词检索）
-- review_prompts/task_NN.md：可直接粘贴给 delegate_task 的完整提示词
+- review_prompts/task_NN.md：供 delegate_task 按绝对路径引用的完整提示词
 
 --pending：审查在途时消费 verdicts/ 已完成块 id，只对未审块重新切块
 （任务编号续排、已完成任务档案保留），用于审查策略调整。
@@ -673,7 +673,7 @@ def main() -> int:
     )
     print(
         f"\n提示词已写入 {os.path.relpath(prompt_dir, root)}/"
-        "（delegate_task 每任务粘贴一份）"
+        "（delegate_task 每任务按绝对路径引用一份）"
     )
     frag_top(review)
     return 0
