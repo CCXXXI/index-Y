@@ -13,11 +13,11 @@
 - `scripts/rule_jp_audit.py`：规则日文依据全量核查——生效规则×命中点采样×当前 index-jp 原文的核查单元生成（`units`）与 LLM 判定机械复核（`verify`）。
 - `scripts/tag.py`：发新版本（打 tag 触发 release 编译 epub）。
 - `.agents/skills/`：任务流程 project skills（`hermes skills trust <仓库路径>` 后按需加载）。
-- `../index-jp`（同级目录，如存在）：私有日文原文仓库，校对审查时读取对照，其结构与约定见该仓库 AGENTS.md（读取该目录时自动注入）。可在 `rules/` 注释中摘抄原文片段作为规则依据，但不得将其内容批量导入本仓库。无原文豁免卷清单的唯一权威是其 `no_original.txt`（prepare_review 消费）。
+- `../index-jp`（同级目录，如存在）：私有日文原文仓库。需要对照日文时先显式读取 `../index-jp/AGENTS.md`；无原文豁免卷以 `../index-jp/no_original.txt` 为唯一权威。可在 `rules/` 注释中摘抄原文片段作为规则依据，不得将其内容批量导入本仓库。
 
 不变式：**X（`index-X/EPUB`）是上游逐字镜像，Y（`EPUB/`）是 `x2y(X, rules)` 净化产物。**
 
-灾难恢复：上游仓库消失时，本地 submodule `.git` 持有全部已 fetch 对象（每轮 fetch master+tags，全历史在本地）——新建远端 push 即可恢复，无需前置备份设施。
+灾难恢复：先核验所需历史 pin 的对象完整性和持久引用可达性。仅在本地存在或仅靠 reflog 可达的对象不能视为可靠备份。
 
 ## 脚本开发
 

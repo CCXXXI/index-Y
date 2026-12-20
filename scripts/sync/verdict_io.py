@@ -77,7 +77,7 @@ def validate_evidence(
             if not any(part in text for _vol, text in available):
                 errors.append(
                     f"id {block_id}: jp 引用不在涉及卷 {vols} 原文中"
-                    f"（疑似编造）: {part[:60]}"
+                    f"（待核实）: {part[:60]}"
                 )
     if errors:
         raise VerdictError("\n".join(errors))

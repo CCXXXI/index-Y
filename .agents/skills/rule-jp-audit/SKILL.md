@@ -5,15 +5,15 @@ description: "Use when 规则日文依据核查：index-jp 资源更新后，全
 
 # 规则日文依据核查
 
-index-jp 资源多次更新（BW 替换、逐卷修正）后，部分规则的注释引文与判定前提基于旧版原文。对**全部生效规则**（旧串在 X 语料有命中；失活规则自动排除）回当前 index-jp 逐条核查。
+先读 `../index-jp/AGENTS.md`。对**全部生效规则**逐条核查，不按资源更新范围或有无日文注释过滤。生效与 `scripts/active_rules.py` 同义：从完整管道移除该规则会改变至少一个文件的终态。规则全覆盖，命中行采样。
 
 ## 流程
 
-1. **生成单元**：`uv run python scripts/rule_jp_audit.py units --out <工作目录>`——每规则采样 ≤3 命中行（优先对齐卷/正文 xhtml/卷间分散），对齐卷（bw_aligned pass，69/81）经 `jp_align.jp_at` 行号直读当前日文行；注释「」引文对当前全语料逐字核验（剥 rt + rt 内联双变体）。输出 units.json + 每 60 条一批的 batch_NN.json。
-2. **子代理判定**：一批一子代理（delegate_task 全并行），子代理只 read_file 批次文件判定，output_schema 强制 `{verdicts:[{id,verdict,reason,jp_evidence}]}`。verdict：ok / wrong / stale_evidence / uncertain。**单元 1.9MB 不能抄进调用**——写文件让子代理读（防 context 塌缩事故，同 agent-proofread 教训）。
-3. **机械复核**：`uv run python scripts/rule_jp_audit.py verify verdicts.json --units <units.json>`——覆盖度对账 + wrong/stale 的 jp_evidence 逐字验证（防编造）。合并子代理产出从 state.db `async_delegations.result_json` 提取（live transcript 会截断）。
-4. **主代理终判**：wrong/uncertain 逐条回原文（X 全命中行 + 对齐 jp ±4 行 + 必要时 `git grep <旧引文> 82b9c4f^` 旧版归因）；stale 刷新注释引文（规则不动）。
-5. **落地**：rules/ 改动后重跑 `scripts/sync/x2y.py`，git diff 应为纯行内替换（+N/−N 相等），按改动点数对账；rules/ 与 EPUB/ 同一 commit。
+1. **生成单元**：`uv run python scripts/rule_jp_audit.py units --out <本轮独立工作目录>`。以 `units.json` 的唯一 id 为清单，核对 `batch_NN.json` 合并后无重漏。优先采样对齐卷、正文和不同卷，实际批次和采样覆盖以脚本输出为准。未登记豁免的缺卷须先报用户补充或确认，不用旧批次代替。
+2. **判定**：每批一个任务，按当前并发和额度分波。给子代理批次文件绝对路径，不抄全文；只读判定，核对实际 `output_schema` 要求 `verdicts` 数组及每项的 `id,verdict,reason,jp_evidence`。verdict 取 `ok / wrong / stale_evidence / uncertain`。日文依据只能逐字引用本单元提供的 JP 行；需查原文但证据不足时判 `uncertain`。
+3. **机械复核**：取本轮完整产出按批核对 id，合并后运行 `uv run python scripts/rule_jp_audit.py verify verdicts.json --units <units.json>`。核对规则覆盖，逐字检查引文；`wrong` 和 `stale_evidence` 必须有依据。未匹配先回源，不凭引文存在判定归属或结论。
+4. **主代理终判**：逐条复核非 `ok`，抽查 `ok`。对可疑规则查所有相关命中、前置规则和日文上下文；需要旧版归因时按对应卷的更新记录定位版本。仅引文过时且前提仍成立时只刷新注释。
+5. **落地**：改规则后重跑 `uv run python scripts/sync/x2y.py`，按预期改动位置核对 diff，`rules/` 与 `EPUB/` 同一 commit。分别报告已判规则数/生效规则数、采样行数/命中行数及未决项，不把采样当作命中点穷尽。
 
 ## 判定口径
 
@@ -25,6 +25,6 @@ index-jp 资源多次更新（BW 替换、逐卷修正）后，部分规则的�
 ## 经验
 
 - 引文核验的弱匹配（剥汉字前缀落假名锚点）会把真变化洗白（魔術師→奇術師 也能靠尾部「は終焉を与える」假通过）——quoted 引文只许严格逐字 + 括号/ruby 表示差异变体；注释混排提及词（bare）另列覆盖度，不作判据。
-- 子代理的判定依据文档路径：index-X 是 **index-Y 的 submodule**（`index-Y/index-X/docs/...`），不是 `../index-X` 同级目录——写错路径子代理会报「仓库不存在」空转。
-- 豁免卷（index-jp `no_original.txt`）命中点标 no_original，按注释与中文侧依据判定，拿不准 uncertain 交主代理。
-- 判定要求子代理只引用单元提供的 jp 行（verify 会逐字卡），禁止凭记忆引外部文本。
+- 术语依据见 `index-X/docs/translation-spec.md` 和 `index-X/docs/translation-name-rulings.md`。
+- `line` 是规则应用前文本的起始行，同一文件同一规则同一起始行只计一次。`x_text` 为 X 原文，前置规则改过的行另列 `input_text`，以此核对触发条件。行结构变化无法对应时 `x_text` 留空，回源定位，不猜同行。
+- `search_needed` 需检索原文；`metadata` 先确认是否有原文对应。只有 `../index-jp/no_original.txt` 内确实缺原文的卷才标 `no_original`，按注释与中文侧依据核实。

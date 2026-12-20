@@ -7,8 +7,8 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 该段只列 CN 并标注兜底。非 pass 卷维持旧形态（goal 直指 xhtml 行区间，locator 核对）。
 
 输出每块的「文件 + 校对主区间 + 字符数」与可直接粘贴的 delegate_task goal 行，
-末尾再印出全部块共用的 context 短指令与 output_schema——goal/context/output_schema
-三样均以本脚本输出为准直接复制，主代理不得凭记忆抄写模板（长重复 JSON 抄写会塌缩）。
+末尾印出全部块共用的 context 短指令与 output_schema。分派参数直接取本脚本输出，
+按本轮计划和可用额度分波派发。
 切块规则：
 - 只含正文文件（按文件名排序，内容序即顺序）；作品级包装页（Cover/Back_cover/
   Illustrations/Information/Introduction/Note/Special 等无内容序后缀）跳过；
@@ -242,10 +242,16 @@ def main() -> int:
         else:
             goal = "；".join(
                 f"{p.path} 第 {p.start}-{p.end} 行"
-                + ("" if p.whole else "（前后各约 10 行为重叠上下文，发现只报主区间）")
+                + (
+                    ""
+                    if p.whole
+                    else f"（前后各约 {args.overlap} 行为重叠上下文，发现只报主区间）"
+                )
                 for p in c.parts
             )
-            print(f"     goal: 校对通读 {goal}（约 {c.chars // 1000} 千字符）")
+            print(
+                f"     goal: 校对通读 chunk-{i:02d}：{goal}（约 {c.chars // 1000} 千字符）"
+            )
 
     # 全部块共用的分派参数：context 短指令（子 agent 自载模板）+ output_schema。
     # schema 单一来源是模板【output_schema】节，此处提取后原样转印。
@@ -275,7 +281,7 @@ def main() -> int:
         f'（先 skill_view(name="agent-proofread", file_path="templates/chapter-agent-prompt.md") 加载）：'
         f"模板中 {{{{VOL_PREFIX}}}} 替换为 {vol_prefix}。"
         + how
-        + "final answer 严格输出模板【产出】节规定的 JSON，不要多余文字。不修改任何文件。"
+        + "final answer 只输出模板【产出】规定的 JSON。仅可在 scratch 创建本任务的定位清单，仓库只读。"
     )
     print("\noutput_schema（全部块共用，逐字复制进每个 task）:")
     print(schema)

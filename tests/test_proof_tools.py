@@ -142,7 +142,7 @@ def findings_fixture(
     ],
     ids=["alternation", "lookaround", "cross-line"],
 )
-def test_rule_scan_uses_safe_prefilter_and_full_text_matches(
+def test_rule_scan_uses_full_text_matches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old: str, text: str
 ):
     audit = load_rule_audit(monkeypatch)
@@ -151,14 +151,169 @@ def test_rule_scan_uses_safe_prefilter_and_full_text_matches(
     source.parent.mkdir(parents=True)
     source.write_text(text, encoding="utf-8")
     monkeypatch.setattr(audit, "X_DIR", x_dir)
-    rule: dict = {"old": old, "section": VOL}
+    rule: dict = {"old": old, "new": "替换", "section": VOL}
 
     audit.scan_hits([rule])
 
-    assert rule["core"] == ""
     assert [(h["rel"], h["line"], h["text"]) for h in rule["hit_list"]] == [
         ("OEBPS/Text/S1_01-01.xhtml", 1, text.splitlines()[0])
     ]
+
+
+def test_audit_units_follow_pipeline_instead_of_raw_x(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+):
+    audit = load_rule_audit(monkeypatch)
+    monkeypatch.setattr(audit, "X_DIR", tmp_path / "X")
+    monkeypatch.setattr(audit, "JP_ROOT", tmp_path / "jp")
+    source = audit.X_DIR / VOL / "OEBPS/Text/S1_01-01.xhtml"
+    source.parent.mkdir(parents=True)
+    source.write_text("通讯录\n自称是风\n甲\n甲甲\n甲\n甲\n", encoding="utf-8")
+    page = audit.JP_ROOT / VOL / "text/p001.xhtml"
+    page.parent.mkdir(parents=True)
+    page.write_text("<p>原文です</p>", encoding="utf-8")
+    rules = [
+        {"section": section, "lineno": n, "old": old, "new": new, "note": ""}
+        for section, n, old, new in [
+            ("*", 17, "通讯", "通信"),
+            ("*", 54, "通信录", "通讯录"),
+            ("*", 75, "自称风", "自称「风」"),
+            ("*", 76, "自称是风", "已被分卷消耗"),
+            ("*", 77, "甲", "乙"),
+            (VOL, 2, "自称是", "自称"),
+        ]
+    ]
+    monkeypatch.setattr(audit, "load_rule_records", lambda: rules)
+    out = tmp_path / "out"
+    audit.cmd_units(out)
+
+    units = json.loads((out / "units.json").read_text(encoding="utf-8"))
+    assert [u["id"] for u in units] == [
+        "_common:54",
+        "_common:75",
+        "_common:77",
+        "S1_01:2",
+    ]
+    sample = units[0]["samples"][0]
+    assert (sample["line"], sample["x_text"], sample["input_text"]) == (
+        1,
+        "通讯录",
+        "通信录",
+    )
+    assert units[1]["samples"][0]["input_text"] == "自称风"
+    assert units[2]["hits_total"] == 4
+    assert [s["line"] for s in units[2]["samples"]] == [3, 4, 5]
+    assert "sampled_lines=6/7" in capsys.readouterr().out
+
+
+def test_audit_rejects_missing_original_until_listed_even_with_stale_alignment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    audit = load_rule_audit(monkeypatch)
+    monkeypatch.setattr(audit, "X_DIR", tmp_path / "X")
+    monkeypatch.setattr(audit, "JP_ROOT", tmp_path / "jp")
+    source = audit.X_DIR / VOL / "OEBPS/Text/S1_01-01.xhtml"
+    source.parent.mkdir(parents=True)
+    source.write_text("<p>甲</p>", encoding="utf-8")
+    aligned = audit.JP_ROOT / ".cache/bw_aligned/S1_01"
+    aligned.mkdir(parents=True)
+    (aligned.parent / "manifest.json").write_text(
+        '{"S1_01":{"status":"pass"}}', encoding="utf-8"
+    )
+    (aligned / source.name).write_text("<p>旧原文</p>", encoding="utf-8")
+    rule = {"section": VOL, "lineno": 2, "old": "甲", "new": "乙", "note": ""}
+    monkeypatch.setattr(audit, "load_rule_records", lambda: [rule])
+    out = tmp_path / "out"
+    with pytest.raises(SystemExit, match=VOL):
+        audit.cmd_units(out)
+    assert not out.exists()
+
+    (audit.JP_ROOT / "no_original.txt").write_text(
+        "# 清单\nS1_01  # 已确认\n", encoding="utf-8-sig"
+    )
+    audit.cmd_units(out)
+    sample = json.loads((out / "units.json").read_text(encoding="utf-8"))[0]["samples"][
+        0
+    ]
+    assert sample["status"] == "no_original"
+    assert "jp" not in sample
+    verdicts = tmp_path / "verdicts.json"
+    verdicts.write_text(
+        json.dumps([{"id": "S1_01:2", "verdict": "wrong", "jp_evidence": "旧原文"}]),
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit):
+        audit.cmd_verify(out / "units.json", verdicts)
+
+
+def test_audit_verify_accepts_evidence_from_the_supplied_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    audit = load_rule_audit(monkeypatch)
+    units, verdicts = tmp_path / "units.json", tmp_path / "verdicts.json"
+    sample = {"vol": "S1_01", "jp": [{"L": 8, "text": "これは原文です"}]}
+    units.write_text(
+        json.dumps([{"id": "S1_01:2", "samples": [sample]}]), encoding="utf-8"
+    )
+    verdicts.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "S1_01:2",
+                    "verdict": "wrong",
+                    "jp_evidence": "原文 です",
+                    "reason": "样本内引文",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit.cmd_verify(units, verdicts)
+
+
+def test_audit_missing_chapter_alignment_is_not_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    audit = load_rule_audit(monkeypatch)
+    hit = {"vol": VOL, "rel": "OEBPS/Text/S1_01-01.xhtml", "line": 1, "x_text": "甲"}
+    result = audit.jp_for_hit(hit, {"S1_01": tmp_path}, set())
+    assert result == {"status": "search_needed"}
+
+
+def test_audit_matches_only_changed_branches_and_handles_shifted_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    audit = load_rule_audit(monkeypatch)
+    monkeypatch.setattr(audit, "X_DIR", tmp_path / "X")
+    source = audit.X_DIR / VOL / "OEBPS/Text/S1_01-01.xhtml"
+    source.parent.mkdir(parents=True)
+    source.write_text("多余行\n排名第一\n排占第二\n", encoding="utf-8")
+    rules: list[dict] = [
+        {"section": VOL, "old": r"多余行\n", "new": ""},
+        {"section": "*", "old": r"排(名)第一|排占第二", "new": r"排\1第一"},
+    ]
+    audit.scan_hits(rules)
+    [hit] = rules[1]["hit_list"]
+    assert hit["line"] == 2
+    assert audit.sample_text(hit) == {"x_text": None, "input_text": "排占第二"}
+    assert (
+        audit.jp_for_hit(hit, {"S1_01": tmp_path}, set())["status"] == "search_needed"
+    )
+
+
+def test_audit_verify_rejects_duplicate_unit_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    audit = load_rule_audit(monkeypatch)
+    monkeypatch.setattr(audit, "JP_ROOT", tmp_path / "jp")
+    units = tmp_path / "units.json"
+    units.write_text(
+        json.dumps([{"id": "S1_01:2", "samples": []}] * 2), encoding="utf-8"
+    )
+    verdicts = tmp_path / "verdicts.json"
+    verdicts.write_text('[{"id":"S1_01:2","verdict":"ok"}]', encoding="utf-8")
+    with pytest.raises(SystemExit):
+        audit.cmd_verify(units, verdicts)
 
 
 @pytest.mark.parametrize(
@@ -595,7 +750,12 @@ def test_plan_chunks_does_not_grow_target_to_limit_chunk_count(
 
     assert module.main() == 0
 
-    assert "-> 12 块（目标 2 字符/块" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "-> 12 块（目标 2 字符/块" in output
+    assert "不修改任何文件" not in output
+    assert "scratch" in output
+    schema = json.loads(output.splitlines()[-1])
+    assert "jp_evidence" in schema["properties"]["findings"]["items"]["required"]
 
 
 def test_plan_chunks_has_no_chunk_count_cap(

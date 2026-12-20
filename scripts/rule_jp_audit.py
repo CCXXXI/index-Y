@@ -1,20 +1,19 @@
 """规则日文依据核查：全部生效规则 × 当前 index-jp 原文。
 
-背景：index-jp 日文资源历经多次更新（如 82b9c4f 旧约 13 卷 BW 替换），部分规则的
-注释引文或判定前提基于旧版原文。本脚本生成「规则 × 命中点采样 × 当前原文」核查单元，
-供批量 LLM 判定；判定结果经 verify 子命令机械复核（引文逐字验证）后人工分诊。
+本脚本生成「规则 × 命中点采样 × 当前原文」核查单元，
+供批量 LLM 判定；verify 按本轮单元清单核对覆盖与样本内引文，随后人工分诊。
 
 用法：
     uv run python scripts/rule_jp_audit.py units          # 生成单元 + 批次文件
     uv run python scripts/rule_jp_audit.py verify 判定.json  # 机械复核 LLM 判定
 
 单元口径：
-- 生效 ≈ 规则 old（正则）在适用卷 X 文本（.xhtml/.opf/.ncx）有命中（近似口径，
-  比 active_rules.py 的「移除后终态改变」略宽；失活规则即无命中规则自动排除）。
+- 生效同 active_rules：从有序管道中移除该规则会改变至少一个文件的终态。
+  在这些文件中按规则应用前文本统计实际改写的起始行，同一行多次命中只计一次。
 - 每条规则采样 ≤3 个命中行：优先有行号对齐（bw_aligned pass）的卷、优先正文
   xhtml、卷间尽量分散；命中总数与命中卷清单一并给出。
 - jp 定位：对齐卷经 jp_align.jp_at 行号直读（±1 行上下文）；包装页/元数据文件
-  无对应单元（metadata）；非对齐卷标 search_needed；无原文豁免卷标 no_original。
+  无对应单元（metadata）；无法直读标 search_needed；仅清单内缺卷标 no_original。
 - 引文核查：注释中「」引文（含假名）与裸日文片段，对当前语料逐字核验；语料归
   一化剥 rt/去标签/归并空白（proofreading_locate 姿势），另建 rt 内联变体覆盖
   注音引文；引文先原样试，再试「（x）→x」与「去括号段」变体（旧资源括号读音 vs
@@ -30,12 +29,12 @@ from pathlib import Path
 
 import jp_align
 import regex as re
+from active_rules import TEXT_EXT, active_inputs, changed_matches, volume_rules
 from sync.x2y import load_rule_records
 
 ROOT = Path(__file__).parent.parent
 X_DIR = ROOT / "index-X" / "EPUB"
 JP_ROOT = ROOT.parent / "index-jp"
-TEXT_EXT = (".xhtml", ".opf", ".ncx")
 SAMPLE_PER_RULE = 3
 BATCH_SIZE = 60
 X_LINE_CAP = 400  # 命中行截断（围绕命中点开窗）
@@ -46,7 +45,6 @@ SPLICE = re.compile(r"…|\.\.\.|・・・")
 SEG_SPLIT = re.compile(r"[\s，。；：、（）()「」『』【】《》〈〉!?！？…—/=~・|]+")
 JP_RUN = re.compile(r"[一-龥々〆ヵヶぁ-んァ-ヶーゝゞヽヾ]+")
 GLOSS = re.compile(r"（[^）]*）")
-META_CHAR = re.compile(r"[.\[\](){}^$*+?|\\]")
 
 
 # ---------- 语料 ----------
@@ -68,7 +66,7 @@ def build_jp_blobs() -> tuple[str, str]:
         if not d.is_dir() or not jp_align.vol_code(d.name):
             continue
         for f in sorted(d.rglob("*")):
-            if f.suffix in TEXT_EXT:
+            if f.suffix in (".xhtml", ".html", ".opf", ".ncx") and f.is_file():
                 raw = f.read_text(encoding="utf-8", errors="replace")
                 no_rt.append(strip_jp(raw))
                 rt.append(strip_jp(raw, keep_rt=True))
@@ -78,37 +76,29 @@ def build_jp_blobs() -> tuple[str, str]:
 # ---------- 规则命中扫描 ----------
 
 
-def literal_core(pat: str) -> str:
-    """可证明必选的预筛 literal；含任何正则语法时保守放弃预筛。"""
-    return "" if META_CHAR.search(pat) else pat
-
-
 def scan_hits(rules: list[dict]) -> None:
-    """就地填 rule['hit_list'] = [{vol, rel, line, text}]。"""
+    """逐文件判定生效；区分 X 原文与实际触发替换的中间文本。"""
     vols = sorted(p.name for p in X_DIR.iterdir() if p.is_dir())
     for r in rules:
-        r["rx"] = re.compile(r["old"])
-        r["core"] = literal_core(r["old"])
         r["hit_list"] = []
     for vol in vols:
-        vol_rules = [r for r in rules if r["section"] in (vol, "*")]
-        files = sorted(p for p in (X_DIR / vol).rglob("*") if p.suffix in TEXT_EXT)
+        seq = volume_rules(vol, rules)
+        files = sorted(
+            p for p in (X_DIR / vol).rglob("*") if p.is_file() and p.suffix in TEXT_EXT
+        )
         for p in files:
-            text = p.read_text(encoding="utf-8")
-            cand = [r for r in vol_rules if not r["core"] or r["core"] in text]
-            if not cand:
-                continue
+            original = p.read_text(encoding="utf-8")
+            x_lines = original.split("\n")
             rel = p.relative_to(X_DIR / vol).as_posix()
-            lines = text.splitlines()
-            line_starts = [0]
-            for line in text.splitlines(keepends=True):
-                line_starts.append(line_starts[-1] + len(line))
-            for r in cand:
+            for i, pre in active_inputs(original, seq):
+                r = seq[i]
+                lines = pre.split("\n")
+                line_starts = [0]
+                for line in lines[:-1]:
+                    line_starts.append(line_starts[-1] + len(line) + 1)
                 seen_lines = set()
-                for m in r["rx"].finditer(text):
+                for m in changed_matches(r, pre):
                     line_index = bisect_right(line_starts, m.start()) - 1
-                    if not 0 <= line_index < len(lines):
-                        continue
                     lineno = line_index + 1
                     if lineno in seen_lines:
                         continue
@@ -120,6 +110,9 @@ def scan_hits(rules: list[dict]) -> None:
                             "line": lineno,
                             "pos": m.start() - line_starts[line_index],
                             "text": lines[line_index],
+                            "x_text": x_lines[line_index]
+                            if len(x_lines) == len(lines)
+                            else None,
                         }
                     )
 
@@ -152,9 +145,13 @@ def sample_hits(hits: list[dict], aligned: dict[str, Path]) -> list[dict]:
     return picked
 
 
-def jp_for_hit(hit: dict, aligned: dict[str, Path]) -> dict:
+def jp_for_hit(hit: dict, aligned: dict[str, Path], exempt: set[str]) -> dict:
     """命中点 → 当前日文原文（对齐卷行号直读）。"""
     code = jp_align.vol_code(hit["vol"])
+    if code in exempt:
+        return {"status": "no_original"}
+    if hit["x_text"] is None:
+        return {"status": "search_needed"}
     if code in aligned:
         unit = jp_align.unit_code(Path(hit["rel"]).name)
         if unit:
@@ -166,19 +163,24 @@ def jp_for_hit(hit: dict, aligned: dict[str, Path]) -> dict:
                     if m:
                         jp_lines.append({"L": int(m.group(1)), "text": m.group(2)})
                 return {"status": "aligned", "jp": jp_lines}
+            return {"status": "search_needed"}
         return {"status": "metadata"}  # 包装页/元数据无对应 jp 单元
-    jp_dirs = [
-        d for d in JP_ROOT.iterdir() if d.is_dir() and jp_align.vol_code(d.name) == code
-    ]
-    return {"status": "search_needed"} if jp_dirs else {"status": "no_original"}
+    return {"status": "search_needed"}
 
 
-def cap_x_text(hit: dict) -> str:
-    t = hit["text"]
+def cap_text(t: str, pos: int) -> str:
     if len(t) <= X_LINE_CAP:
         return t
-    s = max(0, hit["pos"] - X_LINE_CAP // 2)
+    s = max(0, min(pos - X_LINE_CAP // 2, len(t) - X_LINE_CAP))
     return f"…{t[s : s + X_LINE_CAP]}…"
+
+
+def sample_text(hit: dict) -> dict:
+    x = hit["x_text"]
+    sample = {"x_text": cap_text(x, hit["pos"]) if x is not None else None}
+    if x != hit["text"]:
+        sample["input_text"] = cap_text(hit["text"], hit["pos"])
+    return sample
 
 
 # ---------- 注释引文核查 ----------
@@ -256,15 +258,25 @@ def check_citation(frag: str, kind: str, blob_no_rt: str, blob_rt: str) -> dict:
 
 
 def cmd_units(out_dir: Path) -> None:
+    if not JP_ROOT.is_dir():
+        sys.exit(f"缺少原文仓库：{JP_ROOT}")
     rules = load_rule_records()
     print(f"rules={len(rules)}", flush=True)
     scan_hits(rules)
     active = [r for r in rules if r["hit_list"]]
-    print(
-        f"active={len(active)} hit_lines={sum(len(r['hit_list']) for r in active)}",
-        flush=True,
+    hit_lines = sum(len(r["hit_list"]) for r in active)
+    print(f"active={len(active)} hit_lines={hit_lines}", flush=True)
+    available = set(jp_align.original_pages(JP_ROOT))
+    exempt = jp_align.exempt_vols(JP_ROOT) - available
+    volumes = {h["vol"] for r in active for h in r["hit_list"]}
+    missing = sorted(
+        v for v in volumes if jp_align.vol_code(v) not in available | exempt
     )
-    aligned = jp_align.aligned_vols(JP_ROOT)
+    if missing:
+        sys.exit("缺原文且未登记豁免，请补充或确认不可得：" + "、".join(missing))
+    aligned = {
+        v: d for v, d in jp_align.aligned_vols(JP_ROOT).items() if v in available
+    }
     print(f"aligned_vols={len(aligned)}", flush=True)
     blob_no_rt, blob_rt = build_jp_blobs()
     print(f"jp_blob={len(blob_no_rt)} chars", flush=True)
@@ -294,8 +306,8 @@ def cmd_units(out_dir: Path) -> None:
                         "vol": jp_align.vol_code(h["vol"]),
                         "file": h["rel"],
                         "line": h["line"],
-                        "x_text": cap_x_text(h),
-                        **jp_for_hit(h, aligned),
+                        **sample_text(h),
+                        **jp_for_hit(h, aligned, exempt),
                     }
                     for h in sampled
                 ],
@@ -303,6 +315,8 @@ def cmd_units(out_dir: Path) -> None:
             }
         )
 
+    if len({u["id"] for u in units}) != len(units):
+        sys.exit("核查单元 id 重复，请检查卷码和规则出处")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "units.json").write_text(
         json.dumps(units, ensure_ascii=False, indent=1), encoding="utf-8"
@@ -322,7 +336,9 @@ def cmd_units(out_dir: Path) -> None:
     for u in units:
         for s in u["samples"]:
             statuses[s["status"]] = statuses.get(s["status"], 0) + 1
-    print(f"units={len(units)} batches={len(batches)}")
+    print(
+        f"units={len(units)} batches={len(batches)} sampled_lines={sum(statuses.values())}/{hit_lines}"
+    )
     print(f"with_citations={n_cit} citation_suspect={n_cit_miss}")
     print(f"sample jp status: {statuses}")
     print(f"out: {out_dir}")
@@ -332,7 +348,10 @@ def cmd_units(out_dir: Path) -> None:
 
 
 def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
-    units = {u["id"]: u for u in json.loads(units_path.read_text(encoding="utf-8"))}
+    rows = json.loads(units_path.read_text(encoding="utf-8"))
+    units = {u["id"]: u for u in rows}
+    if len(units) != len(rows):
+        sys.exit("核查单元 id 重复，无法核验覆盖度")
     verdicts = json.loads(verdicts_path.read_text(encoding="utf-8"))
     if isinstance(verdicts, dict):
         verdicts = verdicts.get("verdicts", verdicts.get("results", []))
@@ -340,14 +359,6 @@ def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
     errors, seen = [], set()
     if not units:
         errors.append("units 为空：没有可复核的核查单元")
-    aligned = jp_align.aligned_vols(JP_ROOT)
-    corpus_cache: dict[str, str] = {}
-
-    def vol_corpus(code: str) -> str:
-        if code not in corpus_cache:
-            corpus_cache[code] = jp_align.aligned_corpus(JP_ROOT, code)
-        return corpus_cache[code]
-
     for v in verdicts:
         vid, verdict = v.get("id"), v.get("verdict")
         if vid not in units:
@@ -370,12 +381,7 @@ def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
                 for j in s.get("jp", [])
             )
             if not in_sample:
-                # 兜底：命中卷的对齐语料
-                codes = {
-                    c for c in (s["vol"] for s in u["samples"]) if c and c in aligned
-                }
-                if not any(ev_n in vol_corpus(c) for c in codes):
-                    errors.append(f"{vid}: jp_evidence 非所给原文逐字（疑似编造）")
+                errors.append(f"{vid}: jp_evidence 未匹配本单元日文，须回原文核实")
     missing = set(units) - seen
     if missing:
         errors.extend(f"未判定: {uid}" for uid in sorted(missing))

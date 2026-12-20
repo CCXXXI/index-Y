@@ -12,6 +12,7 @@
 import argparse
 import io
 import sys
+from collections.abc import Container, Iterator
 from pathlib import Path
 
 import colorama
@@ -23,10 +24,6 @@ from tqdm import tqdm
 ROOT = Path(__file__).parent.parent
 X_DIR = ROOT / "index-X" / "EPUB"
 TEXT_EXT = (".xhtml", ".opf", ".ncx")
-
-if isinstance(sys.stdout, io.TextIOWrapper):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-colorama.init()  # 包装 stdout/stderr；非 TTY（重定向到文件/管道）时自动剥离颜色码
 
 
 def pick_volume(arg: str) -> str:
@@ -111,41 +108,52 @@ def first_point(
     }
 
 
+def volume_rules(vol: str, rules: list[dict]) -> list[dict]:
+    """按 x2y.fixed 的顺序选取记录，保留各条规则的来源身份。"""
+    return [r for section in (vol, "*") for r in rules if r["section"] == section]
+
+
+def active_inputs(
+    original: str, seq: list[dict], known: Container[int] = ()
+) -> Iterator[tuple[int, str]]:
+    """返回本文件中影响终态的规则下标和应用前文本。已知生效的规则仍参与渲染。"""
+    content = original
+    pending = {}
+    for i, rule in enumerate(seq):
+        out = re.sub(rule["old"], rule["new"], content)
+        if out != content and i not in known:
+            pending[i] = content
+        content = out
+    for i, pre in pending.items():
+        without = pre
+        for rule in seq[i + 1 :]:
+            without = re.sub(rule["old"], rule["new"], without)
+        if without != content:
+            yield i, pre
+
+
+def changed_matches(rule: dict, pre: str):
+    """只计入真正改写文本的匹配，排除正则分支中的原样替换。"""
+    for match in re.finditer(rule["old"], pre):
+        if match.expand(rule["new"]) != match.group(0):
+            yield match
+
+
 def scan(vol: str, files: list[Path], seq: list[dict]) -> dict:
     """逐文件跑完整管道，返回 {seq 下标: 首次生效点}（仅生效规则）。"""
     active = {}
     for fidx, path in enumerate(tqdm(files, "scan")):
         original = path.read_text(encoding="utf-8")
-        content, pending = original, {}
-        for i, r in enumerate(seq):
-            out = re.sub(r["old"], r["new"], content)
-            if out != content and i not in active:
-                pending[i] = content  # 触发；记录应用前状态待严格判定
-            content = out
-        for i, pre in pending.items():  # 移除该规则后最终输出是否改变
-            out = pre
-            for r in seq[i + 1 :]:
-                out = re.sub(r["old"], r["new"], out)
-            if out != content:
-                match = next(
-                    m
-                    for m in re.finditer(seq[i]["old"], pre)
-                    if m.expand(seq[i]["new"]) != m.group(0)
-                )
-                active[i] = first_point(
-                    vol,
-                    fidx,
-                    path,
-                    original,
-                    pre,
-                    match,
-                    seq,
-                    i,
-                )
+        for i, pre in active_inputs(original, seq, active):
+            match = next(changed_matches(seq[i], pre))
+            active[i] = first_point(vol, fidx, path, original, pre, match, seq, i)
     return active
 
 
 def main() -> int:
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    colorama.init()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -163,9 +171,7 @@ def main() -> int:
     vol = pick_volume(args.volume)
     files = pick_files(vol, args.chapter)
     rules = load_rule_records()
-    seq = [r for r in rules if r["section"] == vol] + [
-        r for r in rules if r["section"] == "*"
-    ]
+    seq = volume_rules(vol, rules)
     active = scan(vol, files, seq)
 
     head = f"范围：index-X/EPUB/{vol}"

@@ -194,6 +194,67 @@ def test_prepare_marks_cross_volume_exemption_and_uses_all_volumes(
     assert "S1_01、S1_02" in prompt
 
 
+def test_refresh_exemptions_keeps_review_ids_tasks_and_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    triage = root / ".triage"
+    jp_root = tmp_path / "index-jp"
+    jp_root.mkdir()
+    first = review_block()
+    cross = review_block(id=1, files=[*first["files"], "【S1_02】乙/S1_02-01.xhtml"])
+    tt.write_review_changes(str(triage), [first, cross])
+    (root / "index-X/EPUB").mkdir(parents=True)
+    monkeypatch.setattr(pr, "repo_root", lambda: str(root))
+    monkeypatch.setattr(sys, "argv", ["prepare_review.py"])
+    assert pr.main() == 0
+    path = triage / "review_blocks.json"
+    assert not any(b["jp_exempt"] for b in json.loads(path.read_text(encoding="utf-8")))
+    record = {
+        "id": 0,
+        "verdict": "unlocated",
+        "cls": "semantic",
+        "jp": "",
+        "reason": "未定位",
+    }
+    verdict = triage / "verdicts/task_00.jsonl"
+    verdict.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    (triage / "sample_plan.json").write_text("{}", encoding="utf-8")
+    before = {p: p.read_bytes() for p in triage.rglob("*") if p.is_file() and p != path}
+
+    (jp_root / "no_original.txt").write_text("S1_01 # 已确认\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["prepare_review.py", "--refresh-exemptions"])
+    assert pr.main() == 0
+    blocks = json.loads(path.read_text(encoding="utf-8"))
+    assert blocks == [dict(first, jp_exempt=True), dict(cross, jp_exempt=False)]
+    assert before == {
+        p: p.read_bytes() for p in triage.rglob("*") if p.is_file() and p != path
+    }
+    verdict.write_text(json.dumps(dict(record, verdict="ok")) + "\n", encoding="utf-8")
+    assert pr.verdict_io.load_verdicts(str(triage), blocks)[0]["verdict"] == "ok"
+    (jp_root / "no_original.txt").write_text("", encoding="utf-8")
+    assert pr.main() == 0
+    with pytest.raises(pr.verdict_io.VerdictError, match="非豁免"):
+        pr.verdict_io.load_verdicts(
+            str(triage), json.loads(path.read_text(encoding="utf-8"))
+        )
+
+
+def test_refresh_exemptions_rejects_replaced_material_without_rotating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    triage = root / ".triage"
+    tt.write_review_changes(str(triage), [])
+    path = triage / "review_blocks.json"
+    path.write_text(json.dumps([review_block(jp_exempt=False)]), encoding="utf-8")
+    before = path.read_bytes()
+    monkeypatch.setattr(pr, "repo_root", lambda: str(root))
+    monkeypatch.setattr(sys, "argv", ["prepare_review.py", "--refresh-exemptions"])
+    assert pr.main() == 1
+    assert path.read_bytes() == before
+
+
 def test_missing_original_removes_stale_text_and_aligned_artifacts(
     tmp_path: Path,
 ) -> None:
@@ -220,6 +281,42 @@ def test_missing_original_removes_stale_text_and_aligned_artifacts(
     assert missing2 == ["S1_01"]
     assert not Path(paths["S1_01"]).exists()
     assert not Path(aligned_paths["S1_01"]).exists()
+
+
+def test_original_pages_distinguish_epub_chapters_from_empty_directories(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "repo"
+    jp = tmp_path / "index-jp"
+    page = jp / "【S3_16】一卷/EPUB/chapter1.xhtml"
+    page.parent.mkdir(parents=True)
+    page.write_text("<p>本文</p>", encoding="utf-8")
+    (jp / "【S1_02】空卷/item/xhtml").mkdir(parents=True)
+    paths, missing = pr.build_jp_text(str(root), ["S3_16", "S1_02"])
+    assert missing == ["S1_02"]
+    assert Path(paths["S3_16"]).read_text(encoding="utf-8") == "〔chapter1〕本文"
+
+
+@pytest.mark.parametrize("source", ["live", "snapshot", "aligned"])
+def test_refresh_does_not_exempt_available_source(tmp_path: Path, source: str) -> None:
+    root = tmp_path / "repo"
+    triage = root / ".triage"
+    jp = tmp_path / "index-jp"
+    jp.mkdir()
+    (jp / "no_original.txt").write_text("S1_01\n", encoding="utf-8")
+    block = review_block()
+    tt.write_review_changes(str(triage), [block])
+    path = triage / "review_blocks.json"
+    path.write_text(json.dumps([dict(block, jp_exempt=False)]), encoding="utf-8")
+    original = {
+        "live": jp / "【S1_01】一卷/text/page.html",
+        "snapshot": triage / "jp_text/S1_01.txt",
+        "aligned": triage / "jp_text/S1_01.aligned.txt",
+    }[source]
+    original.parent.mkdir(parents=True)
+    original.write_text("本文", encoding="utf-8")
+    assert pr.refresh_exemptions(str(root), [block]) == 0
+    assert json.loads(path.read_text(encoding="utf-8"))[0]["jp_exempt"] is False
 
 
 def test_unaligned_volume_removes_stale_aligned_artifact(tmp_path: Path) -> None:

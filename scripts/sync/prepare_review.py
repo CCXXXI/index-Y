@@ -1,9 +1,8 @@
 """大规模 AI 审查准备：解析审查材料 → 原文纯文本 / 任务块 / 子代理提示词。
 
 适用：triage_text 导出 .triage/review_changes.json（机器权威；TXT 仅供人读）后，
-块数多、需派子代理对照日文原文审查时（.agents/skills/sync-triage/SKILL.md §6）。
-产物幂等可重跑；verdicts/ 内已有 .jsonl 时拒绝重建（审查在途，先聚合或人工清理，
-防任务块被换底）。
+块数多、需派子代理对照日文原文审查时（见 sync-triage「大规模 AI 审查」）。
+默认重建任务；已有判定时用 --pending 续排。空材料会清空旧任务。
 
 产物（.triage/ 下）：
 - review_blocks.json：去重块列表（含 id，verdict 以 id 关联）
@@ -15,6 +14,7 @@
 
 --pending：审查在途时消费 verdicts/ 已完成块 id，只对未审块重新切块
 （任务编号续排、已完成任务档案保留），用于审查策略调整。
+--refresh-exemptions：仅按本轮原文与当前豁免清单刷新 review_blocks.json，不重排任务。
 
 另打印重复片段形态 Top（同一术语对的批量替换可据此快速定位）。
 
@@ -44,6 +44,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import jp_align
 import verdict_io
+from jp_align import exempt_vols
 from lib_triage import repo_root, triage_parser
 from triage_text import read_review_changes
 
@@ -71,7 +72,7 @@ PROMPT_ALIGNED = r"""背景：你在 index-Y 仓库根目录做上游同步分�
 3. 多文件块（jp_loc 多个出现）：逐处对照，任一处的 jp 行即可作证据。
 4. 术语统一类（同一 A→B 在多块重复）：仍逐块判，但同一术语对的 jp 证据可引用同一句。
 
-输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制 jp_loc 或对齐原文文件的文本，长句省略处以 … 分段（聚合端按 … 拆分后逐段逐字子串核验，改写字词会判为疑似编造）。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
+输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制 jp_loc 或对齐原文文件的文本，长句省略处以 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
 
 FINAL SUMMARY 要求：ok/suspect/unsure/unlocated 各多少；suspect/unsure/unlocated 的 id 各附一句话理由。"""
 
@@ -82,7 +83,7 @@ HYBRID_NOTE = """
 
 # 豁免原文对照的任务附加段（index-jp no_original.txt 清单内卷）。
 EXEMPT_NOTE = """
-豁免原文对照：以下卷经确认无法补充日文原文（index-jp no_original.txt 清单），其块的语义类改动豁免对照：@EXEMPT_VOLS@。这些块凭中文质量与语料惯例判定：有明确退化证据（错别字、病句、成分残缺、杂字符、重复字词，或违反全语料既定译名/术语统一方向）→ suspect；其余一律 → ok——新旧难以分辨优劣也判 ok，并在 reason 注明疑点存查。宁漏报勿误报：无积极证据不指责上游改动（写规则须以可坐实的退化证据为前提）。jp 留空，cls 照填，reason 写明判定依据。"""
+豁免原文对照：以下卷经确认无法补充日文原文（index-jp no_original.txt 清单）：@EXEMPT_VOLS@。只有块涉及的所有卷均在此列时，语义类改动才豁免对照。豁免块凭中文质量与语料惯例判定：有明确退化证据（错别字、病句、成分残缺、杂字符、重复字词，或违反全语料既定译名/术语统一方向）→ suspect；其余一律 → ok——新旧难以分辨优劣也判 ok，并在 reason 注明疑点存查。宁漏报勿误报：无积极证据不指责上游改动（写规则须以可坐实的退化证据为前提）。jp 留空，cls 照填，reason 写明判定依据。"""
 
 # 批量替换簇的任务附加段（clusters 字段非空时）。
 CLUSTER_NOTE = """
@@ -106,17 +107,16 @@ PROMPT = r"""背景：你在 index-Y 仓库根目录做上游同步分流的审�
 2. 语义/措辞类改动（词替换、语序、整句重译、增删内容）必须对照日文原文后再判，cls="semantic"，jp 填从 txt 复制的原文对应句片段。通顺不等于正确；看似莫名的改动也可能是原文的忠实再现。新旧都偏离原文时，只在新译更差（错译/反义/增删信息）时判 suspect；新译更忠实或同等 → ok。语义判定必须逐块对照原文，不接受「同批同类已证实」的归纳。
 3. 术语统一类（同一 A→B 在多块重复）：仍逐块判，但同一术语对的 jp 证据可引用同一句。
 
-检索原文方法（严格遵守，否则必败）：
-- 【本机坑】git-bash 对非 ASCII 命令行参数按 GBK 编码，bash 里 grep 中文/日文、python -c 内联中日文都会被毁。一律用 write_file 写 .py 脚本（锚点写在脚本里），再以 uv run python <脚本绝对路径> 跑（terminal 的 workdir 设为 index-Y 仓库根目录，由运行环境提供实际路径）。
+检索原文方法：
+- 批量检索锚点，按块打印上下文。若命令行无法保留中日文，用 write_file 在运行环境指定的 scratch 目录创建本任务独用的 UTF-8 脚本，文件名带任务号；执行 uv run python <脚本绝对路径>（工作目录为 index-Y 仓库根目录，由运行环境提供实际路径）。
 - 脚本模板：
 import re
 txt = open(r"@JP_TXT_FIRST@", encoding="utf-8").read()
 for m in re.finditer("锚点", txt):
     print(txt[max(0, m.start()-120):m.end()+120]); print("---")
 - 锚点优先选：①阿拉伯数字；②汉字专名（注意简繁/和制差异：学园→学園、滨→浜、乐→楽、丰→豊、泷→滝、壶→壺、黑→黒，不确定就多试几种）；③新旧译文共有的罕见实词。一个锚点找不到就换同句另一个。
-- 批处理提效：每批 8-12 块写一个脚本同时搜所有锚点（按块打印分隔），一次跑完再逐块判定。临时脚本放 $LOCALAPPDATA/Temp 或仓库外，文件名带任务号前缀（如 t06_find.py）——并发子代理同名文件会互相覆盖。
 
-输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制 txt 原文，长句省略处以 … 分段（聚合端按 … 拆分后逐段逐字子串核验，改写字词会判为疑似编造）。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
+输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制 txt 原文，长句省略处以 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
 
 FINAL SUMMARY 要求：ok/suspect/unsure/unlocated 各多少；suspect/unsure/unlocated 的 id 各附一句话理由。"""
 
@@ -147,7 +147,7 @@ class TextOnly(HTMLParser):
             self.parts.append(data)
 
 
-def page_text(path: str) -> str:
+def page_text(path: str | Path) -> str:
     p = TextOnly()
     with open(path, encoding="utf-8") as f:
         p.feed(f.read())
@@ -257,14 +257,47 @@ def build_aligned_text(root: str, vols: list[str], aligned: dict) -> dict[str, s
     return paths
 
 
-def exempt_vols(jp_root: str) -> set[str]:
-    """同级 index-jp 仓库发布的无原文卷清单 no_original.txt（每行一个卷码，
-    # 起注释）：清单内卷经确认无法补充原文，豁免原文对照。"""
-    path = os.path.join(jp_root, "no_original.txt")
-    if not os.path.exists(path):
-        return set()
-    with open(path, encoding="utf-8") as f:
-        return {ln.split("#")[0].strip() for ln in f if ln.split("#")[0].strip()}
+def mark_exemptions(blocks: list[dict], missing_exempt: set[str]) -> None:
+    """多卷聚合块仅在所有涉及卷均缺原文且获豁免时才允许空引文。"""
+    for b in blocks:
+        codes = {vol_code(f) for f in b["files"]}
+        b["jp_exempt"] = bool(codes) and codes <= missing_exempt
+
+
+def refresh_exemptions(root: str, blocks: list[dict]) -> int:
+    triage = Path(root) / ".triage"
+    path = triage / "review_blocks.json"
+    if not path.is_file():
+        print("无在途 review_blocks.json，先运行 prepare_review")
+        return 1
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    if [{k: v for k, v in b.items() if k != "jp_exempt"} for b in previous] != blocks:
+        print("审查材料与在途任务不一致，拒绝刷新豁免")
+        return 1
+    # 不重做语料；当前有原文或本轮已有分页/对齐原文的卷仍须核实。
+    jp_root = Path(root) / JP_REPO
+    if not jp_root.is_dir():
+        print(f"缺少原文仓库，拒绝刷新豁免：{jp_root}")
+        return 1
+    exempt = exempt_vols(jp_root) - jp_align.original_pages(jp_root).keys()
+    missing_exempt = {
+        v
+        for v in exempt
+        if not any(
+            (triage / "jp_text" / f"{v}{suffix}").is_file()
+            for suffix in (".txt", ".aligned.txt")
+        )
+    }
+    mark_exemptions(blocks, missing_exempt)
+    changed = [b["id"] for b, old in zip(blocks, previous, strict=True) if b != old]
+    if changed:
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(blocks, ensure_ascii=False, indent=1), encoding="utf-8"
+        )
+        tmp.replace(path)
+    print(f"豁免状态变化的块 id：{changed}；按新状态复核后重新聚合")
+    return 0
 
 
 def remove_jp_artifacts(out_dir: str, vol: str) -> None:
@@ -277,12 +310,7 @@ def remove_jp_artifacts(out_dir: str, vol: str) -> None:
 
 def build_jp_text(root: str, vols: list[str]) -> tuple[dict[str, str], list[str]]:
     """为涉及的卷生成 jp_text/<卷>.txt。返回 (卷→txt 路径, 缺原文的卷)。"""
-    jp_root = os.path.normpath(os.path.join(root, JP_REPO))
-    available = {
-        c: d
-        for d in os.listdir(jp_root)
-        if (c := jp_align.vol_code(d)) and os.path.isdir(os.path.join(jp_root, d))
-    }
+    available = jp_align.original_pages((Path(root) / JP_REPO).resolve())
     out_dir = os.path.join(root, ".triage", "jp_text")
     os.makedirs(out_dir, exist_ok=True)
     paths, missing = {}, []
@@ -291,24 +319,7 @@ def build_jp_text(root: str, vols: list[str]) -> tuple[dict[str, str], list[str]
             missing.append(vol)
             remove_jp_artifacts(out_dir, vol)
             continue
-        vdir = os.path.join(jp_root, available[vol])
-        xdir = next(
-            (
-                os.path.join(vdir, sub)
-                for sub in ("item/xhtml", "text")
-                if os.path.isdir(os.path.join(vdir, sub))
-            ),
-            None,
-        )
-        if xdir is None:
-            missing.append(vol)
-            remove_jp_artifacts(out_dir, vol)
-            continue
-        lines = [
-            f"〔{os.path.splitext(pg)[0]}〕{page_text(os.path.join(xdir, pg))}"
-            for pg in sorted(os.listdir(xdir))
-            if os.path.splitext(pg)[1] in (".xhtml", ".html")
-        ]
+        lines = [f"〔{pg.stem}〕{page_text(pg)}" for pg in available[vol]]
         paths[vol] = os.path.join(out_dir, f"{vol}.txt")
         with open(paths[vol], "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -512,10 +523,16 @@ def clear_task_outputs(triage: str) -> None:
 
 def main() -> int:
     parser = triage_parser(__doc__)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--pending",
         action="store_true",
         help="在途审查中重建：消费 verdicts/ 已完成块，只对未审块重新切块（任务编号续排）",
+    )
+    mode.add_argument(
+        "--refresh-exemptions",
+        action="store_true",
+        help="只刷新在途块豁免状态，不改分派与判定",
     )
     args = parser.parse_args()
     root = repo_root()
@@ -528,6 +545,8 @@ def main() -> int:
     except RuntimeError as e:
         print(f"错误：{e}")
         return 1
+    if args.refresh_exemptions:
+        return refresh_exemptions(root, blocks)
     if not blocks:
         with open(
             os.path.join(triage, "review_blocks.json"), "w", encoding="utf-8"
@@ -598,11 +617,7 @@ def main() -> int:
     exempt = exempt_vols(os.path.normpath(os.path.join(root, JP_REPO)))
     missing_real = [v for v in missing if v not in exempt]
     missing_exempt = [v for v in missing if v in exempt]
-    for b in blocks:
-        block_vols = {vol_code(f) for f in b["files"]}
-        b["jp_exempt"] = bool(block_vols) and all(
-            v in missing_exempt for v in block_vols
-        )
+    mark_exemptions(blocks, set(missing_exempt))
     with open(os.path.join(triage, "review_blocks.json"), "w", encoding="utf-8") as f:
         json.dump(blocks, f, ensure_ascii=False, indent=1)
     if missing_exempt:
@@ -614,7 +629,7 @@ def main() -> int:
         print(
             f"警告：index-jp 缺原文卷 {[xdirs.get(v, v) for v in missing_real]}，"
             "相关块须报用户补充原文后核实"
-            "（.agents/skills/sync-triage/SKILL.md §6 对照规则）"
+            "（见 sync-triage「大规模 AI 审查」）"
         )
 
     groups = chunk(review)

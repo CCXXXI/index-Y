@@ -1,18 +1,18 @@
-"""一键跑完自动分流流程，代替按文档逐条执行各步脚本。
+"""按阶段准备同步审查材料或在验收后收尾。
 
-默认（人工审查前）：check_y_freshness 前置校验 → triage_text 导出审查
+默认（人工审查前）：check_y_freshness → JP 门禁 → triage_text 导出审查
 材料（Y 侧文本块 diff）→ upstream_context（pin 区间记录 + ★ 预注）。
 --sync 时先跑 update_x.py（index-X submodule checkout 上游 ref 起新轮）再接
 默认流程——要求工作区干净且 submodule HEAD == pin，上轮未收尾会被拒绝
 （在途审查会被新版顶掉）；另校验 HEAD 自洽（Y == x2y(X)），拦上轮改 rules/
-后漏跑 x2y.py 的陈旧 Y；在途分流中重跑不带 --sync。
+后漏跑 x2y.py 的陈旧 Y。默认导出会轮转已有审查草稿，不用于续审。
 --finish（人工审查后）：check_y_freshness → JP 门禁 → triage_text --commit
 （原子同步提交，纯上游形态）；rules/ 有在途改动时自动备份还原 rules/ → 原子提交 → 恢复 →
 重渲染，报告待提交清单并以非零码退出（轮次保持开放）——规则提交
 （rules/ 与 Y 侧规则效果同 commit，diff 即规则生效形态）落地后本轮才收尾。
 
-任一脚本失败即中止。各步骤本身幂等，可整体重跑。
-用法: uv run python scripts/sync/run_all.py [--sync [REF]] [--finish]
+子脚本失败即中止。非零退出不代表未提交；先核对 HEAD、在途任务和规则备份再恢复。
+用法: uv run python scripts/sync/run_all.py [--sync [REF] | --finish]
 """
 
 import os
@@ -107,8 +107,7 @@ def finish() -> None:
 def update_x(ref: str | None) -> None:
     """起新轮前置：工作区必须干净、submodule 已在 pin 上，否则在途审查会被新版顶掉。
 
-    跨轮残留本身是安全的（.agents/skills/sync-triage/SKILL.md），此 gate 防的是白费在途
-    审查与一轮混入两个上游 delta；确认要强行并入可手动跑 update_x.py。
+    用户确认放弃在途审查且必要材料已存档后，才可手动运行 update_x.py 并入新改动。
     """
     guard_rules_backup(repo_root())
     r = subprocess.run(
@@ -119,14 +118,13 @@ def update_x(ref: str | None) -> None:
     )
     if r.stdout:
         raise SystemExit(
-            "错误：工作区有未提交改动，拒绝并入新上游（上轮未收尾，在途审查"
-            "会被新版顶掉）。先 --finish 收尾；确认放弃在途审查则手动运行 "
-            "uv run python scripts/sync/update_x.py"
+            "错误：工作区有未提交改动，拒绝并入新上游。先核对工作区和在途审查状态；"
+            "仅在上轮审查验收后用 --finish 收尾。"
         )
     if x_head() != pin_sha():
         raise SystemExit(
-            "错误：submodule HEAD 已离开 pin（上轮在途），拒绝再并入。先 --finish "
-            "收尾；确认放弃在途审查则手动运行 uv run python scripts/sync/update_x.py"
+            "错误：submodule HEAD 已离开 pin（上轮在途），拒绝再并入。"
+            "先核对在途任务，完成审查验收后用 --finish 收尾。"
         )
     # HEAD 自洽门控：工作区干净时等价于校验 HEAD——上轮改 rules/ 后漏跑
     # x2y.py 会留下陈旧 Y，本轮重跑 x2y 会把规则补渲染混进审查

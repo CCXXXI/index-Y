@@ -7,10 +7,11 @@ status=pass 的卷经 check_alignment 门禁：行数/h2/图片行/br 位置全�
 本库统一各校对流程对该产物的消费（prepare_review 行号直读、proofreading_locate
 直读标注、verify_findings 语料并入等）：
 
+- `original_pages(jp_root)`：有原文的卷码 → 正文页面清单；`exempt_vols` 只读显式豁免
 - `aligned_vols(jp_root)`：pass 卷注册表 卷码 → 对齐单元目录
 - `unit_code(name)`：译文文件名 → 内容序单元码（S3_04-09）
 - `strip_line(line)`：单行 xhtml → 剥 <rt>/标签、归并空白的纯文本
-- `jp_at(jp_root, vol, unit, line, ctx)`：行号直读 → {line, jp, context}
+- `jp_at(aligned_dir, unit, line, ctx)`：行号直读 → {line, jp, context}
 - `aligned_corpus(jp_root, vol)`：全卷对齐剥标签文本（供逐字核验语料并入）
 """
 
@@ -51,6 +52,34 @@ def resolve_vol(vol_arg: str, root: Path) -> str:
             f"卷参数 {vol_arg!r} 在 {root} 下匹配到 {len(matches)} 个目录: {matches}"
         )
     return matches[0]
+
+
+def original_pages(jp_root: Path) -> dict[str, list[Path]]:
+    """按 index-jp 的正文布局识别原文，不用卷目录、导航或对齐缓存代替正文。"""
+    volumes = {}
+    for directory in jp_root.iterdir():
+        code = vol_code(directory.name)
+        if not code or not directory.is_dir():
+            continue
+        for sub in ("item/xhtml", "text", "EPUB"):
+            pages = sorted(
+                p
+                for p in (directory / sub).glob("*")
+                if p.suffix in (".xhtml", ".html") and p.is_file()
+            )
+            if pages:
+                volumes[code] = pages
+                break
+    return volumes
+
+
+def exempt_vols(jp_root: str | Path) -> set[str]:
+    """读取 index-jp 明确登记的豁免卷码，缺清单时不授予豁免。"""
+    path = Path(jp_root) / "no_original.txt"
+    if not path.exists():
+        return set()
+    with path.open(encoding="utf-8-sig") as f:
+        return {code for line in f if (code := line.partition("#")[0].strip())}
 
 
 def aligned_vols(jp_root: Path) -> dict[str, Path]:

@@ -3,13 +3,13 @@
 读取 .triage/verdicts/*.jsonl 与 .triage/review_blocks.json：
 - 校验：行可解析、id 无重复、覆盖全部块（缺漏即列出，须重派或补审）
 - 核验：semantic 块的 jp 引用逐字存在于该卷 jp_text（省略号分段逐段比对，
-  防子代理编造原文证据；块所在卷无 jp_text 而 jp 非空同样报告）
+  未匹配须回源核实；块所在卷无 jp_text 而 jp 非空同样报告）
 - 汇总 verdict 分布
 - 导出 verdict_suspect.json / verdict_unsure.json / verdict_unlocated.json
   （含块原文与子代理理由/jp 证据），供逐条人工复核
 
 注意：子代理 verdict 是自报结论，suspect/unsure/unlocated 全部、ok 抽查
-复核后才可放行或写规则（.agents/skills/sync-triage/SKILL.md §6）。
+复核后才可放行或写规则（见 sync-triage「大规模 AI 审查」）。
 
 用法: uv run python scripts/sync/aggregate_verdicts.py
 """
