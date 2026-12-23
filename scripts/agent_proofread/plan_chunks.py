@@ -8,7 +8,7 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 
 输出每块的「文件 + 校对主区间 + 字符数」与可直接粘贴的 delegate_task goal 行，
 末尾印出全部块共用的 context 短指令与 output_schema。分派参数直接取本脚本输出，
-按本轮计划和可用额度分波派发。
+按每块的上下文大小、并发上限和复核能力分波派发。
 切块规则：
 - 只含正文文件（按文件名排序，内容序即顺序）；作品级包装页（Cover/Back_cover/
   Illustrations/Information/Introduction/Note/Special 等无内容序后缀）跳过；

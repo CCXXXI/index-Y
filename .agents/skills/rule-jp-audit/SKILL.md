@@ -10,7 +10,7 @@ description: "Use when 规则日文依据核查：index-jp 资源更新后，全
 ## 流程
 
 1. **生成单元**：`uv run python scripts/rule_jp_audit.py units --out <本轮独立工作目录>`。以 `units.json` 的唯一 id 为清单，核对 `batch_NN.json` 合并后无重漏。优先采样对齐卷、正文和不同卷，实际批次和采样覆盖以脚本输出为准。未登记豁免的缺卷须先报用户补充或确认，不用旧批次代替。
-2. **判定**：每批一个任务，按当前并发和额度分波。给子代理批次文件绝对路径，不抄全文；只读判定，核对实际 `output_schema` 要求 `verdicts` 数组及每项的 `id,verdict,reason,jp_evidence`。verdict 取 `ok / wrong / stale_evidence / uncertain`。日文依据只能逐字引用本单元提供的 JP 行；需查原文但证据不足时判 `uncertain`。
+2. **判定**：每批一个任务，按批次规模、并发上限和复核能力分波。给子代理批次文件绝对路径，不抄全文；只读判定，核对实际 `output_schema` 要求 `verdicts` 数组及每项的 `id,verdict,reason,jp_evidence`。verdict 取 `ok / wrong / stale_evidence / uncertain`。日文依据只能逐字引用本单元提供的 JP 行；需查原文但证据不足时判 `uncertain`。
 3. **机械复核**：取本轮完整产出按批核对 id，合并后运行 `uv run python scripts/rule_jp_audit.py verify verdicts.json --units <units.json>`。核对规则覆盖，逐字检查引文；`wrong` 和 `stale_evidence` 必须有依据。未匹配先回源，不凭引文存在判定归属或结论。
 4. **主代理终判**：逐条复核非 `ok`，抽查 `ok`。对可疑规则查所有相关命中、前置规则和日文上下文；需要旧版归因时按对应卷的更新记录定位版本。仅引文过时且前提仍成立时只刷新注释。
 5. **落地**：改规则后重跑 `uv run python scripts/sync/x2y.py`，按预期改动位置核对 diff，`rules/` 与 `EPUB/` 同一 commit。分别报告已判规则数/生效规则数、采样行数/命中行数及未决项，不把采样当作命中点穷尽。
