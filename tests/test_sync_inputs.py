@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 
 import pytest
-from test_sync_transaction import advance, aligned_repo, git, repo, run
+from test_sync_transaction import CHAPTER, advance, aligned_repo, git, repo, run
 
 __all__ = ["aligned_repo", "repo"]
 
@@ -218,3 +218,47 @@ def test_gitattributes_crlf_worktree_source_accepted(aligned_repo: Path):
     assert rendered.returncode == 0, combined(rendered)
     checked = run(repo_path, "check_y_freshness.py")
     assert checked.returncode == 0, combined(checked)
+
+
+def test_y_crlf_drift_rejected_and_committed_mode_ignores_local_edit(
+    aligned_repo: Path,
+):
+    repo_path = aligned_repo
+    x = repo_path / "index-X"
+    chapter_x = x / CHAPTER
+    # 用本地 info/attributes 让 X 按 CRLF 检出，pin 与工作区状态均保持合法。
+    (x / ".git/info/attributes").write_text("*.xhtml text eol=crlf\n", encoding="utf-8")
+    chapter_x.unlink()
+    git(x, "checkout", "-q", "--", CHAPTER)
+    assert b"\r\n" in chapter_x.read_bytes()
+    assert git(x, "status", "--porcelain") == b""
+
+    rendered = run(repo_path, "x2y.py")
+    assert rendered.returncode == 0, combined(rendered)
+    fresh = run(repo_path, "check_y_freshness.py")
+    assert fresh.returncode == 0, combined(fresh)
+
+    chapter_y = repo_path / CHAPTER
+    lf_bytes = chapter_y.read_bytes()
+    assert b"\n" in lf_bytes and b"\r\n" not in lf_bytes
+    chapter_y.write_bytes(lf_bytes.replace(b"\n", b"\r\n"))
+
+    head_before = git(repo_path, "rev-parse", "HEAD")
+    checked = run(repo_path, "check_y_freshness.py")
+    assert checked.returncode == 1, combined(checked)
+    assert "换行" in combined(checked) and Path(CHAPTER).name in combined(checked)
+    assert "x2y.py" in combined(checked) and "check-ignore" not in combined(checked)
+
+    exported = run(repo_path, "run_all.py")
+    assert exported.returncode != 0 and "换行" in combined(exported)
+    finished = run(repo_path, "run_all.py", "--finish")
+    assert finished.returncode != 0 and "换行" in combined(finished)
+    assert git(repo_path, "rev-parse", "HEAD") == head_before
+
+    committed = run(repo_path, "check_y_freshness.py", "--committed")
+    assert committed.returncode == 0, combined(committed)
+
+    rerendered = run(repo_path, "x2y.py")
+    assert rerendered.returncode == 0, combined(rerendered)
+    assert chapter_y.read_bytes() == lf_bytes
+    assert run(repo_path, "check_y_freshness.py").returncode == 0

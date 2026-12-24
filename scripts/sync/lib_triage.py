@@ -308,7 +308,8 @@ def freshness_errors(
 ) -> list[tuple[str, str]]:
     """双向比较完整 X/Y 树，返回 (EPUB 相对路径, 原因)。
 
-    文本按 ``fixed(卷名, X 内容)`` 重算；其余文件逐字节比较。
+    文本按 x2y 实际写出的字节比较（``fixed(卷名, X 通用换行文本)`` 的 UTF-8 字节），
+    仅换行不同的单列原因；其余文件逐字节比较。
     此接口不访问 Git，调用方另行保证 X 工作区绑定预期 HEAD。
     """
     x_files = _tree_files(os.path.join(root, X_REPO, X_PREFIX))
@@ -326,11 +327,13 @@ def freshness_errors(
         if os.path.splitext(rel)[1] in TEXT_EXT:
             vol = rel.split("/", 1)[0]
             with open(xp, encoding="utf-8") as f:
-                expect = fixed(vol, f.read())
-            with open(yp, encoding="utf-8") as f:
-                actual = f.read()
-            if expect != actual:
-                errors.append((rel, "内容不一致"))
+                expect_bytes = fixed(vol, f.read()).encode("utf-8")
+            with open(yp, "rb") as f:
+                actual_bytes = f.read()
+            if expect_bytes != actual_bytes:
+                normalized = actual_bytes.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                why = "换行不一致" if normalized == expect_bytes else "内容不一致"
+                errors.append((rel, why))
         else:
             with open(xp, "rb") as f:
                 expect_bytes = f.read()
@@ -387,7 +390,7 @@ def hold_path() -> str:
 
 
 def read_hold() -> dict[str, str]:
-    """挂起清单：rel（不带 EPUB/ 前缀）-> 理由。# 开头为注释。"""
+    """挂起清单：相对路径或显式改名对（不带 EPUB/ 前缀）→ 理由。# 开头为注释。"""
     out: dict[str, str] = {}
     if not os.path.exists(hold_path()):
         return out

@@ -15,19 +15,49 @@ def materials_digest() -> str:
     ).hexdigest()
 
 
-def save(base: str, head: str, context: str | None = None) -> None:
+def save(
+    base: str,
+    head: str,
+    context: str | None = None,
+    renames: set[tuple[str, str]] | None = None,
+) -> None:
     if (pin_sha(), x_head()) != (base, head):
         raise SystemExit("导出时同步轮次已变，请核对现场")
-    doc = {
+    if renames is None:
+        renames = saved_renames(base, head)
+    doc: dict = {
         "base": base,
         "head": head,
         "context": context,
         "rules": git("rev-parse", "HEAD:rules").decode().strip(),
         "changes": materials_digest(),
     }
+    if renames:
+        doc["renames"] = sorted(renames)
     tmp = ROUND.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(doc) + "\n", encoding="utf-8")
     tmp.replace(ROUND)
+
+
+def saved_renames(base: str, head: str) -> set[tuple[str, str]]:
+    """只复用同一轮已确认的改名；挂起重试时 pin 可能已推进到目标。"""
+    if not ROUND.exists():
+        return set()
+    try:
+        doc = json.loads(ROUND.read_bytes())
+        if doc["head"] != head or base not in (doc["base"], head):
+            return set()
+        pairs = doc.get("renames", [])
+        if not isinstance(pairs, list) or not all(
+            isinstance(pair, list)
+            and len(pair) == 2
+            and all(isinstance(p, str) and p for p in pair)
+            for pair in pairs
+        ):
+            raise ValueError("改名路径对无效")
+        return {(old, new) for old, new in pairs}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"无法核对同步轮次改名记录：{exc}") from exc
 
 
 def check(*, annotating: bool = False) -> str:

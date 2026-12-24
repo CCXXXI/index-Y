@@ -47,7 +47,7 @@ def make_x_repo(root: Path) -> tuple[Path, Path, str]:
     init_repo(xrepo)
     source = xrepo / "EPUB" / "Vol" / "chapter.xhtml"
     source.parent.mkdir(parents=True)
-    source.write_text("HEAD content\n", encoding="utf-8")
+    source.write_text("HEAD content\n", encoding="utf-8", newline="\n")
     git(xrepo, "add", "EPUB/Vol/chapter.xhtml")
     git(
         xrepo,
@@ -220,6 +220,41 @@ def test_freshness_matches_x2y_case_sensitive_text_extensions(
     lib = load_lib(root, monkeypatch)
 
     assert lib.freshness_errors(str(root), lambda _vol, _text: "new\n") == []
+
+
+def test_freshness_checks_y_bytes_against_rendered_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = tmp_path / "repo"
+    x_file = root / "index-X" / "EPUB" / "Vol" / "chapter.xhtml"
+    y_file = root / "EPUB" / "Vol" / "chapter.xhtml"
+    x_file.parent.mkdir(parents=True)
+    y_file.parent.mkdir(parents=True)
+    # X 合法 CRLF 检出时 x2y 仍按通用换行读入并写出 LF 字节。
+    x_file.write_bytes("<p>一行</p>\r\n<p>二行</p>\r\n".encode())
+    lf = "<p>一行</p>\n<p>二行</p>\n".encode()
+    y_file.write_bytes(lf)
+    lib = load_lib(root, monkeypatch)
+
+    def fixed(_vol: str, text: str) -> str:
+        return text
+
+    assert lib.freshness_errors(str(root), fixed) == []
+
+    y_file.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert lib.freshness_errors(str(root), fixed) == [
+        ("Vol/chapter.xhtml", "换行不一致")
+    ]
+
+    y_file.write_bytes(lf.replace(b"\n", b"\r"))
+    assert lib.freshness_errors(str(root), fixed) == [
+        ("Vol/chapter.xhtml", "换行不一致")
+    ]
+
+    y_file.write_bytes("<p>改动</p>\r\n".encode())
+    assert lib.freshness_errors(str(root), fixed) == [
+        ("Vol/chapter.xhtml", "内容不一致")
+    ]
 
 
 @pytest.mark.parametrize("backup_name", ["rules_backup", "rules_backup.tmp"])

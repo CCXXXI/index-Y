@@ -100,7 +100,7 @@ x2y.py，Y 滞后一个上游版本）。
 - 症状：改动块异常多；抽查发现 Y 缺上游文本修订。
 - 根因：x2y.py 的输出 = `copytree(X)` + fixes，X 若在跑完后又更新，Y 即滞后。
 - 验证：`check_y_freshness.py` 用 `regex` 模块（规则含 `\p{}`，stdlib `re` 不支持）
-  复算 `fixed(vol, X内容)` 与 Y 文件对比。
+  复算 `fixed(vol, X内容)`，按交付字节核对 Y；仅 Y 换行不同也会提示重渲染。
 - 处理：确认 X 和规则正确后重跑 `uv run python scripts/sync/x2y.py`，复验并从对应阶段继续。
 
 ## 0.5 分流中途修改规则
@@ -111,7 +111,7 @@ x2y.py，Y 滞后一个上游版本）。
 
 - **NUL 分隔**：路径含空格/中文，解析 `git status --porcelain`、`--name-status` 等输出一律加 `-z`（非 z 模式下带空格路径被引号包裹、quotepath 下非 ASCII 被八进制转义，按行解析会静默失配）。rename 的两个路径顺序**因命令而异**：`git status --porcelain -z` 反转为 `to\0from`（省略 `->`），而 `git diff --name-status -z` 与非 z 相同为 `from\0to`（git 2.55 实测，勿凭文档记忆推断）。
 - **批量读 git 对象**：逐个 `git show HEAD:path` 起上千个子进程很慢；改用 `git ls-tree -r -z HEAD` 取 path→sha 映射，再挂一个持久的 `git cat-file --batch` 进程按需读内容。
-- **挂起与改名**：`triage_text` 先暂存 `EPUB` 和 `index-X`，展开新增目录后再核对挂起清单，改名按目标路径登记、两端一起挂起。`lib_triage.y_status()` 只读；`--commit` 不重导审查材料，非零退出时仍须核对 pin 与剩余改动。
+- **挂起与改名**：`triage_text` 先暂存 `EPUB` 和 `index-X`，展开新增目录后再核对挂起清单，已确认的改名按任一端登记、两端一起挂起。`lib_triage.y_status()` 只读；`--commit` 不重导审查材料，非零退出时仍须核对 pin 与剩余改动。
 - **按路径提交**：分流在途期间索引长期保持大量暂存，任何提交（含文档/脚本这类无关提交）都必须带路径限定（`git commit -m msg -- <paths>`），否则裸 `git commit` 会把全部在途暂存卷进去；`--fixup`/`--amend` 等不接受 pathspec 的形式同样吞整个索引——手写 fixup 消息再带路径（`git commit -m "fixup! <目标主题>" -- <paths>`）。工作区恢复同理：`git checkout -- <path>` 从索引恢复（拿到的是已暂存的改动），要从 HEAD 恢复用 `git checkout HEAD -- <path>`。
 - **Python 生成清单喂 bash 循环**：Windows 文本模式写出 `\r\n`，`while read` 读入的路径带尾 `\r`，git 路径匹配全部失败；先 `tr -d '\r'`，或全程在 Python 内处理。
 - **cwd 漂移**：terminal 会话的 cwd 跨调用保持，`cd` 进相邻仓库后 `git show HEAD:EPUB/...` 会作用在错误仓库上（路径不存在时返回该仓库 HEAD 的提交信息而非报错，是假阳性来源）；跑仓库命令前先确认 cwd。Hermes 文件工具的相对路径同样跟随 terminal 实时 cwd。
@@ -211,7 +211,11 @@ uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用�
 
 需暂缓提交的 rel 写入 `.triage/hold.txt`（每行 `相对路径（不带 EPUB/ 前缀）<TAB>理由`，
 `#` 开头为注释）：该 rel 的块不进审查材料，`--commit` 跳过其 Y 侧提交（X 侧随 pin
-全量入仓）。按完整 Y 与 HEAD 的差集判定失效，核验通过后自动剔除；缺件等校验失败不改清单，重试不解挂。`--commit` 后仅剩挂起改动时
+全量入仓）。重导和收尾都要核对工作区 Y 与按 HEAD 规则渲染的纯上游 Y；两者相对 HEAD 都无改动才剔除。回钉使工作区恢复旧文不代表解挂。核验未完成时保留清单，重试不解挂。
+
+改名以本轮导出、暂存和提交候选的 Git `R` 记录为据。任一端挂起，关联路径都保留 HEAD 版本；有多种配对时核实所有候选。只有独立删除和新增（`D`、`A`）时不猜配对；需联动时登记两行，或写 `旧相对路径 -> 新相对路径<TAB>理由`。
+
+`--commit` 后仅剩挂起改动时
 单列报告并以非零码退出（轮次保持开放，下一轮 `--sync` 仍被 update_x 拒绝）；
 核实完成后从清单删行重跑 `--finish`（Y 侧改动经 freshness 验证后直接随原子提交
 入仓），直至输出「工作区已清零」。

@@ -415,22 +415,95 @@ def stage_render(target: str) -> tuple[str, dict[str, str]]:
     return tree, rendered
 
 
-def active_holds(*renders: dict[str, str]) -> dict[str, str]:
-    hold = read_hold()
-    if not hold:
-        return {}
-    head = tree_sha_map("HEAD")
-    return {
-        rel: reason
-        for rel, reason in hold.items()
-        if any(
-            render.get("EPUB/" + rel) != head.get("EPUB/" + rel) for render in renders
+def rename_pairs(changes: list[tuple[str, str, str | None]]) -> set[tuple[str, str]]:
+    return {(old, rel) for st, rel, old in changes if st == "R" and old}
+
+
+def staged_renames(base: str, target: str) -> set[tuple[str, str]]:
+    """工作区已确认的改名；重导后即使变成 D+A，也沿用仍匹配本轮增删的配对。"""
+    changes = parse_changes(
+        git(
+            "diff", "--cached", "--name-status", "-z", "-M", "HEAD", "--", "EPUB"
+        ).decode()
+    )
+    pairs = rename_pairs(changes)
+    removed = {old for old, _ in pairs} | {rel for st, rel, _ in changes if st == "D"}
+    added = {new for _, new in pairs} | {rel for st, rel, _ in changes if st == "A"}
+    if removed and added:
+        pairs.update(
+            (old, new)
+            for old, new in sync_round.saved_renames(base, target)
+            if old in removed and new in added
         )
-    }
+    return pairs
 
 
-def prune_inactive(hold: dict[str, str]) -> None:
-    for rel in prune_hold(set(hold)):
+def active_holds(
+    work: dict[str, str],
+    pairs: set[tuple[str, str]],
+    pure: dict[str, str] | None = None,
+) -> tuple[dict[str, str], set[str]]:
+    """返回挂起的实际路径和须保留的清单原键。仅两种渲染都无差异才算失效。"""
+    entries = read_hold()
+    if not entries:
+        return {}, set()
+    head = tree_sha_map("HEAD")
+    paths = {key: tuple(p.strip() for p in key.split(" -> ", 1)) for key in entries}
+
+    def changed(render: dict[str, str]) -> set[str]:
+        return {
+            key
+            for key, ends in paths.items()
+            if any(render.get("EPUB/" + rel) != head.get("EPUB/" + rel) for rel in ends)
+        }
+
+    keep = changed(work)
+    if pure is not None:
+        keep.update(changed(pure))
+    elif keep != entries.keys() and pending_rules():
+        # 仅重导时需要额外渲染；收尾已提供实际的纯上游树。
+        from check_y_freshness import head_render
+
+        try:
+            with head_render() as epub:
+                keep.update(changed(rendered_blobs(epub)))
+        except (RuntimeError, OSError, ValueError, SystemExit) as exc:
+            print(f"警告: 纯上游挂起核对未完成，本次不剔除挂起条目（{exc}）")
+            keep.update(entries)
+
+    expanded: dict[str, str] = {}
+    links: dict[str, set[str]] = defaultdict(set)
+    for old, new in pairs:
+        links[old].add(new)
+        links[new].add(old)
+    for key, reason in entries.items():
+        if key not in keep:
+            continue
+        ends = paths[key]
+        for rel in ends:
+            expanded[rel] = reason
+        if len(ends) == 2:
+            old, new = ends
+            links[old].add(new)
+            links[new].add(old)
+
+    # 两阶段配对不一致时，不拆开提交任何一个有关联的端点。
+    pending = list(expanded)
+    while pending:
+        rel = pending.pop()
+        if len(links[rel]) > 1:
+            print(
+                f"提示: {rel} 存在多个改名候选，全部挂起待核实：{'、'.join(sorted(links[rel]))}"
+            )
+        for other in sorted(links[rel]):
+            if other not in expanded:
+                expanded[other] = f"改名配对联动（{rel}）"
+                pending.append(other)
+    return expanded, keep
+
+
+def prune_inactive(keep_keys: set[str]) -> None:
+    for rel in prune_hold(keep_keys):
         print(f"挂起条目失效（Y 侧无在途改动），剔除: {rel}")
 
 
@@ -459,12 +532,13 @@ def finish(staged: str, work: dict[str, str], index: Path, epub: Path | None) ->
             "diff", "--cached", "--name-status", "-z", "-M", "HEAD", "--", "EPUB"
         ).decode()
     )
-    hold = active_holds(work, rendered)
+    pairs = staged_renames(pin_sha(), x_head()) | rename_pairs(changes)
+    hold, keep_keys = active_holds(work, pairs, rendered)
     result = collect(changes, epub)
     covered = y_covered_sets(changes, result, hold)
-    paths = [
-        f"EPUB/{p}" for _, rel, old in changes if rel in hold for p in (rel, old) if p
-    ]
+    paths = sorted(
+        {f"EPUB/{p}" for _, rel, old in changes for p in (rel, old) if p and p in hold}
+    )
     if paths:
         candidate(
             "reset",
@@ -478,7 +552,15 @@ def finish(staged: str, work: dict[str, str], index: Path, epub: Path | None) ->
     assert_no_stray(allow_rules=epub is not None)
     if git("write-tree").decode().strip() != staged:
         raise SystemExit("核验后暂存区改变，拒绝提交")
-    commit_changes(result, hold, covered, tree, candidate, deferred=epub is not None)
+    commit_changes(
+        result,
+        hold,
+        covered,
+        tree,
+        candidate,
+        deferred=epub is not None,
+        keep_keys=keep_keys,
+    )
 
 
 def main() -> None:
@@ -513,8 +595,10 @@ def main() -> None:
 
     base, target = pin_sha(), x_head()
     _, rendered = stage_render(target)
-    r = collect(y_status())
-    hold = active_holds(rendered)
+    changes = y_status()
+    work_pairs = staged_renames(base, target) | rename_pairs(changes)
+    r = collect(changes)
+    hold, keep_keys = active_holds(rendered, work_pairs)
     blocks = r["blocks"]
     new_files, deleted = r["new_files"], r["deleted"]
     nontext, format_only = r["nontext"], r["format_only"]
@@ -539,8 +623,8 @@ def main() -> None:
         print(f"{len(nontext):5d}  非文本改动（镜像校验后随原子提交）")
 
     export_materials(review_blocks, rule_fx, hold, r["ranges"])
-    sync_round.save(base, target)
-    prune_inactive(hold)
+    sync_round.save(base, target, None, work_pairs)
+    prune_inactive(keep_keys)
 
 
 def export_materials(
@@ -637,6 +721,7 @@ def commit_changes(
     candidate,
     *,
     deferred: bool,
+    keep_keys: set[str],
 ) -> None:
     blocks, new_files, deleted = r["blocks"], r["new_files"], r["deleted"]
     covered, y_auto = covered_sets
@@ -699,7 +784,7 @@ def commit_changes(
         # pin 已推进：同步 ref 状态失效（挂起残留同理，下一轮从新 pin 起算）
         clear_sync_ref()
 
-    prune_inactive(hold)
+    prune_inactive(keep_keys)
     if hold:
         print(
             f"挂起 {len(hold)} 条在途改动（{hold_path()}；核实后删行并重跑 --finish）："
