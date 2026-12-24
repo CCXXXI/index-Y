@@ -16,7 +16,7 @@ description: "Use when agent 通读校对：按章分派子 agent 通读整卷 Y
 
 ### 1. 切块分派子 agent（全文对照）
 
-- `uv run python scripts/agent_proofread/plan_chunks.py <卷>`：按目标字符数把整卷正文切块，块数随卷长增长，主区间无缝拼接，重叠上下文只读不报。包装页（Cover/Illustrations/Information 等）自动跳过。
+- `uv run python scripts/agent_proofread/plan_chunks.py <卷>`：按 OPF spine 顺序取正文，跳过包装页（Cover/Illustrations/Information 等）。引用缺失或重复时先核对包结构，不按文件名猜序。按目标字符数切块，块数随卷长增长，主区间无缝拼接，重叠上下文只读不报。
 - **中日逐行对照**：bw_aligned pass 卷每块生成 `.triage/proofread_chunks/<卷码>/chunk-NN.txt`，CN 为 Y 剥标签文本（ruby 写作「基文〔注音〕」），JP 为对应原文，行号即 Y 物理行号。对齐缺失或行数不等的单元只列 CN 并标注；非 pass 卷由 goal 指定 xhtml 行区间。新一轮重新生成，任务在途时不重写材料。
 - **分派**：按 `plan_chunks` 输出的逐块 goal、共用 context 和 output_schema 派发。context 指向 `templates/chapter-agent-prompt.md`，子代理自行加载并替换 `{{VOL_PREFIX}}`，不逐块抄写模板。按单块上下文、实际并发上限和主代理复核能力分波，不能为压低块数而放大单块。目标字符数以本次脚本输出为准。
 - **验收**：按卷码和块号逐波核对计划、实际 `delegate_task` 参数、接受回执及有效结果。检查每块主区间、context、schema 与模板的必填字段，不能只看任务总数或 schema 非空。仅在怀疑指令未送达时核对相应 kickoff，它不能证明 schema 完整。向运行中的子代理用 `steer` 补发缺失指令，要求它保留自己的发现、不读其他子代理的产出。仅 schema 缺失不重派，实际结果仍须完整校验。交付后另验主区间阅读覆盖；零发现不等于已读完。保留有效产出，只补已核实的缺口。

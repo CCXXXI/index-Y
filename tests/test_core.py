@@ -307,6 +307,37 @@ def test_overlap_uses_positions_not_old_substrings(
     assert f"[0] {label}" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("kind", ["annotated", "lightweight", "unrelated"])
+def test_tag_checks_origin_without_fetching_tags(tmp_path, monkeypatch, kind):
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    repo, head = make_overlap_repo(tmp_path)
+    bare = tmp_path / "origin.git"
+    run_git(repo, "init", "--bare", "-q", str(bare))
+    run_git(repo, "remote", "add", "--no-tags", "origin", str(bare))
+    name = "v20260114T0910" if kind != "unrelated" else "bookmark"
+    args = ("-a", "-m", "release") if kind == "annotated" else ()
+    run_git(repo, "tag", *args, name)
+    run_git(repo, "push", "origin", "HEAD:refs/heads/main", f"refs/tags/{name}")
+    run_git(repo, "tag", "-d", name)
+    before = run_git(bare, "show-ref", "--tags")
+    result = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts/tag.py")],
+        cwd=repo,
+        capture_output=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if kind == "unrelated":
+        assert result.returncode == 0, result
+        tag = result.stdout.strip()
+        assert run_git(bare, "rev-parse", f"refs/tags/{tag}^{{commit}}").strip() == head
+    else:
+        assert result.returncode and "没有新 commits" in result.stderr, result
+        assert (
+            not run_git(repo, "tag") and run_git(bare, "show-ref", "--tags") == before
+        )
+
+
 @pytest.mark.parametrize("bookmark", [None, "local-bookmark", "v20261341T9033"])
 def test_tag_push_retry_succeeds_at_same_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bookmark: str | None
@@ -351,8 +382,9 @@ def test_tag_push_retry_succeeds_at_same_head(
             published.add(tag_name)
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if command[:2] == ["git", "ls-remote"]:
-            tag_name = command[-1].rsplit("/", 1)[-1]
-            stdout = f"refs/tags/{tag_name}\n" if tag_name in published else ""
+            stdout = "".join(
+                f"{head}\trefs/tags/{tag_name}\n" for tag_name in published
+            )
             return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
         return real_run(command, *args, **kwargs)
 

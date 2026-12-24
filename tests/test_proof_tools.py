@@ -954,6 +954,7 @@ def test_plan_chunks_does_not_grow_target_to_limit_chunk_count(
             "<p>xx</p>\n", encoding="utf-8"
         )
     monkeypatch.setattr(module, "resolve_text_dir", lambda _: ("VOL", tmp_path))
+    monkeypatch.setattr(module, "content_files", lambda d: sorted(d.glob("*.xhtml")))
     monkeypatch.setattr(module.jp_align, "vol_code", lambda _: None)
     monkeypatch.setattr(sys, "argv", ["plan_chunks.py", "VOL", "--target-chars", "2"])
 

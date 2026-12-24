@@ -10,7 +10,7 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 末尾印出全部块共用的 context 短指令与 output_schema。分派参数直接取本脚本输出，
 按每块的上下文大小、并发上限和复核能力分波派发。
 切块规则：
-- 只含正文文件（按文件名排序，内容序即顺序）；作品级包装页（Cover/Back_cover/
+- 按 EPUB 的 OPF spine 阅读顺序选取正文；作品级包装页（Cover/Back_cover/
   Illustrations/Information/Introduction/Note/Special 等无内容序后缀）跳过；
 - 小文件合并为一块（整读）；大文件按行界切块，主区间无缝拼接，块间以
   --overlap 行互作上下文（发现只报主区间，由提示词约束）；块数随正文长度增长，
@@ -28,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
+from epub_package import directory_spine
 
 WRAPPER_SUFFIXES = (
     "Cover",
@@ -58,7 +59,9 @@ def resolve_text_dir(vol_arg: str) -> tuple[str, Path]:
 
 def content_files(text_dir: Path) -> list[Path]:
     files = []
-    for p in sorted(text_dir.glob("*.xhtml")):
+    for p in directory_spine(text_dir.parent.parent):
+        if p.parent != text_dir:
+            raise ValueError(f"spine 正文不在 {text_dir}：{p}")
         tail = p.stem.rsplit("-", 1)[-1]  # 作品级包装后缀（带内容序的文件不在此列）
         if tail in WRAPPER_SUFFIXES:
             continue

@@ -1,8 +1,14 @@
 """Build release EPUBs with the OCF-required mimetype entry layout."""
 
 import argparse
+import tempfile
 import zipfile
 from pathlib import Path
+
+if __package__:
+    from .epub_package import validate_epub
+else:
+    from epub_package import validate_epub
 
 
 def package_epub(source: Path, destination: Path) -> None:
@@ -20,20 +26,27 @@ def package_epub(source: Path, destination: Path) -> None:
                     path.relative_to(source).as_posix(),
                     compress_type=zipfile.ZIP_DEFLATED,
                 )
+    validate_epub(destination)
 
 
 def package_release(epub_root: Path, build: Path, tag: str) -> None:
     """Package every volume and collect the EPUBs into the release archive."""
     build.mkdir(parents=True, exist_ok=True)
-    epubs = []
-    for volume in sorted(epub_root.iterdir()):
-        if volume.is_dir():
-            epub = build / f"{volume.name}.epub"
+    volumes = sorted(p for p in epub_root.iterdir() if p.is_dir())
+    if not volumes:
+        raise ValueError(f"{epub_root}: 无可打包卷")
+    with tempfile.TemporaryDirectory(dir=build) as staging:
+        epubs = []
+        for volume in volumes:
+            epub = Path(staging) / f"{volume.name}.epub"
             package_epub(volume, epub)
             epubs.append(epub)
-    with zipfile.ZipFile(build / f"index-Y-{tag}.zip", "w") as archive:
-        for epub in epubs:
-            archive.write(epub, epub.name, compress_type=zipfile.ZIP_DEFLATED)
+        bundle = Path(staging) / f"index-Y-{tag}.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            for epub in epubs:
+                archive.write(epub, epub.name, compress_type=zipfile.ZIP_DEFLATED)
+        for artifact in [*epubs, bundle]:
+            artifact.replace(build / artifact.name)
 
 
 def main() -> None:
