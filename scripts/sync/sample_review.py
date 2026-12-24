@@ -33,7 +33,11 @@ from sync_round import review_root as repo_root
 def save_plan(triage: Path, doc: dict) -> None:
     """先记录同材料检查点，避免升级后因主文件丢失退回首次抽样。"""
     path, checkpoint = (triage / name for name in verdict_io.PLAN_FILES)
-    pr.save_json(checkpoint, {"material": verdict_io.material_key(triage), "plan": doc})
+    version = verdict_io.material_key(triage)
+    ledger = triage / verdict_io.OWNERS_FILE
+    if not ledger.exists():
+        pr.save_json(ledger, verdict_io.task_ledger(triage, version))
+    pr.save_json(checkpoint, {"material": version, "plan": doc})
     pr.save_json(path, doc)
 
 
@@ -109,10 +113,11 @@ def plan() -> int:
         if not blocks:
             print("审查材料 0 块，无需抽样")
             return 0
-        sources = pr.bind_sources(root, blocks)
-        verdicts = verdict_io.load_verdicts(str(triage), blocks)
+        verdicts = pr.prevalidate_verdicts(root, str(triage), blocks)
         if any(v["cls"] == "auto" for v in verdicts.values()):
             raise ValueError("已有抽样放行，请沿原计划执行 --apply")
+        sources = pr.bind_sources(root, blocks)
+        verdicts = verdict_io.load_verdicts(str(triage), blocks)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"审查材料或判定校验失败：{exc}")
         return 1
@@ -165,6 +170,10 @@ def apply() -> int:
             print("审查材料 0 块，无需 apply")
             return 0
         doc = verdict_io.read_plan(triage)
+        verdicts = pr.prevalidate_verdicts(
+            root, str(triage), blocks, reconcile_auto=True
+        )
+        sampling.decisions(doc, blocks, verdicts)  # 计划无效时不刷新快照
         sources = pr.bind_sources(root, blocks)
         verdicts = verdict_io.load_verdicts(str(triage), blocks, reconcile_auto=True)
         missing, escalation, allowed = sampling.decisions(doc, blocks, verdicts)

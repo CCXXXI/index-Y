@@ -59,7 +59,10 @@ JP_REPO = "../index-jp"  # 相对仓库根的位置（AGENTS.md 约定同级目�
 # 原文已按行号对齐，无需关键词检索；行号失配是诚实失败形态，判 unlocated。
 PROMPT_ALIGNED = r"""背景：你在 index-Y 仓库根目录做上游同步分流的审查。任务 JSON 的 blocks 为 [{id, files, old, new, jp_loc}]，old=旧译文，new=上游新译文（《魔禁》系列粉丝翻译修订）。绝大多数改动是正常改进，你的任务是逐块鉴定。
 
-日文原文已与译文逐行对齐（复用上游对齐管线，门禁 0 问题）：每块的 jp_loc 列出 files 各次出现的 {file（译文文件）, line（该文件中译文行号）, jp（对应的日文行剥标签文本）, context（前后行，L行号: 文本）}。直接以 jp 行对照判定，无需检索原文。另附全卷对齐原文供扩大上下文（〔单元 L行号〕前缀，已剥 <rt> 注音和标签）：
+日文原文已与译文逐行对齐（复用上游对齐管线，门禁 0 问题）：每块的 jp_loc 列出 files 各次出现的 {file（译文文件）, line（该文件中译文行号）, jp（对应的日文行剥标签文本）, context（前后行，L行号: 文本）}。直接以 jp 行对照判定。另附全卷对齐原文供扩大上下文（〔单元 L行号〕前缀，已剥 <rt> 注音和标签）：
+@ALIGNED_TXT@
+
+引文核对用的原文分页（每行一页，前缀〔p-NNN〕）：
 @JP_TXT@
 
 判定词汇（固定，不得自造新标签）：
@@ -70,17 +73,17 @@ PROMPT_ALIGNED = r"""背景：你在 index-Y 仓库根目录做上游同步分�
 
 判定规则：
 1. 形式级改动（错字/标点/的地得/空白）凭中文正确性直接判 ok/suspect，cls="form"，jp 留空。
-2. 语义/措辞类改动（词替换、语序、整句重译、增删内容）必须对照 jp_loc 的日文行后再判，cls="semantic"，jp 填从 jp_loc 的 jp 或 context 中逐字复制的片段。通顺不等于正确；看似莫名的改动也可能是原文的忠实再现。新旧都偏离原文时，只在新译更差（错译/反义/增删信息）时判 suspect；新译更忠实或同等 → ok。语义判定必须逐块对照原文，不接受「同批同类已证实」的归纳。
-3. 多文件块（jp_loc 多个出现）：逐处对照，任一处的 jp 行即可作证据。
+2. 语义/措辞类改动（词替换、语序、整句重译、增删内容）必须对照 jp_loc 的日文行后再判，cls="semantic"，jp 填对应的分页原文片段。通顺不等于正确；看似莫名的改动也可能是原文的忠实再现。新旧都偏离原文时，只在新译更差（错译/反义/增删信息）时判 suspect；新译更忠实或同等 → ok。语义判定必须逐块对照原文，不接受「同批同类已证实」的归纳。
+3. 多文件块（jp_loc 多个出现）：逐处对照，可引用任一处对应的分页原文。
 4. 术语统一类（同一 A→B 在多块重复）：仍逐块判，但同一术语对的 jp 证据可引用同一句。
 
-输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制 jp_loc 或对齐原文文件的文本，长句省略处以 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
+输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制分页原文，每个连续片段须在同一页命中，跨页或省略处用 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
 
 FINAL SUMMARY 要求：ok/suspect/unsure/unlocated 各多少；suspect/unsure/unlocated 的 id 各附一句话理由。"""
 
 # 混合任务附加段（任务内仅部分块带 jp_loc 时）：直读块免检索，未定位块走关键词检索。
 HYBRID_NOTE = """
-行号直读块：任务 JSON 中带 jp_loc 字段的块已完成行号对齐定位（{file（译文文件）, line（该文件中译文行号）, jp（对应的日文行剥标签文本）, context（前后行，L行号: 文本）}）——这些块直接以 jp 行对照判定，无需关键词检索；行号失配（jp 行文本与块明显无关）判 unlocated 并注明「行号失配」。不带 jp_loc 的块按上述关键词检索方法定位。verdict 的 jp 字段：直读块从 jp_loc 或对齐原文逐字复制，检索块从分页 txt 逐字复制。全卷对齐原文供扩大上下文（〔单元 L行号〕前缀）：
+行号直读块：任务 JSON 中带 jp_loc 字段的块已完成行号对齐定位（{file（译文文件）, line（该文件中译文行号）, jp（对应的日文行剥标签文本）, context（前后行，L行号: 文本）}）——这些块直接以 jp 行对照判定，无需关键词检索；行号失配（jp 行文本与块明显无关）判 unlocated 并注明「行号失配」。不带 jp_loc 的块按上述关键词检索方法定位。全卷对齐原文供扩大上下文（〔单元 L行号〕前缀）：
 @ALIGNED_TXT@"""
 
 # 豁免原文对照的任务附加段（index-jp no_original.txt 清单内卷）。
@@ -118,7 +121,7 @@ for m in re.finditer("锚点", txt):
     print(txt[max(0, m.start()-120):m.end()+120]); print("---")
 - 锚点优先选：①阿拉伯数字；②汉字专名（注意简繁/和制差异：学园→学園、滨→浜、乐→楽、丰→豊、泷→滝、壶→壺、黑→黒，不确定就多试几种）；③新旧译文共有的罕见实词。一个锚点找不到就换同句另一个。
 
-输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制 txt 原文，长句省略处以 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
+输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制分页原文，每个连续片段须在同一页命中，跨页或省略处用 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
 
 FINAL SUMMARY 要求：ok/suspect/unsure/unlocated 各多少；suspect/unsure/unlocated 的 id 各附一句话理由。"""
 
@@ -413,26 +416,51 @@ def source_versions(root: str, vols: list[str]) -> dict:
     }
 
 
-def preview_snapshots(root: str, blocks: list[dict]) -> dict[str, dict[str, list[str]]]:
-    """在内存按当前权威分页与对齐单元生成快照文本，不写盘。
-
-    供快照文件丢失时的 --pending 预校验；分页原文始终是 originals 基准，
-    不会退化为只凭旧对齐缓存放行。
-    """
-    jp_root = (Path(root) / JP_REPO).resolve()
-    pages = jp_align.original_pages(jp_root) if jp_root.is_dir() else {}
-    aligned = aligned_vols(root)
+def preview_sources(
+    root: str, blocks: list[dict]
+) -> tuple[list[dict], dict[str, list[str]]]:
+    """在内存按当前权威分页重算豁免与分页行，供写盘前预验，不改入参或落盘。"""
+    jp_root = Path(root) / JP_REPO
+    jp_dir = jp_root.resolve() if jp_root.is_dir() else None
+    pages = jp_align.original_pages(jp_dir) if jp_dir else {}
+    exempt = exempt_vols(jp_dir) if jp_dir else set()
     vols = sorted({vol_code(f) for b in blocks for f in b["files"]})
-    preview: dict[str, dict[str, list[str]]] = {}
-    for vol in vols:
-        lines = page_lines(pages.get(vol, []))
-        preview[vol] = {
-            ".txt": lines,
-            ".aligned.txt": aligned_lines(aligned[vol])
-            if lines and vol in aligned
-            else [],
-        }
-    return preview
+    missing_exempt = {v for v in vols if v not in pages and v in exempt}
+    prospective = [b.copy() for b in blocks]
+    mark_exemptions(prospective, missing_exempt)
+    return prospective, {v: page_lines(pages.get(v, [])) for v in vols}
+
+
+def prevalidate_verdicts(
+    root: str,
+    triage: str,
+    blocks: list[dict],
+    *,
+    reconcile_auto: bool = False,
+) -> dict[int, dict]:
+    """写盘前按当前原文分页预验判定；失败时仅落盘已撤销的豁免，不改其他产物。"""
+    prospective, pages = preview_sources(root, blocks)
+    revoked = [
+        i
+        for i, (old, new) in enumerate(zip(blocks, prospective, strict=True))
+        if old.get("jp_exempt") and not new["jp_exempt"]
+    ]
+    if revoked:
+        # 先排除原本就无效的回执或引文，不用坏输入更新豁免。
+        verdict_io.load_verdicts(
+            triage, blocks, reconcile_auto=reconcile_auto, rebuilt=pages
+        )
+    try:
+        return verdict_io.load_verdicts(
+            triage, prospective, reconcile_auto=reconcile_auto, rebuilt=pages
+        )
+    except verdict_io.VerdictError:
+        if revoked:
+            safe = blocks.copy()
+            for i in revoked:
+                safe[i] = prospective[i]
+            save_blocks(triage, safe)
+        raise
 
 
 def check_sources(root: str, blocks: list[dict]) -> None:
@@ -621,21 +649,15 @@ def task_content(
     task_json = os.path.join(chunk_dir, f"task_{n:02d}.json")
     out_jsonl = os.path.join(verdict_dir, f"task_{n:02d}.jsonl")
     task = {"vols": vols_n, "files": files, "blocks": bs, "clusters": clusters}
-    if n_loc == len(bs):
-        jp_lines = "\n".join(
-            f"- {aligned_paths[v]}" for v in vols_n if v in aligned_paths
+    jp_lines = "\n".join(f"- {jp_paths[v]}" for v in vols_n if v in jp_paths)
+    prompt = PROMPT_ALIGNED if n_loc == len(bs) else PROMPT
+    if n_loc:
+        if n_loc < len(bs):
+            prompt += HYBRID_NOTE
+        prompt = prompt.replace(
+            "@ALIGNED_TXT@",
+            "\n".join(f"- {aligned_paths[v]}" for v in vols_n if v in aligned_paths),
         )
-        prompt = PROMPT_ALIGNED
-    else:
-        jp_lines = "\n".join(f"- {jp_paths[v]}" for v in vols_n if v in jp_paths)
-        prompt = PROMPT
-        if n_loc:
-            prompt += HYBRID_NOTE.replace(
-                "@ALIGNED_TXT@",
-                "\n".join(
-                    f"- {aligned_paths[v]}" for v in vols_n if v in aligned_paths
-                ),
-            )
     ex_n = [v for v in vols_n if v in missing_exempt]
     if ex_n:
         prompt += EXEMPT_NOTE.replace("@EXEMPT_VOLS@", "、".join(ex_n))
@@ -672,6 +694,10 @@ def write_task(root: str, triage: str, n: int, bs: list[dict], *sources) -> int:
     name = f"task_{n:02d}"
     save_json(Path(triage) / f"review_chunks/{name}.json", task)
     (Path(triage) / f"review_prompts/{name}.md").write_text(prompt, encoding="utf-8")
+    # 先落持久归属再发布回执：清理旧回执或中断都不能把权限退回旧任务
+    ledger = verdict_io.task_ledger(Path(triage), record["material"])
+    verdict_io.record_task(ledger, n, record)
+    save_json(Path(triage) / verdict_io.OWNERS_FILE, ledger)
     save_json(Path(triage) / f"dispatch/{name}.json", record)
     n_loc = sum("jp_loc" in b for b in task["blocks"])
     cl = "、".join(str(len(c["ids"])) for c in task["clusters"])
@@ -699,7 +725,7 @@ def next_task_number(triage: Path) -> int:
 
 
 def clear_task_outputs(triage: str) -> None:
-    for name in verdict_io.PLAN_FILES:
+    for name in (*verdict_io.PLAN_FILES, verdict_io.OWNERS_FILE):
         path = Path(triage) / name
         path.unlink(missing_ok=True)
         path.with_suffix(".json.tmp").unlink(missing_ok=True)
@@ -740,11 +766,7 @@ def main() -> int:
     if args.pending:
         try:
             previous = current_blocks(triage, blocks)
-            verdict_io.load_verdicts(
-                triage,
-                previous,
-                rebuilt=preview_snapshots(root, previous),
-            )
+            prevalidate_verdicts(root, triage, previous)
         except (ValueError, OSError) as exc:
             print(f"续审校验失败：{exc}")
             return 1

@@ -711,8 +711,14 @@ def test_sample_apply_rebinds_current_jp_before_verdict_validation(
     real_build_jp_text = pr.build_jp_text
     blocks = [block(i) for i in range(5)]
     records = [verdict(0, cls="semantic", jp="陈旧原文")]
-    records.extend(verdict(i) for i in range(1, 4))
-    sr, root = sample_root(tmp_path, monkeypatch, blocks, records)
+    records.extend(verdict(i) for i in (1, 3, 4))
+    sr, root = sample_root(
+        tmp_path,
+        monkeypatch,
+        blocks,
+        records,
+        groups=sample_group([0, 1, 3, 4], [2]),
+    )
     monkeypatch.setattr(sr.pr, "build_jp_text", real_build_jp_text)
     stale = root / ".triage/jp_text/S1_01.txt"
     stale.parent.mkdir(parents=True)
@@ -720,13 +726,27 @@ def test_sample_apply_rebinds_current_jp_before_verdict_validation(
     page = tmp_path / "index-jp" / VOL / "item/xhtml/p001.xhtml"
     page.parent.mkdir(parents=True)
     page.write_text("<p>本轮原文</p>", encoding="utf-8")
+    triage = root / ".triage"
+    before = {p: p.read_bytes() for p in triage.rglob("*") if p.is_file()}
 
     with contextlib.redirect_stdout(io.StringIO()):
         rc = sr.apply()
 
     assert rc == 1
-    assert "本轮原文" in stale.read_text(encoding="utf-8")
+    assert stale.read_text(encoding="utf-8") == "陈旧原文"
     assert not (root / ".triage/verdicts/auto_sample.jsonl").exists()
+    assert {p: p.read_bytes() for p in triage.rglob("*") if p.is_file()} == before
+
+    records[0]["jp"] = "本轮原文"
+    (triage / "verdicts/manual.jsonl").write_text(
+        "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in records),
+        encoding="utf-8",
+    )
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = sr.apply()
+    assert rc == 0, out.getvalue()
+    assert "本轮原文" in stale.read_text(encoding="utf-8")
 
 
 def test_sample_plan_builds_jp_for_every_block_file_volume(
@@ -881,29 +901,53 @@ def test_returned_original_revokes_empty_semantic_approval(
 
 
 @pytest.mark.parametrize(
-    "source,allowed",
+    "txt,aligned,jp,allowed",
     [
-        ("〔p-1〕甲\n〔p-2〕乙", False),
-        ("〔S1_01-01 L0001〕甲\n〔S1_01-02 L0002〕乙", False),
-        ("〔S1_01-01 L0001〕甲\n〔S1_01-01 L0002〕乙", True),
+        ("〔p-1〕甲\n〔p-2〕乙", None, "甲乙", False),
+        (
+            "〔p-1〕甲\n〔p-2〕乙",
+            "〔S1_01-01 L0001〕甲\n〔S1_01-01 L0002〕乙",
+            "甲乙",
+            False,
+        ),
+        (
+            "〔p-1〕甲\n〔p-2〕乙",
+            "〔S1_01-01 L0001〕甲乙\n〔S1_01-01 L0002〕",
+            "甲…乙",
+            True,
+        ),
+        ("〔p-1〕甲\n〔p-2〕乙", "〔S1_01-01 L1〕甲\n〔S1_01-02 L1〕乙", "甲乙", False),
+        ("〔p-1〕同页连续句", None, "同页连续", True),
+        (None, "〔S1_01-01 L0001〕仅在对齐文件", "仅在对齐文件", False),
+        ("〔p-1〕真实分页句", "〔S1_01-01 L0001〕仅在对齐文件", "仅在对齐文件", False),
+        ("〔p-1〕真实分页句", "〔S1_01-01 L0001〕仅在对齐文件", "真实分页句", True),
+    ],
+    ids=[
+        "cross-page-pages",
+        "cross-page-same-unit",
+        "cross-page-ellipsis",
+        "cross-page-different-units",
+        "same-page",
+        "aligned-only",
+        "stale-aligned-quote",
+        "stale-aligned-ignored",
     ],
 )
-def test_evidence_must_stay_in_one_file(tmp_path, monkeypatch, source, allowed):
+def test_evidence_must_stay_in_one_page(
+    tmp_path, monkeypatch, txt, aligned, jp, allowed
+):
     av, root = aggregate_root(
         tmp_path,
         monkeypatch,
         [block()],
-        [json.dumps(verdict(cls="semantic", jp="甲乙"))],
+        [json.dumps(verdict(cls="semantic", jp=jp))],
     )
-    dst = (
-        root
-        / ".triage/jp_text"
-        / ("S1_01.aligned.txt" if " L" in source else "S1_01.txt")
-    )
-    dst.parent.mkdir()
-    dst.write_text(source, encoding="utf-8")
-    if " L" in source:
-        (dst.parent / "S1_01.txt").write_text("〔p-1〕甲\n〔p-2〕乙", encoding="utf-8")
+    jp_dir = root / ".triage/jp_text"
+    jp_dir.mkdir(parents=True)
+    if txt is not None:
+        (jp_dir / "S1_01.txt").write_text(txt, encoding="utf-8")
+    if aligned is not None:
+        (jp_dir / "S1_01.aligned.txt").write_text(aligned, encoding="utf-8")
     assert (av.main() == 0) == allowed
 
 

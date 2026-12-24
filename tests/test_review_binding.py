@@ -198,7 +198,10 @@ def test_verdict_bound_to_dispatch_and_content(review, monkeypatch):
         path.write_text(line, encoding="utf-8")
         assert av.main() == 1
         path.unlink()
+    (vd / "task_00.jsonl").write_text(one, encoding="utf-8")
     (vd / "task_01.jsonl").write_text(two + answer(triage, 1, 0), encoding="utf-8")
+    assert av.main() == 1
+    (vd / "task_00.jsonl").unlink()
     assert av.main() == 1
     (vd / "task_01.jsonl").write_text(two, encoding="utf-8")
     (vd / "manual.jsonl").write_text(one, encoding="utf-8")
@@ -452,3 +455,296 @@ def test_lost_plan_cannot_be_reset_by_full_review(review):
     assert run_argv(sr.pr.main, "--pending") == 1
     assert sr.apply() == 0
     assert path.read_bytes() == plan
+
+
+def old_task_lines(triage, n, ids, key, kind="ok"):
+    return "".join(answer(triage, n, i, key=key, kind=kind) for i in ids)
+
+
+@pytest.mark.parametrize("late", ["none", "before", "after", "legacy"])
+def test_sampling_after_pending_never_revives_reassigned_answers(review, late):
+    sr, av, triage, _, unit, prepare = review
+    prepare(14)
+    key0 = json.loads((triage / "dispatch/task_00.json").read_bytes())["task_key"]
+    out0 = triage / "verdicts/task_00.jsonl"
+    out0.write_text(answer(triage, 0, 0, key=key0), encoding="utf-8")
+    unit.write_text("<p>对应原文</p>\n<p>换源后的对齐上下文</p>\n", encoding="utf-8")
+    assert run_argv(sr.pr.main, "--pending") == 0
+    assert not (triage / "verdicts/task_01.jsonl").exists()
+    key1 = json.loads((triage / "dispatch/task_01.json").read_bytes())["task_key"]
+    assert key1 != key0
+
+    if late == "legacy":
+        (triage / "task_owners.json").unlink()
+    if late == "before":
+        out0.write_text(old_task_lines(triage, 0, range(14), key0), encoding="utf-8")
+        assert av.main() == 1
+    before = out0.read_bytes()
+    assert sr.plan() == 0
+    assert out0.read_bytes() == before
+    doc = json.loads((triage / "sample_plan.json").read_bytes())
+    assert doc["prior"] == [0]
+    (group,) = doc["groups"]
+    sampled, deferred = group["sampled"], group["deferred"]
+    assert 2 in deferred and len(deferred) == 9
+    (current,) = doc["tasks"]
+    ck = json.loads((triage / f"dispatch/task_{current:02d}.json").read_bytes())[
+        "task_key"
+    ]
+    assert ck not in {key0, key1}
+    out_cur = triage / f"verdicts/task_{current:02d}.jsonl"
+
+    if late in ("after", "legacy"):
+        out0.write_text(
+            old_task_lines(triage, 0, [0, *deferred], key0), encoding="utf-8"
+        )
+    out_cur.write_text(
+        "".join(
+            answer(
+                triage,
+                current,
+                i,
+                key=ck,
+                kind="suspect" if i == sampled[-1] else "ok",
+            )
+            for i in sampled
+        ),
+        encoding="utf-8",
+    )
+    esc_tasks = None
+    for _ in range(2):
+        assert sr.apply() == 0
+        doc = json.loads((triage / "sample_plan.json").read_bytes())
+        assert set(doc["upgraded"]) == set(deferred)
+        assert doc["escalation_tasks"]
+        if esc_tasks is None:
+            esc_tasks = list(doc["escalation_tasks"])
+        assert doc["escalation_tasks"] == esc_tasks
+        assert av.main() == 1
+        assert not (triage / "verdicts/auto_sample.jsonl").exists()
+
+    blocks = sr.pr.current_blocks(str(triage))
+    got = sr.pr.verdict_io.load_verdicts(str(triage), blocks)
+    assert set(got) == {0, *sampled}
+    assert got[0]["source"] == "task_00.jsonl"
+
+    covered = set()
+    for n in esc_tasks:
+        chunk = json.loads((triage / f"review_chunks/task_{n:02d}.json").read_bytes())
+        ids = [b["id"] for b in chunk["blocks"]]
+        covered.update(ids)
+        (triage / f"verdicts/task_{n:02d}.jsonl").write_text(
+            old_task_lines(triage, n, ids, chunk["task_key"]), encoding="utf-8"
+        )
+    assert covered == set(deferred)
+    assert sr.apply() == 0
+    assert av.main() == 0
+    suspect = json.loads((triage / "verdict_suspect.json").read_bytes())
+    assert [item["id"] for item in suspect] == [sampled[-1]]
+
+
+def test_lost_latest_receipt_and_reused_number_late_keys_stay_stale(review):
+    sr, av, triage, _, unit, prepare = review
+    prepare(14)
+    key0 = json.loads((triage / "dispatch/task_00.json").read_bytes())["task_key"]
+    out0 = triage / "verdicts/task_00.jsonl"
+    out0.write_text(answer(triage, 0, 0, key=key0), encoding="utf-8")
+    unit.write_text("<p>对应原文</p>\n<p>丢回执前的对齐变化</p>\n", encoding="utf-8")
+    assert run_argv(sr.pr.main, "--pending") == 0
+    key1 = json.loads((triage / "dispatch/task_01.json").read_bytes())["task_key"]
+
+    (triage / "dispatch/task_01.json").unlink()
+    out0.write_text(old_task_lines(triage, 0, range(14), key0), encoding="utf-8")
+    out1 = triage / "verdicts/task_01.jsonl"
+    late1 = old_task_lines(triage, 1, range(1, 14), key1)
+    out1.write_text(late1, encoding="utf-8")
+    blocks = sr.pr.current_blocks(str(triage))
+    assert set(sr.pr.verdict_io.load_verdicts(str(triage), blocks)) == {0}
+    assert av.main() == 1
+
+    out1.unlink()
+    assert sr.plan() == 0
+    doc = json.loads((triage / "sample_plan.json").read_bytes())
+    (group,) = doc["groups"]
+    sampled, deferred = group["sampled"], group["deferred"]
+    (current,) = doc["tasks"]
+    assert current == 1
+    ck = json.loads((triage / f"dispatch/task_{current:02d}.json").read_bytes())[
+        "task_key"
+    ]
+    target = triage / f"verdicts/task_{current:02d}.jsonl"
+    target.write_text(
+        late1
+        + "".join(
+            answer(
+                triage,
+                current,
+                i,
+                key=ck,
+                kind="suspect" if i == sampled[-1] else "ok",
+            )
+            for i in sampled
+        ),
+        encoding="utf-8",
+    )
+    assert sr.apply() == 0
+    assert not (triage / "verdicts/auto_sample.jsonl").exists()
+    assert av.main() == 1
+    doc = json.loads((triage / "sample_plan.json").read_bytes())
+    assert set(doc["upgraded"]) == set(deferred)
+
+    for n in doc["escalation_tasks"]:
+        chunk = json.loads((triage / f"review_chunks/task_{n:02d}.json").read_bytes())
+        (triage / f"verdicts/task_{n:02d}.jsonl").write_text(
+            old_task_lines(
+                triage, n, [b["id"] for b in chunk["blocks"]], chunk["task_key"]
+            ),
+            encoding="utf-8",
+        )
+    assert sr.apply() == 0
+    assert av.main() == 0
+
+
+def test_broken_task_repair_and_manual_review_keep_ownership(review):
+    sr, av, triage, _, _, prepare = review
+    prepare(14)
+    key0 = json.loads((triage / "dispatch/task_00.json").read_bytes())["task_key"]
+    out0 = triage / "verdicts/task_00.jsonl"
+    out0.write_text(answer(triage, 0, 0, key=key0), encoding="utf-8")
+    assert sr.plan() == 0
+    doc = json.loads((triage / "sample_plan.json").read_bytes())
+    (group,) = doc["groups"]
+    sampled, deferred = group["sampled"], group["deferred"]
+    current = doc["tasks"][0]
+    (triage / f"review_prompts/task_{current:02d}.md").unlink()
+    (triage / f"dispatch/task_{current:02d}.json").unlink()
+    with out0.open("a", encoding="utf-8") as f:
+        f.write(old_task_lines(triage, 0, sampled, key0))
+
+    for _ in range(2):
+        assert sr.apply() == 0
+        blocks = sr.pr.current_blocks(str(triage))
+        assert set(sr.pr.verdict_io.load_verdicts(str(triage), blocks)) == {0}
+
+    rows = [
+        {
+            "id": i,
+            "verdict": "ok",
+            "cls": "form",
+            "jp": "",
+            "reason": "主代理手工补审",
+        }
+        for i in deferred
+    ]
+    (triage / "verdicts/manual.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+    for p in sorted((triage / "review_chunks").glob("task_*.json")):
+        n = int(p.stem.split("_")[1])
+        if n == 0:
+            continue
+        chunk = json.loads(p.read_bytes())
+        ids = [b["id"] for b in chunk["blocks"] if b["id"] in sampled]
+        (triage / f"verdicts/task_{n:02d}.jsonl").write_text(
+            old_task_lines(triage, n, ids, chunk["task_key"]), encoding="utf-8"
+        )
+    assert sr.apply() == 0
+    assert av.main() == 0
+    verdicts = sr.pr.verdict_io.load_verdicts(str(triage), blocks)
+    assert all(verdicts[i]["source"] == "manual.jsonl" for i in deferred)
+
+
+def test_owner_ledger_resets_on_rebuild_and_rotates_with_round(review, monkeypatch):
+    sr, _, triage, _, _, prepare = review
+    prepare(4)
+    ledger = triage / "task_owners.json"
+    assert ledger.is_file()
+    sr.pr.clear_task_outputs(str(triage))
+    assert not ledger.exists()
+
+    prepare(4)
+    assert ledger.is_file()
+    ledger.unlink()
+    (triage / "verdicts/task_00.jsonl").write_text(answer(triage), encoding="utf-8")
+    blocks = sr.pr.current_blocks(str(triage))
+    assert set(sr.pr.verdict_io.load_verdicts(str(triage), blocks)) == {0}
+
+    sr.pr.clear_task_outputs(str(triage))
+    prepare(4)
+    assert (triage / "task_owners.json").is_file()
+    tt = importlib.import_module("triage_text")
+    monkeypatch.setattr(tt, "STATE_DIR", str(triage))
+    tt.clean_scratch()
+    assert not (triage / "task_owners.json").exists()
+    assert (triage / "prev/task_owners.json").is_file()
+
+
+@pytest.mark.parametrize("bad", ["material", "owners", "keys"])
+def test_damaged_ledger_does_not_authorize_old_receipts(review, bad):
+    sr, av, triage, _, _, prepare = review
+    prepare()
+    (triage / "verdicts/task_00.jsonl").write_text(answer(triage), encoding="utf-8")
+    assert av.main() == 0
+    ledger = triage / "task_owners.json"
+    doc = json.loads(ledger.read_bytes())
+    doc[bad] = None
+    ledger.write_text(json.dumps(doc), encoding="utf-8")
+    before = triage_files(triage)
+    assert av.main() == 1
+    assert sr.plan() == 1
+    assert triage_files(triage) == before
+
+
+def test_interrupted_plan_dispatch_does_not_revive_old_answers(review, monkeypatch):
+    sr, av, triage, _, unit, prepare = review
+    prepare(14)
+    key0 = json.loads((triage / "dispatch/task_00.json").read_bytes())["task_key"]
+    out0 = triage / "verdicts/task_00.jsonl"
+    out0.write_text(answer(triage, 0, 0, key=key0), encoding="utf-8")
+    unit.write_text("<p>对应原文</p>\n<p>中断前的对齐变化</p>\n", encoding="utf-8")
+    assert run_argv(sr.pr.main, "--pending") == 0
+    out0.write_text(old_task_lines(triage, 0, range(14), key0), encoding="utf-8")
+
+    real_save_json = sr.pr.save_json
+    failed = False
+
+    def flaky_save_json(path, data):
+        nonlocal failed
+        if not failed and Path(path).parent.name == "dispatch":
+            failed = True
+            raise RuntimeError("模拟写回执前中断")
+        return real_save_json(path, data)
+
+    monkeypatch.setattr(sr.pr, "save_json", flaky_save_json)
+    with pytest.raises(RuntimeError, match="模拟写回执前中断"):
+        sr.plan()
+    assert failed
+    monkeypatch.setattr(sr.pr, "save_json", real_save_json)
+
+    out0.write_text(old_task_lines(triage, 0, range(14), key0), encoding="utf-8")
+    assert av.main() == 1
+    for _ in range(2):
+        assert sr.apply() == 0
+    doc = json.loads((triage / "sample_plan.json").read_bytes())
+    assert not doc["upgraded"] and not (triage / "verdicts/auto_sample.jsonl").exists()
+    for p in sorted((triage / "review_chunks").glob("task_*.json")):
+        n = int(p.stem.split("_")[1])
+        if n == 0:
+            continue
+        chunk = json.loads(p.read_bytes())
+        out = triage / f"verdicts/task_{n:02d}.jsonl"
+        ids = [
+            b["id"]
+            for b in chunk["blocks"]
+            if b["id"]
+            not in sr.pr.verdict_io.load_verdicts(
+                str(triage), sr.pr.current_blocks(str(triage))
+            )
+        ]
+        if ids:
+            out.write_text(
+                old_task_lines(triage, n, ids, chunk["task_key"]), encoding="utf-8"
+            )
+    assert sr.apply() == 0
+    assert av.main() == 0

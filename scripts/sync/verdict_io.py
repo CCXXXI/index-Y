@@ -13,6 +13,7 @@ import jp_align
 import sampling
 
 PLAN_FILES = ("sample_plan.json", "sample_plan_mirror.json")
+OWNERS_FILE = "task_owners.json"
 VERDICTS = {"ok", "suspect", "unsure", "unlocated"}
 CLASSES = {"form", "semantic", "auto"}
 REQUIRED_FIELDS = ("id", "verdict", "cls", "jp", "reason")
@@ -80,56 +81,36 @@ def norm_jp(s: str) -> str:
     return re.sub(r"\s+", "", s)
 
 
-def source_texts(lines, aligned: bool) -> list[str]:
-    """每页各自核验；对齐语料仅在同一单元内接行，正文中的〔…〕不是标签。"""
-    texts = []
-    previous = None
-    for line in lines:
-        if aligned and (match := re.match(r"〔([^〕]+) L\d+〕", line)):
-            unit = match[1]
-            if unit != previous:
-                texts.append([])
-            texts[-1].append(norm_jp(line[match.end() :]))
-            previous = unit
-        else:
-            texts.append([norm_jp(re.sub(r"^〔[^〕]+〕", "", line))])
-            previous = None
-    return ["".join(parts) for parts in texts]
-
-
 def validate_evidence(
     triage: str,
     blocks: list[dict],
     verdicts: dict[int, dict],
-    rebuilt: dict[str, dict[str, list[str]]] | None = None,
+    rebuilt: dict[str, list[str]] | None = None,
 ) -> None:
-    """非豁免语义判定必须有真实原文；引文片段可在块的任一涉及卷中命中。
+    """非豁免语义判定必须有真实原文；每段连续引文须在同一原文页内命中。
 
-    rebuilt 提供按当前权威分页/对齐单元在内存重建的快照行时，不依赖盘上快照，
-    避免快照文件丢失时误判或仅凭旧对齐文本放行。
+    rebuilt 提供按当前权威分页在内存重建的分页行（卷码→分页行）时，不依赖盘上
+    分页快照，避免快照文件丢失时误判；对齐文本不参与引文举证。
     """
     jp_cache: dict[str, list[str]] = {}
-    originals: dict[str, str] = {}
     errors: list[str] = []
 
     def sources(vol: str) -> list[str]:
         if vol not in jp_cache:
-            texts = []
-            for suffix in (".txt", ".aligned.txt"):
-                if rebuilt is None:
-                    path = os.path.join(triage, "jp_text", f"{vol}{suffix}")
-                    lines = (
-                        Path(path).read_text(encoding="utf-8").splitlines()
-                        if os.path.exists(path)
-                        else None
-                    )
-                else:
-                    lines = rebuilt.get(vol, {}).get(suffix)
-                if lines is not None:
-                    texts.extend(source_texts(lines, suffix == ".aligned.txt"))
-                if suffix == ".txt":
-                    originals[vol] = "".join(texts)
-            jp_cache[vol] = texts
+            if rebuilt is None:
+                path = os.path.join(triage, "jp_text", f"{vol}.txt")
+                lines = (
+                    Path(path).read_text(encoding="utf-8").splitlines()
+                    if os.path.exists(path)
+                    else None
+                )
+            else:
+                lines = rebuilt.get(vol)
+            jp_cache[vol] = (
+                [norm_jp(re.sub(r"^〔[^〕]+〕", "", line)) for line in lines]
+                if lines is not None
+                else []
+            )
         return jp_cache[vol]
 
     for block_id, value in sorted(verdicts.items()):
@@ -160,15 +141,13 @@ def validate_evidence(
                 continue
             if vol not in vols:
                 vols.append(vol)
-        available = [(vol, text) for vol in vols for text in sources(vol)]
-        if not available:
+        pages = [page for vol in vols for page in sources(vol)]
+        if not pages:
             errors.append(f"id {block_id}: 涉及卷 {vols} 无 jp_text 而 jp 引用非空")
             continue
         for part in parts:
-            # 命中同一页或同一对齐单元，且原始分页亦有此串。不能只凭旧缓存举证。
-            if not any(
-                part in text and part in originals[vol] for vol, text in available
-            ):
+            # 省略号分段逐段核验，每段完整落在某一原文页内。
+            if not any(part in page for page in pages):
                 errors.append(
                     f"id {block_id}: jp 引用不在涉及卷 {vols} 原文中"
                     f"（待核实）: {part[:60]}"
@@ -177,33 +156,62 @@ def validate_evidence(
         raise VerdictError("\n".join(errors))
 
 
-def current_task_owners(triage: Path, version: str) -> dict[int, int]:
-    """各块当前可提交的任务号：同材料派发记录中最近一次包含该块的任务。
+def record_task(ledger: dict, number: int, record: dict) -> None:
+    key = record["task_key"]
+    keys = ledger["keys"].setdefault(str(number), [])
+    if key not in keys:
+        keys.append(key)
+    for bid in record["ids"]:
+        ledger["owners"][str(bid)] = [number, key]
 
-    续排与升级补派均使用更大的新任务号；未被重新派发的已完成块仍归原任务。
-    """
-    owners: dict[int, int] = {}
-    ddir = triage / "dispatch"
-    for path in ddir.glob("task_*.json"):
-        match = re.fullmatch(r"task_(\d+)\.json", path.name)
-        if not match:
-            continue
-        number = int(match[1])
-        record = json.loads(path.read_bytes())
-        if (
-            not isinstance(record, dict)
-            or record.get("material") != version
-            or not isinstance(record.get("ids"), list)
-        ):
-            continue
-        for bid in record["ids"]:
-            if (
-                isinstance(bid, int)
-                and not isinstance(bid, bool)
-                and number > owners.get(bid, -1)
+
+def task_ledger(triage: Path, version: str) -> dict:
+    """按块保留最后派发，回执清理和任务号复用都不能恢复旧权限。"""
+    path = triage / OWNERS_FILE
+    if not path.exists():
+        # 兼容尚无账本的在途轮次，按任务号重建；清理回执前须持久化。
+        ledger = {"material": version, "owners": {}, "keys": {}}
+        receipts = sorted(
+            (int(m[1]), p)
+            for p in (triage / "dispatch").glob("task_*.json")
+            if (m := re.fullmatch(r"task_(\d+)\.json", p.name))
+        )
+        for number, p in receipts:
+            record = json.loads(p.read_bytes())
+            if not (
+                isinstance(record, dict)
+                and record.get("material") == version
+                and isinstance(record.get("task_key"), str)
+                and isinstance(record.get("ids"), list)
+                and all(type(i) is int for i in record["ids"])
             ):
-                owners[bid] = number
-    return owners
+                raise VerdictError(f"无法从 {p.name} 确认本轮派发")
+            record_task(ledger, number, record)
+        return ledger
+
+    doc = json.loads(path.read_bytes())
+    if not (
+        isinstance(doc, dict)
+        and doc.get("material") == version
+        and isinstance(doc.get("owners"), dict)
+        and isinstance(doc.get("keys"), dict)
+        and all(
+            n.isdigit()
+            and isinstance(keys, list)
+            and all(isinstance(k, str) for k in keys)
+            for n, keys in doc["keys"].items()
+        )
+        and all(
+            bid.isdigit()
+            and isinstance(entry, list)
+            and len(entry) == 2
+            and type(entry[0]) is int
+            and entry[1] in doc["keys"].get(str(entry[0]), [])
+            for bid, entry in doc["owners"].items()
+        )
+    ):
+        raise VerdictError("任务归属账本损坏或与当前材料不符")
+    return doc
 
 
 def load_verdicts(
@@ -211,7 +219,7 @@ def load_verdicts(
     blocks: list[dict],
     *,
     reconcile_auto: bool = False,
-    rebuilt: dict[str, dict[str, list[str]]] | None = None,
+    rebuilt: dict[str, list[str]] | None = None,
 ) -> dict[int, dict]:
     """读取全部 verdict；任一记录非法则拒绝整批，不返回部分结果。
 
@@ -226,7 +234,7 @@ def load_verdicts(
     if not os.path.isdir(vdir):
         return verdicts
     version = material_key(Path(triage))
-    owners = current_task_owners(Path(triage), version)
+    ledger = task_ledger(Path(triage), version)
     for fname in sorted(f for f in os.listdir(vdir) if f.endswith(".jsonl")):
         dispatch = None
         task_match = re.fullmatch(r"task_(\d+)\.jsonl", fname)
@@ -263,20 +271,35 @@ def load_verdicts(
                     "manual.jsonl",
                     "auto.jsonl",
                     "auto_sample.jsonl",
-                } and not (
-                    isinstance(dispatch, dict)
-                    and dispatch.get("material") == version
-                    and dispatch.get("task_key")
-                    and dispatch["task_key"] == value.get("task_key")
-                    and block_id in dispatch.get("ids", [])
-                ):
-                    errors.append(
-                        f"{where}: id {block_id} 不属于本轮派发或任务版本不符"
+                }:
+                    task_key = value.get("task_key")
+                    known = my_num is not None and task_key in ledger["keys"].get(
+                        str(my_num), []
                     )
-                    continue
-                if my_num is not None and my_num != owners.get(block_id, my_num):
-                    stale.append(f"{where} 的 id {block_id}")
-                    continue
+                    if known and (
+                        dispatch is None
+                        or (
+                            isinstance(dispatch, dict)
+                            and dispatch.get("task_key") != task_key
+                        )
+                    ):
+                        # 同号任务的历史回执被清理或替换，绝不计入当前覆盖。
+                        stale.append(f"{where} 的 id {block_id}")
+                        continue
+                    if not (
+                        known
+                        and isinstance(dispatch, dict)
+                        and dispatch.get("material") == version
+                        and isinstance(dispatch.get("ids"), list)
+                        and block_id in dispatch["ids"]
+                    ):
+                        errors.append(
+                            f"{where}: id {block_id} 不属于本轮派发或任务版本不符"
+                        )
+                        continue
+                    if ledger["owners"].get(str(block_id)) != [my_num, task_key]:
+                        stale.append(f"{where} 的 id {block_id}")
+                        continue
                 if block_id in verdicts:
                     errors.append(f"{where}: 重复 id {block_id}")
                     continue
