@@ -49,7 +49,7 @@ uv run python scripts/sync/upstream_context.py       # 上游上下文导出 + c
 # --finish：check_y_freshness →（规则在场时延迟落地流程）→ check_y_jp_alignment → triage_text --commit
 ```
 
-脚本间共享状态在仓库根目录 `.triage/`（已 gitignore）。轮转范围见 `triage_text.clean_scratch`，不要把 `recovery/` 中的历史 pin 归档当审查草稿。推进 pin 后按 `AGENTS.md` 的灾难恢复说明续建、核验并另存归档。
+脚本间共享状态在仓库根目录 `.triage/`（已 gitignore）。轮转范围见 `triage_text.clean_scratch`，不要把 `recovery/` 中的历史 pin 归档当审查草稿。
 
 **数据模型**：`index-X/` 是上游仓库的 submodule（pin = superproject HEAD 的 gitlink，
 即上轮同步点），X 语料即其 `EPUB/` 树。X 侧「旧」= pin，「新」= submodule HEAD，轮内恒定。
@@ -216,6 +216,8 @@ uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用�
 入仓），直至输出「工作区已清零」。
 
 ## 4. 收尾
+
+只要实际推进了 pin（包括挂起或规则延迟提交导致的非零退出），按 `AGENTS.md`「X 历史备份」另跑 `uv run python scripts/sync/backup_x.py` 核对远端。缺口与同步状态分开报告，把脚本给出的补传命令交维护者手动执行。不能因备份未完成而重复提交同步或覆盖旧引用。
 
 `--finish` 先跑 check_y_freshness（不变式前提），再按 rules/ 是否有在途改动分路：
 

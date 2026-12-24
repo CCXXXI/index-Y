@@ -42,12 +42,22 @@ def historical_pins() -> set[str]:
 def bare(
     repo: Path, *args: str, objects: str | None = None, data: bytes | None = None
 ) -> bytes:
-    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_NO_REPLACE_OBJECTS="1")
+    # 恢复库不继承本机 URL 改写、额外推送目标或对象库。
+    env = dict(
+        os.environ,
+        GIT_NO_LAZY_FETCH="1",
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_COUNT="0",
+    )
     for name in (
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_OBJECT_DIRECTORY",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_COMMON_DIR",
     ):
         env.pop(name, None)
     if objects:
@@ -69,33 +79,46 @@ def register(repo: Path, pins: set[str], objects: str | None = None) -> None:
     bare(repo, "update-ref", "--stdin", objects=objects, data=refs.encode())
 
 
+def check_objects(repo: Path, pins: set[str]) -> None:
+    """核验完整对象图与每个 pin 实际消费的 EPUB 子树。"""
+    bare(repo, "fsck", "--full", "--no-reflogs", "--no-dangling")
+    paths = "".join(f"{p}:EPUB\n" for p in pins)
+    types = bare(
+        repo, "cat-file", "--batch-check=%(objecttype)", data=paths.encode()
+    ).splitlines()
+    if types != [b"tree"] * len(pins):
+        raise ValueError("归档中有 pin 缺少 EPUB 树")
+
+
+def restore_bundle(repo: Path, bundle: Path, pins: set[str]) -> None:
+    """只在空仓库还原所需引用，不借用本机 X 对象。"""
+    bare(repo, "bundle", "verify", str(bundle))
+    heads = bare(repo, "bundle", "unbundle", str(bundle)).decode().splitlines()
+    if missing := {f"{p} refs/heads/pins/{p}" for p in pins} - set(heads):
+        raise ValueError(f"归档缺少 pin 引用：{sorted(missing)}")
+    register(repo, pins)
+    check_objects(repo, pins)
+
+
 def verify(bundle: Path, pins: set[str]) -> None:
-    """在不借用 X 对象的空仓库中还原引用，核验完整对象图与 EPUB 子树。"""
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
         bare(repo, "init", "--bare", "-q")
-        bare(repo, "bundle", "verify", str(bundle))
-        heads = bare(repo, "bundle", "unbundle", str(bundle)).decode().splitlines()
-        if missing := {f"{p} refs/heads/pins/{p}" for p in pins} - set(heads):
-            raise ValueError(f"归档缺少 pin 引用：{sorted(missing)}")
-        register(repo, pins)
-        bare(repo, "fsck", "--full", "--no-reflogs", "--no-dangling")
-        paths = "".join(f"{p}:EPUB\n" for p in pins)
-        types = bare(
-            repo, "cat-file", "--batch-check=%(objecttype)", data=paths.encode()
-        ).splitlines()
-        if types != [b"tree"] * len(pins):
-            raise ValueError("归档中有 pin 缺少 EPUB 树")
+        restore_bundle(repo, bundle, pins)
+
+
+def x_objects() -> str:
+    return (
+        gitx("rev-parse", "--path-format=absolute", "--git-path", "objects")
+        .decode()
+        .strip()
+    )
 
 
 def create(bundle: Path, pins: set[str], base: Path | None) -> None:
     if bundle.exists():
         raise FileExistsError(f"拒绝覆盖已有归档：{bundle}")
-    objects = (
-        gitx("rev-parse", "--path-format=absolute", "--git-path", "objects")
-        .decode()
-        .strip()
-    )
+    objects = x_objects()
     bundle.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=bundle.parent) as tmp:
         repo = Path(tmp)

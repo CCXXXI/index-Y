@@ -547,6 +547,10 @@ def commit_changes(
         if body:
             args += ["-m", body]
         git(*args)
+        if need_bump:
+            print(
+                "pin 已推进；另行检查私有备份：uv run python scripts/sync/backup_x.py"
+            )
         # pin 已推进：同步 ref 状态失效（挂起残留同理，下一轮从新 pin 起算）
         clear_sync_ref()
 

@@ -1,5 +1,6 @@
 """真实 Git 索引：挂起、改名、重试与审查材料的生命周期。"""
 
+import importlib
 import json
 import os
 import subprocess
@@ -93,9 +94,10 @@ def test_hold_survives_unstaging_and_retry(repo: Path, rename: bool):
         json.dumps([{"id": 0, "annotations": ["保留"]}]), encoding="utf-8"
     )
     before = materials.read_bytes()
-    for _ in range(2):
+    for attempt in range(2):
         result = run(repo, "triage_text.py", "--commit")
         assert result.returncode == 1 and "挂起" in result.stdout, result
+        assert ("backup_x.py" in result.stdout) == (attempt == 0)
         assert not git(repo, "ls-tree", "HEAD", "--", "EPUB/" + rel)
         assert git(repo, "ls-tree", "HEAD", "--", "EPUB/旧卷/old.xhtml")
         assert rel in hold.read_text(encoding="utf-8")
@@ -103,6 +105,7 @@ def test_hold_survives_unstaging_and_retry(repo: Path, rename: bool):
     hold.write_text("", encoding="utf-8")
     result = run(repo, "triage_text.py", "--commit")
     assert result.returncode == 0, result
+    assert "backup_x.py" not in result.stdout
     assert git(repo, "show", "HEAD:EPUB/" + rel) == new.read_bytes()
     assert not git(repo, "status", "--porcelain")
 
@@ -221,3 +224,139 @@ def test_rewritten_base_rejects_rename_out_of_text(repo: Path):
     result = run(repo, "upstream_context.py", "--context-base", candidate)
     assert result.returncode == 2 and "old.xhtml" in result.stdout, result
     assert not (repo / ".triage/upstream_context.txt").exists()
+
+
+@pytest.fixture
+def backup(repo, monkeypatch):
+    monkeypatch.chdir(repo)
+    monkeypatch.syspath_prepend(str(SYNC))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    backup_x = importlib.import_module("backup_x")
+
+    remote = repo.parent / "local backup.git"
+    git(repo, "init", "--bare", "-q", str(remote))
+    monkeypatch.setattr(backup_x, "destination", lambda: str(remote))
+    return backup_x, remote
+
+
+def test_backup_requires_explicit_push(backup):
+    app, remote = backup
+    with pytest.raises(SystemExit) as exc:
+        app.main(["--p"])
+    assert exc.value.code == 2
+    assert not git(remote, "for-each-ref")
+
+
+def test_backup_bootstrap_increment_and_independent_restore(repo, backup, capsys):
+    app, remote = backup
+    x = repo / "index-X"
+    first = git(x, "rev-parse", "HEAD").decode().strip()
+    bundle = repo / ".triage/recovery/first.bundle"
+    assert run(repo, "archive_x.py", str(bundle)).returncode == 0
+    x.rename(repo.parent / "old X")
+    assert app.main(["--bundle", str(bundle)]) == 1
+    out = capsys.readouterr().out
+    assert "0/1" in out and "--push" in out and first in out
+    assert not git(remote, "for-each-ref")
+    assert app.main(["--push", "--bundle", str(bundle), "--verify"]) == 0
+    assert (
+        git(remote, "rev-parse", f"refs/heads/pins/{first}").decode().strip() == first
+    )
+    init(x)
+    (x / "EPUB").mkdir()
+    (x / "EPUB/new.xhtml").write_text("第二版", encoding="utf-8")
+    second = commit(x)
+    commit(repo)
+    (x / "EPUB/new.xhtml").write_text("未采用", encoding="utf-8")
+    not_pinned = commit(x)
+    git(x, "tag", "unrelated")
+    assert app.main([]) == 1
+    assert "1/2" in capsys.readouterr().out
+    assert app.main(["--push"]) == 0
+    assert app.main(["--push"]) == 0
+    assert not git(x, "for-each-ref", "refs/heads/pins/")
+    assert git(x, "rev-parse", "HEAD").decode().strip() == not_pinned
+    assert set(
+        git(remote, "for-each-ref", "--format=%(refname) %(objectname)")
+        .decode()
+        .splitlines()
+    ) == {f"refs/heads/pins/{p} {p}" for p in (first, second)}
+    x.rename(repo.parent / "new X")
+    bundle.unlink()
+    assert app.main(["--verify"]) == 0
+    assert "2/2" in capsys.readouterr().out
+    git(remote, "update-ref", f"refs/heads/pins/{second}", first)
+    assert app.main(["--push"]) == 2
+    assert "引用冲突" in capsys.readouterr().err
+    assert (
+        git(remote, "rev-parse", f"refs/heads/pins/{second}").decode().strip() == first
+    )
+
+
+def test_backup_race_cannot_move_even_fast_forward_or_partially_publish(
+    repo, backup, monkeypatch
+):
+    app, remote = backup
+    x = repo / "index-X"
+    first = git(x, "rev-parse", "HEAD").decode().strip()
+    (x / "EPUB/旧卷/old.xhtml").write_text("第二版", encoding="utf-8")
+    second = commit(x)
+    commit(repo)
+    real = app.bare
+    attempted = []
+
+    def race(path, *args, **kwargs):
+        if "push" in args:
+            attempted.append(True)
+            git(
+                remote,
+                "fetch",
+                "--no-tags",
+                str(x),
+                f"{first}:refs/heads/pins/{second}",
+            )
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(app, "bare", race)
+    assert app.main(["--push"]) == 2
+    assert attempted == [True]
+    assert git(
+        remote, "for-each-ref", "--format=%(refname) %(objectname)"
+    ).decode().splitlines() == [f"refs/heads/pins/{second} {first}"]
+
+
+@pytest.mark.parametrize(
+    "unsafe", ["private", "id", "fork", "actions", "owner", "archived"]
+)
+def test_backup_private_identity_guard(repo, monkeypatch, unsafe):
+    monkeypatch.chdir(repo)
+    monkeypatch.syspath_prepend(str(SYNC))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "")
+    backup_x = importlib.import_module("backup_x")
+
+    git(repo, "config", "--local", "indexy.backupRepoId", "123")
+    info = {
+        "id": 123,
+        "full_name": "owner/backup",
+        "private": True,
+        "fork": False,
+        "archived": False,
+        "disabled": False,
+    }
+    responses = {
+        "user": {"login": "owner"},
+        "repositories/123": info,
+        "repos/owner/backup/actions/permissions": {"enabled": False},
+    }
+    monkeypatch.setattr(backup_x, "gh", responses.__getitem__)
+    assert backup_x.destination() == "https://github.com/owner/backup.git"
+    if unsafe == "actions":
+        responses["repos/owner/backup/actions/permissions"]["enabled"] = True
+    elif unsafe == "owner":
+        responses["user"]["login"] = "other"
+    elif unsafe == "id":
+        info["id"] = 345
+    else:
+        info[unsafe] = not info[unsafe]
+    with pytest.raises(ValueError):
+        backup_x.destination()

@@ -17,7 +17,12 @@
 
 不变式：**X（`index-X/EPUB`）是上游逐字镜像，Y（`EPUB/`）是 `x2y(X, rules)` 净化产物。**
 
-灾难恢复：`uv run python scripts/sync/archive_x.py .triage/recovery/index-X.bundle` 收集完整 Y 历史中的 gitlink，在空仓库还原核验后才发布归档。用 `--verify <归档>` 独立复核；续建用 `--base <旧归档> <新归档>`。将通过核验的归档另存异机；本机对象、reflog 和同盘副本都不能替代异机备份。
+## X 历史备份
+
+- 日常备份只保留完整 Y 历史实际采用的 gitlink，远端分支名 `pins/<完整 SHA>`，只增不改。上游仍是唯一同步源，备份不接入 `.gitmodules`，不修改子模块的引用或 remote。
+- 首次配置或换机：用 `gh` 登录 GitHub，确认本人名下的独立私有备份仓库已禁用 Actions（历史提交带上游工作流）。用 `gh api repos/<owner>/<repo> --jq .id` 取得仓库数字 ID，在 Y 根目录运行 `git config --local indexy.backupRepoId <ID>`。目标和凭据不入库。
+- `uv run python scripts/sync/backup_x.py` 只读核对远端，退出码 0 表示引用齐全、1 表示有缺口、2 表示检查出错。用 `--bundle <归档>` 可从已保存的 bundle 提供待补对象。仅维护者手动执行脚本给出的 `--push` 命令；推送后回读引用。首次备份或恢复演练加 `--verify`，从远端重新下载到空仓库，核验引用、对象完整性和所有 pin 的 `EPUB` 树。
+- 独立灾备：`uv run python scripts/sync/archive_x.py .triage/recovery/index-X.bundle` 在空仓库还原核验后才发布离线归档。用 `--verify <归档>` 复核；续建用 `--base <旧归档> <新归档>`。归档另存异机，不以本机对象、reflog 或同盘副本代替。
 
 ## 脚本开发
 
