@@ -266,11 +266,26 @@ def make_edit_repo(root: Path, name: str, old: str, new: str) -> tuple[Path, str
     return repo, run_git(repo, "rev-parse", "HEAD").strip()
 
 
-def test_disjoint_edits_on_same_line_are_not_span_overlap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+@pytest.mark.parametrize(
+    "old,y,x,label",
+    [
+        ("A B", "Y B", "A X", "同行异改"),
+        ("甲与甲", "乙与甲", "甲与丙", "同行异改"),
+        ("甲与甲", "乙与甲", "丙与甲", "跨度重合"),
+        ("甲与甲", "甲又与甲", "甲与丙", "不适用"),
+    ],
+)
+def test_overlap_uses_positions_not_old_substrings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    old,
+    y,
+    x,
+    label,
 ) -> None:
-    y_repo, y_head = make_edit_repo(tmp_path, "y", "<p>A B</p>", "<p>Y B</p>")
-    x_repo, x_head = make_edit_repo(tmp_path, "x", "<p>A B</p>", "<p>A X</p>")
+    y_repo, y_head = make_edit_repo(tmp_path, "y", f"<p>{old}</p>", f"<p>{y}</p>")
+    x_repo, x_head = make_edit_repo(tmp_path, "x", f"<p>{old}</p>", f"<p>{x}</p>")
     overlap = import_proofread_overlap()
     monkeypatch.setattr(overlap, "Y_REPO", y_repo)
     monkeypatch.setattr(overlap, "X_REPO", x_repo)
@@ -289,7 +304,7 @@ def test_disjoint_edits_on_same_line_are_not_span_overlap(
 
     overlap.main()
 
-    assert "[0] 同行异改" in capsys.readouterr().out
+    assert f"[0] {label}" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("bookmark", [None, "local-bookmark", "v20261341T9033"])
@@ -413,3 +428,11 @@ def test_active_rules_first_point_skips_noop_match(
 
     assert active[0]["line"] == 2
     assert "排占第二" in active[0]["snip"]
+    path.write_text("通讯录\n通讯器\n", encoding="utf-8")
+    seq = [{"old": "通讯", "new": "通信"}, {"old": "通信录", "new": "通讯录"}]
+    active = active_rules.scan("V", [path], seq)
+    assert active[0]["line"] == 2 and active[1]["line"] == 1
+    path.write_text("甲甲", encoding="utf-8")
+    seq = [{"old": "甲", "new": "乙"}, {"old": "甲乙|乙甲", "new": "乙乙"}]
+    active = active_rules.scan("V", [path], seq)
+    assert active[0]["line"] is None and "联合" in active[0]["note"]

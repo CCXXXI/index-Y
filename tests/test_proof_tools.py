@@ -514,6 +514,42 @@ def test_apply_rules_regex_guard_rejects_count_only_coincidence(
     assert target.read_bytes() == before
 
 
+@pytest.mark.parametrize("field", ["jp_evidence", "jp"])
+def test_findings_recheck_edited_evidence(tmp_path, monkeypatch, field):
+    module, out = findings_fixture(
+        tmp_path,
+        monkeypatch,
+        y_text="<p>正文</p>",
+        findings=[
+            {"file": "S1_01-01.xhtml", "line": 1, "quote": "正文", field: "原文です"}
+        ],
+    )
+    assert module.main() == 0
+    [item] = json.loads(out.read_bytes())
+    assert item["jp_ok"] and item["jp_evidence"] == "原文です" and "jp" not in item
+    sys.argv[2] = str(out)
+    for evidence, expected in [
+        ("原文です", True),
+        ("不存在的证据", False),
+        ("", False),
+        (None, None),
+    ]:
+        item.update(
+            jp_evidence=evidence, jp_ok=True, jp_flex=True, jp_direct={"jp": "残留"}
+        )
+        out.write_text(json.dumps([item]), encoding="utf-8")
+        assert module.main() == 0
+        [item] = json.loads(out.read_bytes())
+        assert item["jp_ok"] is expected
+        assert "jp_flex" not in item and "jp_direct" not in item and "jp" not in item
+    item["jp"] = "旧值"
+    out.write_text(json.dumps([item]), encoding="utf-8")
+    before = out.read_bytes()
+    with pytest.raises(SystemExit, match="冲突"):
+        module.main()
+    assert out.read_bytes() == before
+
+
 def test_findings_rejects_empty_quote_and_whitespace_jp_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -647,6 +683,8 @@ def test_locator_side_y_uses_only_y_hits_for_jp_direct(
     output = capsys.readouterr().out
 
     new_section, old_section = output.split("===== 旧词")
+    assert "计数不重叠" in output and "上下文含重叠" in output
+    assert len(module.find_contexts("甲甲甲", "甲甲")) == 2
     assert "===== 新词" in new_section
     assert "[JP直读] S1_01-01 L1 :: 日本語" in new_section
     assert "[JP直读]" not in old_section

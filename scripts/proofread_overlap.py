@@ -9,13 +9,13 @@
         --x-commits 57c1f162 610f96a7 68aba2b5 012d8a4f
 
 输出：Y 侧每处修订一行——行级匹配（上游通校是否改了同一行）+ 跨度比对
-（上游改动跨度是否含 Y 旧串）+ 当前 X 语料存亡确认。等价/重写/漏修的最终
+（上游改动是否覆盖对应位置的 Y 旧跨度）+ 当前 X 语料存亡确认。等价/重写/漏修的最终
 裁决需人工读表（新旧跨度并列印出）。
 
 口径说明：
 - 改动单位 = diff 行对（x2y 规则为纯行内替换，上游通校亦按行统计规模）。
 - 行级匹配：同文件内上游改动行与 Y 改动行归一化相似度 ≥0.9。
-- 纯行级匹配会虚高（上游通校改动面约 3/4 行），故必须再看跨度包含。
+- 纯插入无旧跨度；行或位置不能唯一投影时单列待核，不计作跨度重合。
 """
 
 import argparse
@@ -117,15 +117,41 @@ def extract_pairs(repo: Path, commit: str, vol_code: str) -> list[Pair]:
     return pairs
 
 
-def changed_spans(old: str, new: str) -> tuple[list[str], list[str]]:
-    """old/new 行内变化跨度（raw），按 opcodes 顺序对齐。"""
-    sm = SequenceMatcher(None, old, new)
-    olds, news = [], []
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        if tag != "equal":
-            olds.append(old[i1:i2])
-            news.append(new[j1:j2])
-    return olds, news
+def changed_spans(old: str, new: str) -> list[tuple[int, str, str]]:
+    """在与行匹配相同的归一化文本上保留旧起点及新旧片段。"""
+    sm = SequenceMatcher(None, old, new, autojunk=False)
+    return [
+        (i, old[i:end], new[j:stop])
+        for tag, i, end, j, stop in sm.get_opcodes()
+        if tag != "equal"
+    ]
+
+
+def span_overlap(y: Pair, x: Pair) -> bool | None:
+    """同一底稿直接比位置；不同底稿只投影两侧唯一且对齐的旧片段。"""
+    matched = SequenceMatcher(None, y.old, x.old, autojunk=False).get_matching_blocks()
+    spans = changed_spans(x.old, x.new)
+    ambiguous = False
+    for start, old, _ in changed_spans(y.old, y.new):
+        if not old:
+            continue
+        pos = start
+        if x.old != y.old:
+            pos = x.old.find(old)
+            if (
+                pos < 0
+                or x.old.rfind(old) != pos
+                or y.old.find(old) != y.old.rfind(old)
+                or not any(
+                    a <= start and start + len(old) <= a + size and start - a == pos - b
+                    for a, b, size in matched
+                )
+            ):
+                ambiguous = True
+                continue
+        if any(i <= pos and pos + len(old) <= i + len(s) for i, s, _ in spans):
+            return True
+    return None if ambiguous else False
 
 
 def current_corpus(vol_dir: str) -> str:
@@ -133,11 +159,11 @@ def current_corpus(vol_dir: str) -> str:
     names = git(
         X_REPO, "ls-tree", "--name-only", "-r", "HEAD", f"{vol_dir}/OEBPS/Text/"
     )
-    blob = ""
-    for n in names.splitlines():
-        if n.endswith(".xhtml"):
-            blob += git(X_REPO, "show", f"HEAD:{n}")
-    return norm(blob)
+    return "\n".join(
+        norm(git(X_REPO, "show", f"HEAD:{n}"))
+        for n in names.splitlines()
+        if n.endswith(".xhtml")
+    )
 
 
 def main() -> None:
@@ -164,40 +190,51 @@ def main() -> None:
 
     x_by_file: dict[str, list[Pair]] = {}
     for p in x_pairs:
-        x_by_file.setdefault(p.file, []).append(p)
+        x_by_file.setdefault(p.file, []).append(Pair(p.file, norm(p.old), norm(p.new)))
 
     n_untouched = n_line_match = n_span = n_gone = 0
-    for idx, y in enumerate(y_pairs):
-        yo_n = norm(y.old)
-        best, br = None, 0.0
+    n_na = n_uncertain = 0
+    for idx, pair in enumerate(y_pairs):
+        y = Pair(pair.file, norm(pair.old), norm(pair.new))
+        spans = changed_spans(y.old, y.new)
+        ytxt = " | ".join(f"{o}→{n}" for _, o, n in spans)
+        y_olds = [o for _, o, _ in spans if o]
+        if not y_olds:
+            n_na += 1
+            print(f"[{idx}] 不适用（无旧跨度） | Y: {ytxt}")
+            continue
+        best, br, tied = None, 0.0, False
         for x in x_by_file.get(y.file, []):
-            r = SequenceMatcher(None, yo_n, norm(x.old)).ratio()
+            r = SequenceMatcher(None, y.old, x.old, autojunk=False).ratio()
             if r > br:
-                best, br = x, r
-        y_olds, y_news = changed_spans(y.old, y.new)
-        ytxt = " | ".join(f"{norm(o)}→{norm(n)}" for o, n in zip(y_olds, y_news))
+                best, br, tied = x, r, False
+            elif r == br:
+                tied = True
         if best is None or br < 0.9:
             n_untouched += 1
-            remains = all(norm(s) in cur for s in y_olds if norm(s))
-            tag = "X未触及(旧串仍在)" if remains else "X未触及(旧串已亡:其他批次所改)"
+            remains = all(s in cur for s in y_olds)
+            tag = "未匹配同行(旧串仍在)" if remains else "未匹配同行(旧串未全检出)"
             if not remains:
                 n_gone += 1
             print(f"[{idx}] {tag} | Y: {ytxt}")
             continue
+        hit = None if tied else span_overlap(y, best)
+        if hit is None:
+            n_uncertain += 1
+            print(f"[{idx}] 行或位置歧义，待核 | Y: {ytxt}")
+            continue
         n_line_match += 1
-        x_olds, x_news = changed_spans(best.old, best.new)
-        xo = [norm(s) for s in x_olds]
-        hit = any(norm(s) and any(norm(s) in x_old for x_old in xo) for s in y_olds)
+        x_spans = changed_spans(best.old, best.new)
         if hit:
             n_span += 1
         print(f"[{idx}] {'跨度重合' if hit else '同行异改'} | Y: {ytxt}")
-        print(f"      X旧跨度: {' | '.join(xo)[:140]}")
-        print(f"      X新跨度: {' | '.join(norm(s) for s in x_news)[:140]}")
+        print(f"      X旧跨度: {' | '.join(old for _, old, _ in x_spans)[:140]}")
+        print(f"      X新跨度: {' | '.join(new for _, _, new in x_spans)[:140]}")
 
     print()
     print(f"Y 修订 {len(y_pairs)} 处；X 通校改动 {len(x_pairs)} 行")
     print(
-        f"行级匹配 {n_line_match}（其中跨度重合 {n_span}）；X 未触及 {n_untouched}（旧串已亡 {n_gone}）"
+        f"行级匹配 {n_line_match}（其中跨度重合 {n_span}）；未匹配同行 {n_untouched}（旧串未全检出 {n_gone}）；歧义 {n_uncertain}；不适用 {n_na}"
     )
     print("→ 读表逐条裁决：同改等价 / 整句重写覆盖 / X 漏修（可反馈上游）")
 

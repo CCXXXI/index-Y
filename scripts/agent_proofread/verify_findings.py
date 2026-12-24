@@ -1,6 +1,6 @@
 """agent 通读校对的发现复核：对子 agent 上报的 findings JSON 做机械验证。
 
-输入 findings JSON（UTF-8 数组，每条含 file/line/quote，可选 jp_evidence 或 jp），
+输入 findings JSON（UTF-8 数组，每条含 file/line/quote，可选 jp_evidence，兼容别名 jp），
 逐条验证并输出带结论标记的 JSON：
 
 - 中文引文逐字验证：Y 侧 line ±3 行 raw 与剥标签（<rt> 转为〔注音〕）±5 行
@@ -130,11 +130,22 @@ def main() -> int:
     code = jp_align.vol_code(vol)
     assert code is not None  # vol 来自 resolve_vol，必含卷码
     findings: list[dict] = json.loads(args.findings.read_text(encoding="utf-8-sig"))
+    for i, finding in enumerate(findings, 1):
+        if "jp" in finding:
+            alias = finding.pop("jp")
+            if finding.setdefault("jp_evidence", alias) != alias:
+                sys.exit(
+                    f"第 {i} 条 jp 与 jp_evidence 冲突，请核对后只保留 jp_evidence"
+                )
+        if finding.get("jp_evidence") is not None and not isinstance(
+            finding["jp_evidence"], str
+        ):
+            sys.exit(f"第 {i} 条 jp_evidence 必须是字符串或 null")
     y_dir = ROOT / "EPUB" / vol
     x_dir = ROOT / "index-X" / "EPUB" / vol
     jp = (
         jp_corpus(args.jp_root, vol)
-        if any(f.get("jp_evidence") or f.get("jp") for f in findings)
+        if any(f.get("jp_evidence") for f in findings)
         else ""
     )
     if jp:
@@ -155,9 +166,6 @@ def main() -> int:
 
     bad_quote = bad_jp = 0
     for f in findings:
-        # 归一化字段名
-        if "jp" not in f and f.get("jp_evidence") is not None:
-            f["jp"] = f["jp_evidence"]
         y_lines = lines_of(y_dir, f["file"])
         ln = int(f["line"])
         f.pop("jp_direct", None)
@@ -170,8 +178,8 @@ def main() -> int:
         f["found_end"] = found_end
         if not f["quote_ok"]:
             bad_quote += 1
-        if f.get("jp") is not None:
-            needle = norm_jp(f["jp"])
+        if f.get("jp_evidence") is not None:
+            needle = norm_jp(f["jp_evidence"])
             f["jp_ok"] = (needle in jp) if jp and needle else None
             if not needle:
                 f["jp_ok"] = False

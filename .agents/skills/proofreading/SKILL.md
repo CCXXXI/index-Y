@@ -13,7 +13,7 @@ description: "Use when 阅读校对：核实维护者阅读 Y 产物时记下的
 4. 新串写终态：分卷规则先跑，产物还会被 `_common.tsv` 的通用规则改写，注意叠加后的最终形态。
 5. 重跑 `uv run python scripts/sync/x2y.py`，逐处对照预期与 Y 侧 diff，分别核对发现数、规则数、实际命中次数和变更行数。一条规则可命中多处，同一行也可涉及多条规则。`rules/` 与 `EPUB/` 改动同一 commit 提交。
 
-定位与计数用 `uv run python scripts/proofreading_locate.py <卷> 关键词清单.txt`（清单 UTF-8 一行一条，TAB 后可附日文原文关键词）：计数范围与 x2y 共用 `scripts/sync/epub_text.py`，核对正文之外的目录和元数据命中。目标卷 X/Y 上下文供旧串截取；日文单元不能逐行配对时，按日文关键词检索剥 `<rt>`、归并空白后的原文。
+定位与计数用 `uv run python scripts/proofreading_locate.py <卷> 关键词清单.txt`（清单 UTF-8 一行一条，TAB 后可附日文原文关键词）：计数范围与 x2y 共用 `scripts/sync/epub_text.py`，核对正文之外的目录和元数据命中。计数按不重叠的字面替换口径；目标卷 X/Y 上下文包含重叠位置，供逐处核对和旧串截取。日文单元不能逐行配对时，按日文关键词检索剥 `<rt>`、归并空白后的原文。
 
 ## 经验
 

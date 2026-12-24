@@ -163,6 +163,7 @@ def main() -> None:
     count_root = ROOT / "index-X" / "EPUB" if args.side == "both" else ROOT / "EPUB"
     counts = corpus_counts(count_root, needles)
     aligned = jp_align.aligned_vols(args.jp_root).get(jp_align.vol_code(vol))
+    print("字面匹配：计数不重叠（替换次数），上下文含重叠（逐处核对）。")
 
     for n in needles:
         print(f"===== {n.cn}")
