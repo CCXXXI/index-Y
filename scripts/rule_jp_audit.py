@@ -21,6 +21,7 @@
 """
 
 import argparse
+import hashlib
 import html
 import json
 import sys
@@ -259,6 +260,13 @@ def check_citation(frag: str, kind: str, blob_no_rt: str, blob_rt: str) -> dict:
 # ---------- units 子命令 ----------
 
 
+def unit_id(source: str, unit: dict) -> str:
+    """行号标识出处，内容摘要绑定规则、命中、样本及其日文证据。"""
+    payload = {k: v for k, v in unit.items() if k != "id"}
+    data = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()
+    return source + "@" + hashlib.sha256(data).hexdigest()[:24]
+
+
 def cmd_units(out_dir: Path) -> None:
     if not JP_ROOT.is_dir():
         sys.exit(f"缺少原文仓库：{JP_ROOT}")
@@ -295,29 +303,28 @@ def cmd_units(out_dir: Path) -> None:
             check_citation(f, k, blob_no_rt, blob_rt)
             for f, k in extract_citations(r["note"])
         ]
-        units.append(
-            {
-                "id": uid,
-                "old": r["old"],
-                "new": r["new"],
-                "note": r["note"],
-                "hits_total": len(r["hit_list"]),
-                "hits_by_vol": vols,
-                "samples": [
-                    {
-                        "vol": jp_align.vol_code(h["vol"]),
-                        "file": h["rel"],
-                        "line": h["line"],
-                        **sample_text(h),
-                        **jp_for_hit(h, aligned, exempt),
-                    }
-                    for h in sampled
-                ],
-                "citations": citations,
-            }
-        )
+        unit = {
+            "old": r["old"],
+            "new": r["new"],
+            "note": r["note"],
+            "hits_total": len(r["hit_list"]),
+            "hits_by_vol": vols,
+            "samples": [
+                {
+                    "vol": jp_align.vol_code(h["vol"]),
+                    "file": h["rel"],
+                    "line": h["line"],
+                    **sample_text(h),
+                    **jp_for_hit(h, aligned, exempt),
+                }
+                for h in sampled
+            ],
+            "citations": citations,
+        }
+        unit["id"] = unit_id(uid, unit)
+        units.append(unit)
 
-    if len({u["id"] for u in units}) != len(units):
+    if len({u["id"].partition("@")[0] for u in units}) != len(units):
         sys.exit("核查单元 id 重复，请检查卷码和规则出处")
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "units.json").write_text(
@@ -352,8 +359,11 @@ def cmd_units(out_dir: Path) -> None:
 def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
     rows = json.loads(units_path.read_text(encoding="utf-8"))
     units = {u["id"]: u for u in rows}
-    if len(units) != len(rows):
+    if len({uid.partition("@")[0] for uid in units}) != len(rows):
         sys.exit("核查单元 id 重复，无法核验覆盖度")
+    for uid, unit in units.items():
+        if uid != unit_id(uid.partition("@")[0], unit):
+            sys.exit(f"核查单元内容与 id 不符：{uid}，请重新生成并核对判定来源")
     verdicts = json.loads(verdicts_path.read_text(encoding="utf-8"))
     if isinstance(verdicts, dict):
         verdicts = verdicts.get("verdicts", verdicts.get("results", []))

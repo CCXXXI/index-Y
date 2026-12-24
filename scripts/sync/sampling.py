@@ -72,6 +72,8 @@ def decisions(
     if not prior <= manual or any(doc.get(k) != v for k, v in expected.items()):
         raise ValueError("抽样计划与审查材料、排雷或已审记录不一致")
     flags = defaultdict(set)
+    for i in prior:
+        flags[group_key(blocks[i])].add(i)
     for key in expected["flagged"]:
         flags[group_key(blocks[int(key)])].add(int(key))
     missing, escalation, allowed = set(), set(), set()
@@ -82,8 +84,13 @@ def decisions(
             missing.update(lack)
             continue
         deferred = set(group["deferred"]) - manual
+        judged.update(set(group["deferred"]) & manual)
         kinds = Counter(verdicts[i]["verdict"] for i in judged)
-        if kinds["suspect"] or len(judged) - kinds["ok"] >= 2 or upgraded & deferred:
+        if (
+            kinds["suspect"]
+            or len(judged) - kinds["ok"] >= 2
+            or upgraded.intersection(group["deferred"])
+        ):
             escalation.update(deferred)
         else:
             allowed.update(deferred)

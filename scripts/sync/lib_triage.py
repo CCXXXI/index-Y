@@ -397,10 +397,13 @@ class TextChunks(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.raw: list[str] = []
+        self.lines: list[tuple[int, int]] = []
 
     def handle_data(self, data: str) -> None:
         if norm_ws(data):
             self.raw.append(data)
+            line = self.getpos()[0]
+            self.lines.append((line, line + data.count("\n")))
 
 
 def text_chunks(content: bytes) -> list[str]:

@@ -185,7 +185,7 @@ def test_audit_units_follow_pipeline_instead_of_raw_x(
     audit.cmd_units(out)
 
     units = json.loads((out / "units.json").read_text(encoding="utf-8"))
-    assert [u["id"] for u in units] == [
+    assert [u["id"].partition("@")[0] for u in units] == [
         "_common:54",
         "_common:75",
         "_common:77",
@@ -229,18 +229,42 @@ def test_audit_rejects_missing_original_until_listed_even_with_stale_alignment(
         "# 清单\nS1_01  # 已确认\n", encoding="utf-8-sig"
     )
     audit.cmd_units(out)
-    sample = json.loads((out / "units.json").read_text(encoding="utf-8"))[0]["samples"][
-        0
-    ]
+    units = out / "units.json"
+    [unit] = json.loads(units.read_bytes())
+    sample = unit["samples"][0]
     assert sample["status"] == "no_original"
     assert "jp" not in sample
     verdicts = tmp_path / "verdicts.json"
     verdicts.write_text(
-        json.dumps([{"id": "S1_01:2", "verdict": "wrong", "jp_evidence": "旧原文"}]),
+        json.dumps(
+            [
+                {
+                    "id": unit["id"],
+                    "verdict": "wrong",
+                    "reason": "核实",
+                    "jp_evidence": "旧原文",
+                }
+            ]
+        ),
         encoding="utf-8",
     )
     with pytest.raises(SystemExit):
         audit.cmd_verify(out / "units.json", verdicts)
+    verdicts.write_text(
+        json.dumps(
+            [{"id": unit["id"], "verdict": "ok", "reason": "已核对", "jp_evidence": ""}]
+        ),
+        encoding="utf-8",
+    )
+    audit.cmd_verify(units, verdicts)
+    rule["new"] = "丙"
+    audit.cmd_units(out)
+    with pytest.raises(SystemExit):
+        audit.cmd_verify(units, verdicts)
+    unit["new"] = "丙"
+    units.write_text(json.dumps([unit]), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        audit.cmd_verify(units, verdicts)
 
 
 def test_audit_verify_accepts_evidence_from_the_supplied_sample(
@@ -249,14 +273,13 @@ def test_audit_verify_accepts_evidence_from_the_supplied_sample(
     audit = load_rule_audit(monkeypatch)
     units, verdicts = tmp_path / "units.json", tmp_path / "verdicts.json"
     sample = {"vol": "S1_01", "jp": [{"L": 8, "text": "これは原文です"}]}
-    units.write_text(
-        json.dumps([{"id": "S1_01:2", "samples": [sample]}]), encoding="utf-8"
-    )
+    uid = audit.unit_id("S1_01:2", {"samples": [sample]})
+    units.write_text(json.dumps([{"id": uid, "samples": [sample]}]), encoding="utf-8")
     verdicts.write_text(
         json.dumps(
             [
                 {
-                    "id": "S1_01:2",
+                    "id": uid,
                     "verdict": "wrong",
                     "jp_evidence": "原文 です",
                     "reason": "样本内引文",
@@ -307,13 +330,14 @@ def test_audit_matches_only_changed_branches_and_handles_shifted_lines(
 @pytest.mark.parametrize("missing", ["reason", "jp_evidence", "blank-reason"])
 def test_audit_verify_requires_complete_record(tmp_path, monkeypatch, missing):
     audit = load_rule_audit(monkeypatch)
-    record = {"id": "S1_01:2", "verdict": "ok", "reason": "已复核", "jp_evidence": ""}
+    uid = audit.unit_id("S1_01:2", {"samples": []})
+    record = {"id": uid, "verdict": "ok", "reason": "已复核", "jp_evidence": ""}
     if missing == "blank-reason":
         record["reason"] = " "
     else:
         record.pop(missing)
     units = tmp_path / "units.json"
-    units.write_text(json.dumps([{"id": "S1_01:2", "samples": []}]), encoding="utf-8")
+    units.write_text(json.dumps([{"id": uid, "samples": []}]), encoding="utf-8")
     verdicts = tmp_path / "verdicts.json"
     verdicts.write_text(json.dumps([record]), encoding="utf-8")
     with pytest.raises(SystemExit):
@@ -369,12 +393,25 @@ def test_audit_verify_rejects_invalid_coverage(
     verdicts_path = tmp_path / "verdicts.json"
     units_path.write_text(
         json.dumps(
-            [{"id": f"S1_01:{n}", "samples": []} for n in range(1, unit_count + 1)]
+            [
+                {"id": audit.unit_id(f"S1_01:{n}", {"samples": []}), "samples": []}
+                for n in range(1, unit_count + 1)
+            ]
         ),
         encoding="utf-8",
     )
     verdicts_path.write_text(
-        json.dumps([dict(v, reason="判定", jp_evidence="") for v in verdicts]),
+        json.dumps(
+            [
+                dict(
+                    v,
+                    id=audit.unit_id(v["id"], {"samples": []}),
+                    reason="判定",
+                    jp_evidence="",
+                )
+                for v in verdicts
+            ]
+        ),
         encoding="utf-8",
     )
 
@@ -509,19 +546,13 @@ def test_audit_verify_rejects_whitespace_only_required_evidence(
     monkeypatch.setattr(audit, "JP_ROOT", tmp_path / "jp")
     units_path = tmp_path / "units.json"
     verdicts_path = tmp_path / "verdicts.json"
-    units_path.write_text(
-        json.dumps(
-            [
-                {
-                    "id": "S1_01:1",
-                    "samples": [{"vol": "S1_01", "jp": [{"L": 1, "text": "原文です"}]}],
-                }
-            ]
-        ),
-        encoding="utf-8",
-    )
+    unit = {"samples": [{"vol": "S1_01", "jp": [{"L": 1, "text": "原文です"}]}]}
+    uid = audit.unit_id("S1_01:1", unit)
+    units_path.write_text(json.dumps([dict(unit, id=uid)]), encoding="utf-8")
     verdicts_path.write_text(
-        json.dumps([{"id": "S1_01:1", "verdict": verdict, "jp_evidence": " \n"}]),
+        json.dumps(
+            [{"id": uid, "verdict": verdict, "reason": "核查", "jp_evidence": " \n"}]
+        ),
         encoding="utf-8",
     )
 

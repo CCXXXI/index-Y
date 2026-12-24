@@ -81,7 +81,7 @@ def aggregate_root(
     triage = root / ".triage"
     (triage / "verdicts").mkdir(parents=True)
     write_materials(triage, blocks)
-    (triage / "verdicts" / "task_00.jsonl").write_text(
+    (triage / "verdicts" / "manual.jsonl").write_text(
         "".join(f"{line}\n" for line in lines), encoding="utf-8"
     )
     for vol, text in (jp_texts or {}).items():
@@ -89,6 +89,8 @@ def aggregate_root(
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     monkeypatch.setattr(av, "repo_root", lambda: str(root))
+    # 专测 JSONL 与引文边界；原文换版另走真实 bind_sources → aggregate。
+    monkeypatch.setattr(av.pr, "check_sources", lambda root, blocks: None)
     monkeypatch.setattr(sys, "argv", ["aggregate_verdicts.py"])
     return av, root
 
@@ -133,16 +135,12 @@ def sample_root(
                 "deferred": [blocks[-1]["id"]],
             }
         ]
-    write_json(
-        triage / "sample_plan.json",
-        {
-            "groups": groups,
-            "flagged": flagged or {},
-            "tasks": [],
-            "prior": [],
-        },
-    )
-    (triage / "verdicts" / "review.jsonl").write_text(
+    if records:
+        write_json(
+            triage / "sample_plan.json",
+            {"groups": groups, "flagged": flagged or {}, "tasks": [], "prior": []},
+        )
+    (triage / "verdicts" / "manual.jsonl").write_text(
         "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in records),
         encoding="utf-8",
     )
@@ -167,17 +165,14 @@ def sample_group(sampled: list[int], deferred: list[int]) -> list[dict]:
 
 def install_task(root: Path, task_id: int, blocks: list[dict]) -> None:
     triage = root / ".triage"
-    write_json(
-        triage / f"review_chunks/task_{task_id:02d}.json",
-        {
-            "vols": ["S1_01"],
-            "files": [REL],
-            "blocks": [dict(b, jp_exempt=False) for b in blocks],
-            "clusters": [],
-        },
-    )
-    (triage / f"review_prompts/task_{task_id:02d}.md").write_text(
-        "fixture task", encoding="utf-8"
+    pr = importlib.import_module("prepare_review")
+    sources = pr.bind_sources(str(root), pr.current_blocks(str(triage)))
+    pr.write_task(
+        str(root),
+        str(triage),
+        task_id,
+        [dict(b, jp_exempt=False) for b in blocks],
+        *sources,
     )
 
 
@@ -287,6 +282,7 @@ def test_sample_plan_rejects_invalid_verdict_before_task_cleanup(
         tmp_path, monkeypatch, blocks, [verdict(0, verdict="suspect ")]
     )
     chunk = root / ".triage/review_chunks/task_07.json"
+    (root / ".triage/sample_plan.json").unlink()
     prompt = root / ".triage/review_prompts/task_07.md"
     chunk.write_text("keep-chunk", encoding="utf-8")
     prompt.write_text("keep-prompt", encoding="utf-8")
@@ -858,7 +854,7 @@ def test_returned_original_revokes_empty_semantic_approval(
     sr, root = sample_root(
         tmp_path, monkeypatch, blocks, records, groups=sample_group([0, 1, 3, 4], [2])
     )
-    if entry == "pending":
+    if entry in ("pending", "plan"):
         (root / ".triage/sample_plan.json").unlink()
     install_original(tmp_path, VOL, "已补原文")
     (tmp_path / "index-jp/no_original.txt").write_text("S1_01\n", encoding="utf-8")
@@ -869,7 +865,8 @@ def test_returned_original_revokes_empty_semantic_approval(
         sys, "argv", [entry] + (["--pending"] if entry == "pending" else [])
     )
     if entry == "aggregate":
-        write_json(root / ".triage/verdicts/extra.jsonl", verdict(2))
+        with (root / ".triage/verdicts/manual.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(verdict(2)) + "\n")
     assert {
         "pending": sr.pr.main,
         "plan": sr.plan,
@@ -905,6 +902,8 @@ def test_evidence_must_stay_in_one_file(tmp_path, monkeypatch, source, allowed):
     )
     dst.parent.mkdir()
     dst.write_text(source, encoding="utf-8")
+    if " L" in source:
+        (dst.parent / "S1_01.txt").write_text("〔p-1〕甲\n〔p-2〕乙", encoding="utf-8")
     assert (av.main() == 0) == allowed
 
 
@@ -944,7 +943,8 @@ def test_sample_auto_requires_matching_plan_and_current_judgments(
     assert sr.plan() == 0
     triage = root / ".triage"
     manual = triage / "verdicts/task_00.jsonl"
-    rows = [verdict(i) for i in (0, 1, 3, 4)]
+    key = json.loads((triage / "review_chunks/task_00.json").read_bytes())["task_key"]
+    rows = [verdict(i, task_key=key) for i in (0, 1, 3, 4)]
     manual.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
     assert sr.apply() == 0
     av = load_review_module("aggregate_verdicts", monkeypatch)
@@ -974,7 +974,8 @@ def test_missing_prompt_with_partial_output_assigns_only_remaining_ids(
     assert sr.plan() == 0
     triage = root / ".triage"
     output = triage / "verdicts/task_00.jsonl"
-    write_json(output, verdict(0))
+    key = json.loads((triage / "review_chunks/task_00.json").read_bytes())["task_key"]
+    write_json(output, verdict(0, task_key=key))
     (triage / "review_prompts/task_00.md").unlink()
     before = output.read_bytes()
     for _ in range(2):
@@ -987,7 +988,7 @@ def test_missing_prompt_with_partial_output_assigns_only_remaining_ids(
         assert [row["id"] for row in task["blocks"]] == [1]
 
 
-def test_nfkc_auto_is_verified_and_counted_separately(tmp_path, monkeypatch):
+def test_width_auto_is_verified_and_counted_separately(tmp_path, monkeypatch):
     av, root = aggregate_root(tmp_path, monkeypatch, [block(old="＆", new="&")], [])
     path = root / ".triage/verdicts/auto.jsonl"
     write_json(path, verdict())
@@ -1000,7 +1001,7 @@ def test_nfkc_auto_is_verified_and_counted_separately(tmp_path, monkeypatch):
 def test_default_empty_export_does_not_delete_verdicts(tmp_path, monkeypatch):
     sr, root = sample_root(tmp_path, monkeypatch, [block()], [verdict()])
     write_json(root / ".triage/review_changes.json", [])
-    path = root / ".triage/verdicts/review.jsonl"
+    path = root / ".triage/verdicts/manual.jsonl"
     before = path.read_bytes()
     monkeypatch.setattr(sr.pr, "repo_root", lambda: str(root))
     monkeypatch.setattr(sys, "argv", ["prepare_review.py"])

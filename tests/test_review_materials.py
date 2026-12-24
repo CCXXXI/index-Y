@@ -59,7 +59,7 @@ def test_triage_export_writes_fixed_json_and_human_txt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     triage = tmp_path / ".triage"
-    expected = review_block()
+    expected = review_block(ranges=[[[1, 3], [1, 3]]])
     rel = expected["files"][0]
     monkeypatch.setattr(tt, "STATE_DIR", str(triage))
     monkeypatch.setattr(tt, "pin_sha", lambda: "a" * 40)
@@ -75,6 +75,7 @@ def test_triage_export_writes_fixed_json_and_human_txt(
         "collect",
         lambda changes: {
             "blocks": {rel: [(expected["old"], expected["new"])]},
+            "ranges": {rel: expected["ranges"]},
             "new_files": [],
             "deleted": [],
             "nontext": [],
@@ -143,8 +144,11 @@ def test_write_task_collects_all_block_volumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     triage = tmp_path / ".triage"
-    for name in ("review_chunks", "review_prompts", "verdicts"):
+    for name in ("review_chunks", "review_prompts", "verdicts", "dispatch"):
         (triage / name).mkdir(parents=True)
+    (triage / "review_sources.json").write_text(
+        '{"S1_01":{},"S1_02":{}}', encoding="utf-8"
+    )
     files = [
         "【S1_01】一卷/OEBPS/Text/S1_01-01_a.xhtml",
         "【S1_02】二卷/OEBPS/Text/S1_02-01_a.xhtml",
@@ -216,6 +220,9 @@ def test_refresh_exemptions_keeps_review_ids_tasks_and_verdicts(
     path = triage / "review_blocks.json"
     assert not any(b["jp_exempt"] for b in json.loads(path.read_text(encoding="utf-8")))
     record = {
+        "task_key": json.loads((triage / "review_chunks/task_00.json").read_bytes())[
+            "task_key"
+        ],
         "id": 0,
         "verdict": "unlocated",
         "cls": "semantic",
@@ -390,7 +397,7 @@ def test_prepare_pending_strictly_validates_old_metadata_before_any_write(
             "reason": "非法证据",
         },
     ]
-    (triage / "verdicts/task_00.jsonl").write_text(
+    (triage / "verdicts/manual.jsonl").write_text(
         "".join(json.dumps(v, ensure_ascii=False) + "\n" for v in records),
         encoding="utf-8",
     )

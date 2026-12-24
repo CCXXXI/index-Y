@@ -190,6 +190,9 @@ def test_offline_finish_preserves_annotated_material(aligned_repo):
         json.dumps(
             {
                 "id": 0,
+                "task_key": json.loads(
+                    (triage / "review_chunks/task_00.json").read_bytes()
+                )["task_key"],
                 "verdict": "ok",
                 "cls": "semantic",
                 "jp": "原文",
@@ -256,6 +259,9 @@ def test_finish_and_aggregate_reject_changed_source(aligned_repo):
         assert run(repo, cmd).returncode == 0
     row = {
         "id": 0,
+        "task_key": json.loads(
+            (repo / ".triage/review_chunks/task_00.json").read_bytes()
+        )["task_key"],
         "verdict": "ok",
         "cls": "semantic",
         "jp": "原文",

@@ -33,6 +33,7 @@ def main() -> int:
     triage = os.path.join(root, ".triage")
     try:
         blocks = pr.current_blocks(triage)
+        pr.check_sources(root, blocks)
         if any(b.get("jp_exempt") for b in blocks):
             valid = pr.snapshot_exemptions(root)
             for b in blocks:

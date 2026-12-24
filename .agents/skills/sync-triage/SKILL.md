@@ -195,14 +195,15 @@ uv run python scripts/sync/prepare_review.py   # 解析材料 → jp_text/ 原�
 uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用逐字核验 + 导出 suspect/unsure/unlocated
 ```
 
-- **行号直读**：以 `prepare_review.py` 提示词为判定和检索依据。带 `jp_loc` 的块先看对应 JP 行和上下文，行号失配判 `unlocated`；未定位块走关键词检索。扩大上下文可查 `jp_text/<卷>.aligned.txt`；聚合端核验分页和对齐两份语料。
+- **行号直读**：`ranges` 与 `files` 逐次对应，记录旧、新物理行区间，缺侧为 null。带 `jp_loc` 的块看对应 JP 行和上下文；失配判 `unlocated`，纯删除、结构变动等未定位块按提示词检索。扩大上下文可查 `jp_text/<卷>.aligned.txt`。引文必须能回到当前分页，不能只命中对齐缓存。
 - **缺卷**：仅 `../index-jp/no_original.txt` 登记的缺卷豁免对照，其他缺卷以 `index-X/EPUB/` 完整目录名报用户补充，停止相关判定。在途新增豁免，先保留 `unlocated`，运行 `uv run python scripts/sync/prepare_review.py --refresh-exemptions`，核对 `.triage/review_blocks.json` 中相关 id 的 `jp_exempt`。只在整块所涉卷均豁免时，按中文语境和惯例复核后才可改判并留空 jp；reason 注明依据，重新聚合。该命令不重排任务、不改判定、不刷新原文；已有提示词仍按派发时版本，不能据此推断当前豁免。豁免撤销后须补核原文。
-- 兼容规范化块（新旧文本 NFKC 等价，差异仅来自全角/半角等兼容字符形式，如 ＆→&）由 prepare_review 自动判 ok 写入 `verdicts/auto.jsonl`，不进任务块。其余块按 diff 片段形态聚合：≥3 块同形态（同一批量替换波）整簇不拆分，簇按大到小装箱成 ≤50 块任务（一任务可多簇，超 50 的簇才切分——小簇独立成任务会按任务数倍费子代理固定开销）；任务 JSON 带 clusters 字段、提示词附簇判定口径（代表块严格对照、成员逐块确认语境、同簇证据共享；像/象类语境敏感替换仍逐块判）。形态 Top 与逐任务簇规模打印供抽查。
+- 仅全半角差异（如 ＆→&）由 prepare_review 自动判 ok 写入 `verdicts/auto.jsonl`。上标、圈号等其他兼容折叠照常审查。其余块按 diff 片段形态聚合：≥3 块同形态整簇不拆分，簇按大到小装箱成 ≤50 块任务（超 50 的簇才切分）；任务 JSON 带 clusters 字段、提示词附簇判定口径（代表块严格对照、成员逐块确认语境、同簇证据共享；像/象类语境敏感替换仍逐块判）。形态 Top 与逐任务簇规模打印供抽查。
 - 子代理 verdict 是自报结论：suspect/unsure/unlocated 逐条人工复核、ok 抽查后，再放行或写规则。错位治理类提交（红/黄区）的 suspect 复核先过两道排伪：①「被删」内容可能只是归位移位——在新 X 全卷检索该内容，仍在则放行；②块截断会把句内重组伪装成漏译——回源文件读完整段落再判（如从句提前）。复核「归属/指代错改」类时，以 jp 叙述行（谁皱眉、谁答话）锁定说话人，不凭语感觉归属。
 - **波次验收与故障恢复**：`completed` 不代表产物齐备。逐任务核对实际派发、回执、chunk 与 verdict 的 id 和行数，排除遗漏、重复、越界，验证证据后才报完成。先保留有效结果；任务仍在运行时不要重复派发。已结束且有缺口时，核实归属、权限、明确的预算限制和可续状态，能续则由原分派会话用 `delegate_task(action='continue')` 续原任务，不可续才补派或由主代理接手。要求先读已有 verdict、只补缺失 id，逐块增量落盘。
 - **非 ok 复核补充**：unlocated 先查 `jp_loc.context`，相邻行含有对应原文时可据以改判，仅前后文也无法定位才维持；卷外原文（如 BW 简介）的人工改判保留 unlocated 并另记依据，由人工复核承接，`sample_review.py --apply` 会重建 `jp_text`，正式 ok 所需的卷外原文应先纳入生成器；`Note.xhtml` 译注同样无原文可对照，verdict 保留 unlocated（cls=semantic、jp 空），人工按事实准确性复核并在 reason 记录放行，不改 cls=form 绕过聚合校验。数字改动不得按中文阅读语感直接判 suspect：本语料日文有按位记数形态（如一〇〇=100、一二時間=12 小时、二三日=23 天、四五センチ=45 厘米），须结合同语料数字形态与上下文核实。字形相似不构成放行依据，原文指定的字符被换成另一字符仍按语义变动审；标点全半角差异本身不构成 suspect。量词、单复数与指代以同卷前后文实证，不因原文未标量词就直接停在 unsure；仍无积极退化证据才放行。
 - **验收抽样**：默认全量深审。仅在本轮验收目标允许抽样时，结合改动风险和明确的资源约束决定是否抽样，说明依据；要求全量时不得自行降级。`uv run python scripts/sync/sample_review.py --plan` 会清理无产出的旧任务并生成 `sample_plan.json`，只在无运行中任务时切换。待审块中 `red_flag` 命中（整块删除、ASCII 字母数字序列变化、新增重复字词或标点）、小子波及无归属块全量深审，其余按子波等距抽取，参数见脚本。等距抽样可能漏掉孤例或集中在样本外的整组错误，不承诺固定检出率。
-- **抽样收尾**：首轮齐后运行 `uv run python scripts/sync/sample_review.py --apply`。按样本与排雷块的去重并集判定升级；补齐升级任务后重复 `--apply`，直到无新增升级、无缺口。覆盖外放行写入 `verdicts/auto_sample.jsonl`，与逐块深审和兼容规范化分列。全量聚合确认缺 0、复核非 ok 与抽查 ok 后，才写规则并走 `--finish`。
+- **抽样收尾**：已有计划只用 `uv run python scripts/sync/sample_review.py --apply` 续排。按同子波样本、排雷块与已审块的去重并集判定升级；一旦升级，改判也须补齐。重复 `--apply`，直到无新增升级、无缺口。覆盖外放行写入 `verdicts/auto_sample.jsonl`，与逐块深审和兼容规范化分列。全量聚合确认缺 0、复核非 ok 与抽查 ok 后，才写规则并走 `--finish`。
+- **判定来源**：任务按提示词写入 `verdicts/task_NN.jsonl`，每条保留该任务的 `task_key`，由 `dispatch/` 核对材料版本和分派范围。主代理直接补审用 `verdicts/manual.jsonl`，不与任务判定重复。`review_sources.json` 绑定分页、对齐单元与审查快照；换源后先续排再聚合。分页换版而对齐未变时按分页检索，并核对邻仓缓存。
 - **在途续审**：id 只在同一份 `review_changes.json` 内有效。续审、抽样和聚合逐块对照 `review_blocks.json`（包括文件和归属预注），不一致时保留现场，不按编号套用旧判定。无在途写入时用 `prepare_review.py --pending` 续排未审块；抽样中沿用 `sample_plan.json` 和 `--apply` 修复缺失的任务或提示词。重建原文会同步重算豁免、复核已有引文；连续引文不可跨页文件或跨对齐单元，省略处用 `…` 分隔。`auto` 只由抽样脚本生成，聚合按当前计划与样本判定重验资格。
 - **暂停**：遇到实际阻塞或触及明确的停止条件时，暂停派发，保留已验收结果，报告原因、在途任务和待派清单，等用户消息；不自行设置定时任务或自动续跑。
 

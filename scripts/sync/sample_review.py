@@ -59,18 +59,19 @@ def assign(
     task_ids = doc.setdefault(kind, [])
     for n in list(task_ids):
         chunk, prompt, output = task_files(triage, n)
+        receipt = triage / "dispatch" / chunk.name
         try:
-            task = json.loads(chunk.read_text(encoding="utf-8"))
-            rows = task["blocks"]
-            ids = {b["id"] for b in rows}
+            record = json.loads(receipt.read_bytes())
+            rows = [blocks[i] for i in record["ids"]]
+            ids = set(record["ids"])
+            expected, text, dispatch = pr.task_content(
+                str(triage.parent), str(triage), n, rows, *sources
+            )
             intact = (
                 len(ids) == len(rows)
-                and prompt.is_file()
-                and prompt.stat().st_size
-                and all(
-                    {k: r.get(k) for k in blocks[r["id"]]} == blocks[r["id"]]
-                    for r in rows
-                )
+                and record == dispatch
+                and json.loads(chunk.read_bytes()) == expected
+                and prompt.read_text(encoding="utf-8") == text
             )
         except FileNotFoundError, ValueError, KeyError, TypeError, IndexError:
             intact = False
@@ -82,6 +83,7 @@ def assign(
             continue
         chunk.unlink(missing_ok=True)
         prompt.unlink(missing_ok=True)
+        receipt.unlink(missing_ok=True)
         task_ids.remove(n)
     ordered = sorted(pending, key=lambda i: (blocks[i]["files"][0], i))
     n = pr.next_task_number(triage)
@@ -99,6 +101,8 @@ def plan() -> int:
     triage = Path(root) / ".triage"
     try:
         blocks = pr.current_blocks(str(triage))
+        if (triage / "sample_plan.json").exists():
+            raise ValueError("已有抽样计划，请沿原计划执行 --apply")
         if not blocks:
             print("审查材料 0 块，无需抽样")
             return 0
@@ -119,7 +123,7 @@ def plan() -> int:
     print(f"子波 {len(doc['groups'])} 个，进深审合计 {len(review)} 块")
     # 只接管无产出的旧任务。先持久化计划，写任务中断后可直接 --apply。
     save_plan(triage, doc)
-    for directory in ("review_chunks", "review_prompts"):
+    for directory in ("review_chunks", "review_prompts", "dispatch"):
         for path in (triage / directory).glob("task_*"):
             if m := re.fullmatch(r"task_(\d+)\.(?:md|json)", path.name):
                 _, _, output = task_files(triage, int(m[1]))
@@ -167,6 +171,9 @@ def apply() -> int:
     manual = {i for i, v in verdicts.items() if v["cls"] != "auto"}
     if revoked := verdicts.keys() - manual - allowed:
         print(f"撤销抽样自动放行：{len(revoked)} 块")
+    if escalation:
+        doc["upgraded"] = sorted(set(doc.get("upgraded", [])) | escalation)
+        save_plan(triage, doc)
     save_auto(triage, allowed)
     print(f"抽样放行 {len(allowed)} 块")
     if missing:
@@ -174,7 +181,6 @@ def apply() -> int:
         assign(triage, doc, "tasks", missing, blocks, sources)
     if escalation:
         print(f"升级子波待审 {len(escalation)} 块，补审后重新 --apply")
-        doc["upgraded"] = sorted(set(doc.get("upgraded", [])) | escalation)
         assign(triage, doc, "escalation_tasks", escalation, blocks, sources)
     if left := set(range(len(blocks))) - manual - allowed:
         print(f"尚缺 {len(left)} 块，未闭环")

@@ -18,7 +18,7 @@
 
 另打印重复片段形态 Top（同一术语对的批量替换可据此快速定位）。
 
-整块差异仅为兼容字符形式（新旧文本 NFKC 等价，如全角 ＆→半角 &）的块
+整块差异仅为字符宽度（如全角 ＆→半角 &）的块
 无需审定：自动判 ok 写入 verdicts/auto.jsonl（聚合端照常计入），不占用
 子代理任务块；输出列出其片段形态供抽查。
 
@@ -30,6 +30,7 @@ index-jp 发布的无原文卷清单（no_original.txt）内卷豁免原文对�
 """
 
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -164,11 +165,14 @@ def current_blocks(triage: str, changes: list[dict] | None = None) -> list[dict]
     return previous
 
 
-def save_blocks(triage: str, blocks: list[dict]) -> None:
-    path = Path(triage) / "review_blocks.json"
+def save_json(path: Path, data) -> None:
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(blocks, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
+
+
+def save_blocks(triage: str, blocks: list[dict]) -> None:
+    save_json(Path(triage) / "review_blocks.json", blocks)
 
 
 class TextOnly(HTMLParser):
@@ -222,12 +226,12 @@ _JPLINES_CACHE: dict[tuple[str, str], list[str] | None] = {}
 def locate_block(root: str, xdirs: dict, aligned: dict, b: dict) -> list[dict] | None:
     """为块的每个 files 出现定位 (file, line, jp, context)；任一处失败返回 None。
 
-    定位锚：块 new 文本的最长非空行（≥8 字）在 X 译文文件剥标签行中的唯一命中；
-    未命中时退用 old 文本（本仓库规则改过的块在 X 侧是规则前的文本形态）。
+    只在差分给出的新侧物理行核对译文；结构变动及纯删除不猜行号。
+    无区间的块只认长新句的唯一命中，不以旧句指向其他位置。
     xlines/jplines 按文件缓存（全语料逐块定位时同一文件只剥标签一次）。
     """
     locs = []
-    for rel in b["files"]:
+    for index, rel in enumerate(b["files"]):
         vol = vol_code(rel)
         unit = jp_align.unit_code(rel)
         xfile = os.path.join(
@@ -253,16 +257,20 @@ def locate_block(root: str, xdirs: dict, aligned: dict, b: dict) -> list[dict] |
         jplines = _JPLINES_CACHE[key]
         if jplines is None:
             return None
-        sides: tuple[str, str] = (b["new"], b["old"])
-        anchors = [
-            ln
-            for side in sides
-            for ln in sorted(side.splitlines(), key=len, reverse=True)
-            if len(ln.strip()) >= 8
-        ]
-        hit = jp_align.locate(xlines, anchors)
-        if hit is None:
+        anchor = verdict_io.norm_jp(b["new"])
+        if not anchor:
             return None
+        if "ranges" in b:
+            old, new = b["ranges"][index]
+            if not new or old != new or new[0] != new[1]:
+                return None
+            hit = new[0]
+            if not 1 <= hit <= len(xlines) or anchor not in xlines[hit - 1]:
+                return None
+        else:
+            hit = jp_align.locate(xlines, [anchor]) if len(anchor) >= 8 else None
+            if hit is None:
+                return None
         got = jp_align.line_context(jplines, hit)
         if got is None:
             return None
@@ -372,11 +380,68 @@ def block_frags(b: dict) -> tuple:
     )
 
 
+def source_versions(root: str, vols: list[str]) -> dict:
+    """分别绑定原始分页、对齐单元（含空行）与实际提供给审查者的快照。"""
+    jp = Path(root) / JP_REPO
+    pages = jp_align.original_pages(jp) if jp.is_dir() else {}
+    aligned = aligned_vols(root)
+    out = Path(root) / ".triage/jp_text"
+
+    def stamp(paths):
+        return verdict_io.digest(
+            [
+                (p.name, hashlib.sha256(p.read_bytes()).hexdigest())
+                for p in paths
+                if p.is_file()
+            ]
+        )
+
+    return {
+        v: {
+            "pages": stamp(pages.get(v, [])),
+            "units": stamp(sorted(Path(aligned[v]).glob("*.xhtml")))
+            if v in aligned
+            else None,
+            "text": stamp([out / f"{v}.txt", out / f"{v}.aligned.txt"]),
+            "direct": (out / f"{v}.aligned.txt").is_file(),
+        }
+        for v in vols
+    }
+
+
+def check_sources(root: str, blocks: list[dict]) -> None:
+    if not blocks:
+        return
+    saved = json.loads((Path(root) / ".triage/review_sources.json").read_bytes())
+    vols = sorted({vol_code(f) for b in blocks for f in b["files"]})
+    if source_versions(root, vols) != saved:
+        raise ValueError(
+            "原文、对齐单元或审查快照已变，请用 --pending 或抽样 --apply 刷新并复核"
+        )
+
+
 def bind_sources(root: str, blocks: list[dict]) -> tuple:
     """以同一批原文刷新任务上下文及豁免；消费旧结论前须重新校验引文。"""
     _XLINES_CACHE.clear()
     _JPLINES_CACHE.clear()
     vols = sorted({vol_code(f) for b in blocks for f in b["files"]})
+    triage = Path(root) / ".triage"
+    for name in ("review_chunks", "review_prompts", "verdicts", "dispatch"):
+        (triage / name).mkdir(parents=True, exist_ok=True)
+    versions = triage / "review_sources.json"
+    before = source_versions(root, vols)
+    stale = set()
+    if versions.exists():
+        previous = json.loads(versions.read_bytes())
+        for vol, v in before.items():
+            old = previous.get(vol, {})
+            if (
+                v["units"]
+                and v["units"] == old.get("units")
+                and (v["pages"] != old.get("pages") or not old["direct"])
+            ):
+                stale.add(vol)
+                print(f"{vol} 分页换版后未确认新的对齐单元，仅用分页检索")
     jp_paths, missing = build_jp_text(root, vols)
     for vol, p in sorted(jp_paths.items()):
         print(f"原文 {vol} -> {os.path.relpath(p, root)}")
@@ -403,11 +468,17 @@ def bind_sources(root: str, blocks: list[dict]) -> tuple:
         )
 
     aligned = {
-        vol: path for vol, path in aligned_vols(root).items() if vol not in missing
+        vol: path
+        for vol, path in aligned_vols(root).items()
+        if vol not in missing and vol not in stale
     }
     aligned_paths = build_aligned_text(root, vols, aligned)
     for vol, p in sorted(aligned_paths.items()):
         print(f"对齐原文 {vol} -> {os.path.relpath(p, root)}")
+    after = source_versions(root, vols)
+    if any(before[v][k] != after[v][k] for v in vols for k in ("pages", "units")):
+        raise ValueError("生成期间原文已变，请重新核对")
+    save_json(versions, after)
     save_blocks(os.path.join(root, ".triage"), blocks)
     return xdirs, aligned, aligned_paths, jp_paths, missing_exempt
 
@@ -490,7 +561,7 @@ def chunk(blocks: list[dict]) -> list[list[dict]]:
     return groups
 
 
-def write_task(
+def task_content(
     root: str,
     triage: str,
     n: int,
@@ -500,15 +571,9 @@ def write_task(
     aligned_paths: dict[str, str],
     jp_paths: dict[str, str],
     missing_exempt: list[str],
-) -> int:
-    """写单个审查任务的 chunk JSON + 提示词；返回本任务 jp_loc 挂载块数。
-
-    逐块挂 jp_loc（行号直读）：全定位 = 纯直读提示词；部分定位 = 混合
-    （HYBRID_NOTE）；零定位 = 关键词检索提示词。chunk/prompt 目录下对应
-    task_NN 旧文件被覆写；verdict 目录只拼路径不写文件。
-    """
+) -> tuple[dict, str, dict]:
+    """派发与续排共用完整任务（含动态行号、证据版本及完整提示词）。"""
     chunk_dir = os.path.join(triage, "review_chunks")
-    prompt_dir = os.path.join(triage, "review_prompts")
     verdict_dir = os.path.join(triage, "verdicts")
     vols_n = sorted({vol_code(f) for b in bs for f in b["files"]})
     files = sorted({f for b in bs for f in b["files"]})
@@ -529,13 +594,7 @@ def write_task(
             n_loc += 1
     task_json = os.path.join(chunk_dir, f"task_{n:02d}.json")
     out_jsonl = os.path.join(verdict_dir, f"task_{n:02d}.jsonl")
-    with open(task_json, "w", encoding="utf-8") as f:
-        json.dump(
-            {"vols": vols_n, "files": files, "blocks": bs, "clusters": clusters},
-            f,
-            ensure_ascii=False,
-            indent=1,
-        )
+    task = {"vols": vols_n, "files": files, "blocks": bs, "clusters": clusters}
     if n_loc == len(bs):
         jp_lines = "\n".join(
             f"- {aligned_paths[v]}" for v in vols_n if v in aligned_paths
@@ -566,11 +625,32 @@ def write_task(
         .replace("@JP_TXT_FIRST@", jp_paths.get(vols_n[0], "<缺原文卷>"))
         .replace("@N@", str(len(bs)))
     )
-    with open(os.path.join(prompt_dir, f"task_{n:02d}.md"), "w", encoding="utf-8") as f:
-        f.write(prompt)
-    cl = "、".join(str(len(c["ids"])) for c in clusters)
+    material = verdict_io.material_key(Path(triage))
+    versions = json.loads((Path(triage) / "review_sources.json").read_bytes())
+    key = verdict_io.digest([material, n, task, prompt, [versions[v] for v in vols_n]])[
+        :24
+    ]
+    task["task_key"] = key
+    prompt = prompt.replace(
+        '{"id": <块id>,', '{"task_key": "' + key + '", "id": <块id>,'
+    )
+    return (
+        task,
+        prompt,
+        {"material": material, "task_key": key, "ids": [b["id"] for b in bs]},
+    )
+
+
+def write_task(root: str, triage: str, n: int, bs: list[dict], *sources) -> int:
+    task, prompt, record = task_content(root, triage, n, bs, *sources)
+    name = f"task_{n:02d}"
+    save_json(Path(triage) / f"review_chunks/{name}.json", task)
+    (Path(triage) / f"review_prompts/{name}.md").write_text(prompt, encoding="utf-8")
+    save_json(Path(triage) / f"dispatch/{name}.json", record)
+    n_loc = sum("jp_loc" in b for b in task["blocks"])
+    cl = "、".join(str(len(c["ids"])) for c in task["clusters"])
     print(
-        f"task_{n:02d} [{'/'.join(vols_n)}] {len(bs)}块"
+        f"task_{n:02d} [{'/'.join(task['vols'])}] {len(bs)}块"
         + (
             "（行号直读）"
             if n_loc == len(bs)
@@ -582,10 +662,10 @@ def write_task(
 
 
 def next_task_number(triage: Path) -> int:
-    """三个目录共用编号；即使任务文件丢失，也不能复用在途判定的目标。"""
+    """各类任务材料共用编号；即使任务文件丢失，也不能复用在途判定的目标。"""
     used = [
         int(m[1])
-        for name in ("review_chunks", "review_prompts", "verdicts")
+        for name in ("review_chunks", "review_prompts", "verdicts", "dispatch")
         for p in (triage / name).glob("task_*")
         if (m := re.fullmatch(r"task_(\d+)\.(?:json|md|jsonl)", p.name))
     ]
@@ -595,7 +675,7 @@ def next_task_number(triage: Path) -> int:
 def clear_task_outputs(triage: str) -> None:
     for name in ("sample_plan.json", "sample_plan.json.tmp"):
         (Path(triage) / name).unlink(missing_ok=True)
-    for name in ("review_chunks", "review_prompts", "verdicts"):
+    for name in ("review_chunks", "review_prompts", "verdicts", "dispatch"):
         directory = os.path.join(triage, name)
         os.makedirs(directory, exist_ok=True)
         for old in os.listdir(directory):
@@ -636,11 +716,11 @@ def main() -> int:
         except (ValueError, OSError) as exc:
             print(f"续审校验失败：{exc}")
             return 1
-        if (Path(triage) / "sample_plan.json").exists():
-            print("抽样在途，请沿原计划执行 sample_review.py --apply")
-            return 1
     elif any(path.read_bytes().strip() for path in Path(verdict_dir).glob("*.jsonl")):
         print("verdicts/ 已有审查产出，拒绝重建；同一材料重切未审块用 --pending")
+        return 1
+    if blocks and (Path(triage) / "sample_plan.json").exists():
+        print("抽样在途，请沿原计划执行 sample_review.py --apply")
         return 1
     if not blocks:
         if not args.pending:
@@ -659,7 +739,7 @@ def main() -> int:
 
     print(f"块总数 {len(blocks)}")
 
-    # 兼容规范化块（NFKC 等价，如 ＆→&）自动判 ok，不占用子代理任务块
+    # 仅自动放行宽度差异，不折叠上标、圈号等有语义的字符。
     auto = [b for b in blocks if compat_only(b)]
     review = [b for b in blocks if not compat_only(b)]
     if auto and not args.pending:
@@ -692,7 +772,7 @@ def main() -> int:
                         "verdict": "ok",
                         "cls": "form",
                         "jp": "",
-                        "reason": "auto: NFKC 等价（兼容字符形式差异）",
+                        "reason": "auto: 仅全半角差异",
                     },
                     ensure_ascii=False,
                 )

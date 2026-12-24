@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import unicodedata
+from pathlib import Path
 
 import jp_align
 import sampling
@@ -19,12 +21,39 @@ class VerdictError(ValueError):
     """审查产出格式或内容不合法。"""
 
 
+def width_form(char: str) -> str:
+    parts = unicodedata.decomposition(char).split()
+    if parts and parts[0] in ("<wide>", "<narrow>"):
+        return chr(int(parts[1], 16))
+    return char
+
+
 def compat_only(b: dict) -> bool:
-    """兼容规范化块：新旧文本 NFKC 等价——差异仅来自兼容字符形式
-    （全角/半角、兼容标点等，如 ＆→&）。意义不变、无审定价值，自动判 ok。"""
+    """仅放行逐字一致的 Unicode 全半角映射。"""
     old, new = b["old"], b["new"]
-    return old != new and unicodedata.normalize("NFKC", old) == unicodedata.normalize(
-        "NFKC", new
+    return (
+        old != new
+        and len(old) == len(new)
+        and all(
+            a == b or width_form(a) == width_form(b)
+            for a, b in zip(old, new, strict=True)
+        )
+    )
+
+
+def digest(data) -> str:
+    return hashlib.sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def material_key(triage: Path) -> str:
+    return digest(
+        [
+            json.loads((triage / name).read_bytes())
+            for name in ("sync_round.json", "review_changes.json")
+            if (triage / name).is_file()
+        ]
     )
 
 
@@ -54,6 +83,7 @@ def validate_evidence(
 ) -> None:
     """非豁免语义判定必须有真实原文；引文片段可在块的任一涉及卷中命中。"""
     jp_cache: dict[str, list[str]] = {}
+    originals: dict[str, str] = {}
     errors: list[str] = []
 
     def sources(vol: str) -> list[str]:
@@ -64,6 +94,8 @@ def validate_evidence(
                 if os.path.exists(path):
                     with open(path, encoding="utf-8") as f:
                         texts.extend(source_texts(f, suffix == ".aligned.txt"))
+                if suffix == ".txt":
+                    originals[vol] = "".join(texts)
             jp_cache[vol] = texts
         return jp_cache[vol]
 
@@ -100,7 +132,10 @@ def validate_evidence(
             errors.append(f"id {block_id}: 涉及卷 {vols} 无 jp_text 而 jp 引用非空")
             continue
         for part in parts:
-            if not any(part in text for _vol, text in available):
+            # 命中同一页或同一对齐单元，且原始分页亦有此串。不能只凭旧缓存举证。
+            if not any(
+                part in text and part in originals[vol] for vol, text in available
+            ):
                 errors.append(
                     f"id {block_id}: jp 引用不在涉及卷 {vols} 原文中"
                     f"（待核实）: {part[:60]}"
@@ -119,7 +154,13 @@ def load_verdicts(
     vdir = os.path.join(triage, "verdicts")
     if not os.path.isdir(vdir):
         return verdicts
+    version = material_key(Path(triage))
     for fname in sorted(f for f in os.listdir(vdir) if f.endswith(".jsonl")):
+        dispatch = None
+        if re.fullmatch(r"task_\d+\.jsonl", fname):
+            record = Path(triage) / "dispatch" / Path(fname).with_suffix(".json")
+            if record.is_file():
+                dispatch = json.loads(record.read_bytes())
         with open(os.path.join(vdir, fname), encoding="utf-8") as f:
             for ln, line in enumerate(f, 1):
                 if not line.strip():
@@ -143,6 +184,21 @@ def load_verdicts(
                     continue
                 if block_id not in domain:
                     errors.append(f"{where}: 未知 id {block_id}")
+                    continue
+                if fname not in {
+                    "manual.jsonl",
+                    "auto.jsonl",
+                    "auto_sample.jsonl",
+                } and not (
+                    isinstance(dispatch, dict)
+                    and dispatch.get("material") == version
+                    and dispatch.get("task_key")
+                    and dispatch["task_key"] == value.get("task_key")
+                    and block_id in dispatch.get("ids", [])
+                ):
+                    errors.append(
+                        f"{where}: id {block_id} 不属于本轮派发或任务版本不符"
+                    )
                     continue
                 if block_id in verdicts:
                     errors.append(f"{where}: 重复 id {block_id}")

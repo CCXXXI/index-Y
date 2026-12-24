@@ -49,7 +49,6 @@ from lib_triage import (
     read_hold,
     rendered_blobs,
     sync_ref,
-    text_chunks,
     tree_sha_map,
     triage_parser,
     x_head,
@@ -68,7 +67,7 @@ MANAGED_STATE = {
 }
 
 # 审查草稿目录（prepare_review 的产物），随新一轮导出整体轮转
-REVIEW_DIRS = ("verdicts", "review_chunks", "review_prompts")
+REVIEW_DIRS = ("verdicts", "review_chunks", "review_prompts", "dispatch")
 
 # opf 的 dcterms:modified 时间戳块：机械更新，不进审查
 _TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})?")
@@ -165,33 +164,55 @@ class OpfTextChunks(TextChunks):
         super().handle_data(data)
 
 
-def review_text_chunks(content: bytes, rel: str | None) -> list[str]:
-    if rel is None or not rel.lower().endswith(".opf"):
-        return text_chunks(content)
-    parser = OpfTextChunks()
+def review_text_chunks(content: bytes, rel: str | None) -> TextChunks:
+    parser = OpfTextChunks() if rel and rel.lower().endswith(".opf") else TextChunks()
     parser.feed(content.decode("utf-8"))
-    return parser.raw
+    parser.close()
+    return parser
 
 
 def block_changes(
-    old: bytes, new: bytes, rel: str | None = None
+    old: bytes, new: bytes, rel: str | None = None, *, ranges: list | None = None
 ) -> list[tuple[str, str]]:
     """Y 文本块 diff（norm_ws 形态）：1:1 替换为逐块 (旧, 新)；增删与
     非等长替换（结构改动）以块组呈现（一侧为空串表示纯增/删）。
     仅 OPF 的 dcterms:modified 时间戳节点被机械滤除。
     """
-    oc = [norm_ws(c) for c in review_text_chunks(old, rel)]
-    nc = [norm_ws(c) for c in review_text_chunks(new, rel)]
+    before, after = review_text_chunks(old, rel), review_text_chunks(new, rel)
+    oc = [norm_ws(c) for c in before.raw]
+    nc = [norm_ws(c) for c in after.raw]
     out = []
+
+    def add(i: int, end_i: int, j: int, end_j: int) -> None:
+        out.append(("\n".join(oc[i:end_i]), "\n".join(nc[j:end_j])))
+        if ranges is not None:
+            ranges.append(
+                [
+                    [before.lines[i][0], before.lines[end_i - 1][1]]
+                    if i < end_i
+                    else None,
+                    [after.lines[j][0], after.lines[end_j - 1][1]]
+                    if j < end_j
+                    else None,
+                ]
+            )
+
+    # 同一物理布局按位置配对，避免相邻重复句把未变行吸进增删块。
+    if before.lines == after.lines:
+        for i, (a, b) in enumerate(zip(oc, nc, strict=True)):
+            if a != b:
+                add(i, i + 1, i, i + 1)
+        return out
     for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
         a=oc, b=nc, autojunk=False
     ).get_opcodes():
         if tag == "equal":
             continue
         if tag == "replace" and (i2 - i1) == (j2 - j1):
-            out.extend((oc[i], nc[j]) for i, j in zip(range(i1, i2), range(j1, j2)))
+            for i, j in zip(range(i1, i2), range(j1, j2), strict=True):
+                add(i, i + 1, j, j + 1)
         else:
-            out.append(("\n".join(oc[i1:i2]), "\n".join(nc[j1:j2])))
+            add(i1, i2, j1, j2)
     return out
 
 
@@ -247,6 +268,7 @@ def collect(changes: list[tuple[str, str, str | None]]) -> dict:
     yhm = tree_sha_map("HEAD")
     cf = CatFile()
     blocks: dict[str, list[tuple[str, str]]] = {}
+    ranges: dict[str, list] = {}
     rule_fx: list[tuple[str, dict, str, str]] = []
     new_files, deleted, nontext, format_only = [], [], [], []
     vol_rules: dict[str, list[dict]] | None = None
@@ -282,7 +304,8 @@ def collect(changes: list[tuple[str, str, str | None]]) -> dict:
             old = cf.read(yhm[old_path])
             with open(os.path.join("EPUB", rel), "rb") as f:
                 new = f.read()
-            ch = block_changes(old, new, rel)
+            ranges[rel] = []
+            ch = block_changes(old, new, rel, ranges=ranges[rel])
             if ch:
                 blocks[rel] = ch
             else:
@@ -291,6 +314,7 @@ def collect(changes: list[tuple[str, str, str | None]]) -> dict:
         cf.close()
     return {
         "blocks": blocks,
+        "ranges": ranges,
         "new_files": new_files,
         "deleted": deleted,
         "nontext": nontext,
@@ -366,27 +390,32 @@ def main() -> None:
         print(f"{len(nontext):5d}  非文本改动（镜像校验后随原子提交）")
 
     if not do_commit:
-        export_materials(review_blocks, rule_fx, hold)
+        export_materials(review_blocks, rule_fx, hold, r["ranges"])
         sync_round.save(base, target)
         return
 
     commit_changes(changes, blocks, new_files, deleted, format_only, hold, rendered)
 
 
-def export_materials(review_blocks: dict, rule_fx: list, hold: dict) -> None:
+def export_materials(
+    review_blocks: dict, rule_fx: list, hold: dict, ranges: dict
+) -> None:
     # 导出审查材料：按块聚合（相同改动跨文件去重为 [N次]）。
     # JSON 是跨脚本唯一机器权威；TXT 仅由同一结构渲染供人阅读。
     os.makedirs(STATE_DIR, exist_ok=True)
     agg = Counter()
     agg_rels = defaultdict(list)
+    agg_ranges = defaultdict(list)
     for rel, ch in review_blocks.items():
-        for o, n in ch:
+        for (o, n), span in zip(ch, ranges[rel], strict=True):
             agg[(o, n)] += 1
             agg_rels[(o, n)].append(rel)
+            agg_ranges[(o, n)].append(span)
     material = [
         {
             "id": i,
             "files": agg_rels[(o, n)],
+            "ranges": agg_ranges[(o, n)],
             "old": o,
             "new": n,
             "commits": [],
