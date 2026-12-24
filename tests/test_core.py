@@ -372,8 +372,14 @@ def test_tag_push_retry_succeeds_at_same_head(
 
     def offline_run(command, *args, **kwargs):
         if command[:2] == ["git", "fetch"]:
+            # 模拟真实 fetch：取回 refs/heads/main 并写入 FETCH_HEAD。
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if command[:3] == ["git", "rev-parse", "FETCH_HEAD"]:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=f"{head}\n", stderr=""
+            )
         if command[:2] == ["git", "push"]:
+            assert "--no-follow-tags" in command
             assert command[-1].startswith("refs/tags/")
             tag_name = command[-1].removeprefix("refs/tags/")
             push_attempts.append(tag_name)

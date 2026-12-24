@@ -1,6 +1,6 @@
 """以当前时间创建并推送 v20260826T1008 格式的 tag，触发 release workflow。
 
-守卫：HEAD 必须已推送（== origin/main），且距上个 tag 有新 commits。
+守卫：HEAD 必须已推送（== 本次取到的远端 refs/heads/main），且距上个 tag 有新 commits。
 """
 
 import argparse
@@ -40,10 +40,10 @@ def published_tags() -> dict[str, str]:
 
 def main() -> None:
     argparse.ArgumentParser(description=__doc__).parse_args()
-    git("fetch", "-q", "--no-tags", "origin", "main")
+    git("fetch", "-q", "--no-tags", "origin", "refs/heads/main")
     head = git("rev-parse", "HEAD")
-    if head != git("rev-parse", "origin/main"):
-        sys.exit("error: HEAD 与 origin/main 不一致（未 push 或远端已更新）")
+    if head != git("rev-parse", "FETCH_HEAD"):
+        sys.exit("error: HEAD 与远端 main 不一致（未 push 或远端已更新）")
     published = published_tags()
     for name, target in published.items():
         if target == head:
@@ -56,7 +56,7 @@ def main() -> None:
         sys.exit(f"error: 远端标签 {tag} 已指向其他提交")
     if not tags:
         git("tag", "-a", tag, "-m", "", head)
-    git("push", "origin", f"refs/tags/{tag}")
+    git("push", "--no-follow-tags", "origin", f"refs/tags/{tag}")
     if published_tags().get(tag) != head:
         sys.exit(f"error: 推送后无法确认远端 {tag} 指向 HEAD，请核对后再试")
     print(tag)
