@@ -17,7 +17,7 @@
 
 不变式：**X（`index-X/EPUB`）是上游逐字镜像，Y（`EPUB/`）是 `x2y(X, rules)` 净化产物。**
 
-灾难恢复：先核验所需历史 pin 的对象完整性和持久引用可达性。仅在本地存在或仅靠 reflog 可达的对象不能视为可靠备份。
+灾难恢复：`uv run python scripts/sync/archive_x.py .triage/recovery/index-X.bundle` 收集完整 Y 历史中的 gitlink，在空仓库还原核验后才发布归档。用 `--verify <归档>` 独立复核；续建用 `--base <旧归档> <新归档>`。将通过核验的归档另存异机；本机对象、reflog 和同盘副本都不能替代异机备份。
 
 ## 脚本开发
 

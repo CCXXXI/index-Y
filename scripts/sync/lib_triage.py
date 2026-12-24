@@ -14,11 +14,15 @@ import argparse
 import os
 import re
 import subprocess
+import sys
 from collections.abc import Callable
 from html.parser import HTMLParser
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from epub_text import TEXT_EXT
 
 ENV = dict(os.environ, GIT_LITERAL_PATHSPECS="1")
-TEXT_EXT = (".xhtml", ".opf", ".ncx")
 
 
 def repo_root() -> str:
@@ -295,32 +299,28 @@ def read_hold() -> dict[str, str]:
     return out
 
 
-def status_line_rel(line: str) -> str | None:
-    """git status --porcelain 行 → rel（去 EPUB/ 前缀；rename 取新路径）。"""
-    p = line[3:]
-    if " -> " in p:
-        p = p.split(" -> ", 1)[1]
-    p = p.strip('"')
-    return p[5:] if p.startswith("EPUB/") else None
+def y_status() -> list[tuple[str, str, str | None]]:
+    """Y 侧逐文件清单；不改变暂存。rename 的目标和来源必须同在 EPUB。"""
+    raw = git("status", "--porcelain", "-z", "--untracked-files=all", "--renames")
+    entries = iter(raw.decode("utf-8").split("\0"))
+    result = []
+    for entry in entries:
+        if not entry:
+            continue
+        status, path = entry[:2], entry[3:]
+        old = next(entries) if "R" in status else None
+        if old and old.startswith("EPUB/") != path.startswith("EPUB/"):
+            raise RuntimeError(f"跨 EPUB 边界改名：{old} → {path}")
+        if path.startswith("EPUB/"):
+            result.append((status.strip()[0], path[5:], old[5:] if old else None))
+    return result
 
 
-def prune_hold() -> list[str]:
+def prune_hold(y_pending: set[str]) -> list[str]:
     """剔除失效挂起条目（Y 侧无在途改动），其余行（含注释）原样保留。"""
     path = hold_path()
     if not os.path.exists(path):
         return []
-    entries = git("status", "--porcelain", "-z").decode("utf-8").split("\0")
-    y_pending = set()
-    i = 0
-    while i < len(entries):
-        e = entries[i]
-        if not e:
-            i += 1
-            continue
-        st, p = e[0], e[3:]
-        if p.startswith("EPUB/"):
-            y_pending.add(p[5:])
-        i += 2 if st == "R" else 1  # status -z rename 为 to\0from，跳过 from
     stale = {r for r in read_hold() if r not in y_pending}
     if not stale:
         return []

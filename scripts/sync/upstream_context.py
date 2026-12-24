@@ -30,15 +30,14 @@ from lib_triage import (
     STATE_DIR,
     TEXT_EXT,
     X_PREFIX,
-    git,
     gitx,
     norm_ws,
     pin_sha,
-    status_line_rel,
     text_chunks,
     triage_parser,
     x_changes,
     x_head,
+    y_status,
 )
 from triage_text import read_review_changes, write_review_changes
 
@@ -70,10 +69,10 @@ def changed_vols() -> list[str]:
         vols.add(rel.split("/")[0])
         if old:
             vols.add(old.split("/")[0])
-    for line in git("status", "--porcelain").decode("utf-8").splitlines():
-        rel = status_line_rel(line)
-        if rel is not None:
-            vols.add(rel.split("/")[0])
+    for _, rel, old in y_status():
+        vols.add(rel.split("/")[0])
+        if old:
+            vols.add(old.split("/")[0])
     return sorted(vols)
 
 
@@ -199,7 +198,9 @@ def rewritten_context_base(base: str, head: str, candidate: str) -> tuple[str, i
         raise RuntimeError("上下文基线不是新 HEAD 的祖先")
     paths = [
         p
-        for p in gitx("diff", "--name-only", "-z", base, resolved, "--", X_PREFIX)
+        for p in gitx(
+            "diff", "--name-only", "--no-renames", "-z", base, resolved, "--", X_PREFIX
+        )
         .decode("utf-8")
         .split("\0")
         if p

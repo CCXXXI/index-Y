@@ -3,8 +3,8 @@
 输入 findings JSON（UTF-8 数组，每条含 file/line/quote，可选 jp_evidence 或 jp），
 逐条验证并输出带结论标记的 JSON：
 
-- 中文引文逐字验证：目标卷 Y 侧对应文件 line ±3 行 raw 匹配；不匹配则剥标签
-  （<rt> 转为〔注音〕）±5 行再匹配——引文跨 ruby 标签或跨行属常见，raw 不匹配≠编造；
+- 中文引文逐字验证：Y 侧 line ±3 行 raw 与剥标签（<rt> 转为〔注音〕）±5 行
+  合并匹配，优先指定行；回退窗口有多处候选则标 quote_ambiguous，不据此判定 X/Y；
 - 日文依据验证：原文语料（默认 ../index-jp，--jp-root 覆盖）剥 <rt>、去标签、
   归并空白后做子串匹配；精确匹配失败再用「读音容忍」正则兜底——原文仓库部分
   文件的读音写在 <rt> 之外（如 巫女みこさん、瞬間錬金リメン＝マグナ），兜底正则
@@ -40,12 +40,10 @@ def strip_cn(line: str) -> str:
     return html.unescape(re.sub(r"\s+", "", t))
 
 
-def find_quote_range(
-    lines: list[str], needle: str, *, stripped: bool
-) -> tuple[int, int] | None:
-    """在窗口内匹配单行/跨行引文，返回窗口内 1 起始、含端点的行号范围。"""
+def quote_ranges(lines: list[str], needle: str, *, stripped: bool):
+    """枚举窗口内单行/跨行引文覆盖的行号范围（1 起，含端点）。"""
     if not needle:
-        return None
+        return
     parts = [strip_cn(line) for line in lines] if stripped else lines
     separator = "" if stripped else "\n"
     starts = []
@@ -53,10 +51,25 @@ def find_quote_range(
     for part in parts:
         starts.append(offset)
         offset += len(part) + len(separator)
-    found = separator.join(parts).find(needle)
-    if found < 0:
-        return None
-    return bisect_right(starts, found), bisect_right(starts, found + len(needle) - 1)
+    text = separator.join(parts)
+    start = 0
+    while (found := text.find(needle, start)) >= 0:
+        yield bisect_right(starts, found), bisect_right(starts, found + len(needle) - 1)
+        start = found + 1
+
+
+def locate_quote(lines: list[str], line: int, quote: str) -> set[tuple[int, int]]:
+    stripped = re.sub(r"\s+", "", quote)
+    if not stripped or not 1 <= line <= len(lines):
+        return set()
+    hits = set()
+    for radius, needle, clean in ((3, quote, False), (5, stripped, True)):
+        lo = max(0, line - radius - 1)
+        window = lines[lo : line + radius]
+        hits.update(
+            (lo + a, lo + b) for a, b in quote_ranges(window, needle, stripped=clean)
+        )
+    return {hit for hit in hits if hit[0] == line} or hits
 
 
 def norm_jp(raw: str) -> str:
@@ -137,7 +150,7 @@ def main() -> int:
             hits = list(side.rglob(name))
             if len(hits) != 1:
                 sys.exit(f"{side} 下 {name} 命中 {len(hits)} 个")
-            line_cache[key] = hits[0].read_text(encoding="utf-8").split("\n")
+            line_cache[key] = hits[0].read_text(encoding="utf-8").splitlines()
         return line_cache[key]
 
     bad_quote = bad_jp = 0
@@ -147,23 +160,12 @@ def main() -> int:
             f["jp"] = f["jp_evidence"]
         y_lines = lines_of(y_dir, f["file"])
         ln = int(f["line"])
-        found_at = found_end = None
-        q = re.sub(r"\s+", "", f["quote"])
-        raw_lo = max(0, ln - 4)
-        raw_window = y_lines[raw_lo : min(len(y_lines), ln + 3)]
-        raw_hit = find_quote_range(raw_window, f["quote"] if q else "", stripped=False)
-        if raw_hit is not None:
-            found_at = raw_lo + raw_hit[0]
-            found_end = raw_lo + raw_hit[1]
-        f["quote_ok"] = found_at is not None
-        if not f["quote_ok"]:  # 剥标签容差（跨 ruby/跨行引文）
-            stripped_lo = max(0, ln - 6)
-            stripped_window = y_lines[stripped_lo : min(len(y_lines), ln + 5)]
-            stripped_hit = find_quote_range(stripped_window, q, stripped=True)
-            if stripped_hit is not None:
-                found_at = stripped_lo + stripped_hit[0]
-                found_end = stripped_lo + stripped_hit[1]
-                f["quote_ok"] = True
+        f.pop("jp_direct", None)
+        f.pop("jp_flex", None)
+        hits = locate_quote(y_lines, ln, f["quote"])
+        f["quote_ok"] = len(hits) == 1
+        f["quote_ambiguous"] = len(hits) > 1
+        found_at, found_end = next(iter(hits)) if len(hits) == 1 else (None, None)
         f["found_at"] = found_at
         f["found_end"] = found_end
         if not f["quote_ok"]:
@@ -192,7 +194,7 @@ def main() -> int:
             if aligned_dir is not None:
                 unit = jp_align.unit_code(f["file"])
                 if unit:
-                    got = jp_align.jp_at(aligned_dir, unit, found_at)
+                    got = jp_align.jp_at(aligned_dir, unit, found_at, len(y_lines))
                     if got:
                         f["jp_direct"] = got
         else:

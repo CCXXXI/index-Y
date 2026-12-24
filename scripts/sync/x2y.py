@@ -20,11 +20,11 @@ import regex as re
 from tqdm import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from epub_text import TEXT_EXT
 from lib_triage import ensure_x
 
 ROOT = Path(__file__).parent.parent.parent
 RULES_DIR = ROOT / "rules"
-TEXT_EXT = (".xhtml", ".opf", ".ncx")
 HEADER = "旧\t新\t注释"
 
 

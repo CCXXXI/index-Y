@@ -18,12 +18,12 @@ from pathlib import Path
 import colorama
 import regex as re
 from colorama import Fore, Style
+from sync.epub_text import text_files
 from sync.x2y import load_rule_records
 from tqdm import tqdm
 
 ROOT = Path(__file__).parent.parent
 X_DIR = ROOT / "index-X" / "EPUB"
-TEXT_EXT = (".xhtml", ".opf", ".ncx")
 
 
 def pick_volume(arg: str) -> str:
@@ -40,7 +40,7 @@ def pick_volume(arg: str) -> str:
 
 def pick_files(vol: str, chap: str | None) -> list[Path]:
     base = X_DIR / vol
-    files = sorted(p for p in base.rglob("*") if p.is_file() and p.suffix in TEXT_EXT)
+    files = text_files(base)
     if chap is None:
         return files
     hits = [p for p in files if chap in p.relative_to(base).as_posix()]

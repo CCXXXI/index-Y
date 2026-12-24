@@ -29,7 +29,8 @@ from pathlib import Path
 
 import jp_align
 import regex as re
-from active_rules import TEXT_EXT, active_inputs, changed_matches, volume_rules
+from active_rules import active_inputs, changed_matches, volume_rules
+from sync.epub_text import text_files
 from sync.x2y import load_rule_records
 
 ROOT = Path(__file__).parent.parent
@@ -83,12 +84,10 @@ def scan_hits(rules: list[dict]) -> None:
         r["hit_list"] = []
     for vol in vols:
         seq = volume_rules(vol, rules)
-        files = sorted(
-            p for p in (X_DIR / vol).rglob("*") if p.is_file() and p.suffix in TEXT_EXT
-        )
-        for p in files:
+        for p in text_files(X_DIR / vol):
             original = p.read_text(encoding="utf-8")
             x_lines = original.split("\n")
+            line_count = len(original.splitlines())
             rel = p.relative_to(X_DIR / vol).as_posix()
             for i, pre in active_inputs(original, seq):
                 r = seq[i]
@@ -108,6 +107,7 @@ def scan_hits(rules: list[dict]) -> None:
                             "vol": vol,
                             "rel": rel,
                             "line": lineno,
+                            "line_count": line_count,
                             "pos": m.start() - line_starts[line_index],
                             "text": lines[line_index],
                             "x_text": x_lines[line_index]
@@ -155,7 +155,9 @@ def jp_for_hit(hit: dict, aligned: dict[str, Path], exempt: set[str]) -> dict:
     if code in aligned:
         unit = jp_align.unit_code(Path(hit["rel"]).name)
         if unit:
-            got = jp_align.jp_at(aligned[code], unit, hit["line"], ctx=1)
+            got = jp_align.jp_at(
+                aligned[code], unit, hit["line"], hit["line_count"], ctx=1
+            )
             if got:
                 jp_lines = []
                 for c in got["context"]:
@@ -355,13 +357,15 @@ def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
     verdicts = json.loads(verdicts_path.read_text(encoding="utf-8"))
     if isinstance(verdicts, dict):
         verdicts = verdicts.get("verdicts", verdicts.get("results", []))
+    if not isinstance(verdicts, list) or not all(isinstance(v, dict) for v in verdicts):
+        sys.exit("判定须为 JSON 对象数组")
 
     errors, seen = [], set()
     if not units:
         errors.append("units 为空：没有可复核的核查单元")
     for v in verdicts:
         vid, verdict = v.get("id"), v.get("verdict")
-        if vid not in units:
+        if not isinstance(vid, str) or vid not in units:
             errors.append(f"未知 id: {vid}")
             continue
         if vid in seen:
@@ -369,8 +373,13 @@ def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
         seen.add(vid)
         if verdict not in ("ok", "wrong", "stale_evidence", "uncertain"):
             errors.append(f"{vid}: 非法 verdict {verdict!r}")
+        if not isinstance(v.get("reason"), str) or not v["reason"].strip():
+            errors.append(f"{vid}: 缺少非空 reason")
         ev = v.get("jp_evidence")
-        ev_n = re.sub(r"\s+", "", ev) if ev else ""
+        if not isinstance(ev, str):
+            errors.append(f"{vid}: jp_evidence 必须为字符串，无引文请填空串")
+            continue
+        ev_n = re.sub(r"\s+", "", ev)
         if verdict in ("wrong", "stale_evidence") and not ev_n:
             errors.append(f"{vid}: verdict={verdict} 缺 jp_evidence")
         if ev_n:
@@ -390,7 +399,8 @@ def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
         print(f"未判定 {len(missing)}: {sorted(missing)[:10]}...")
     counts = {}
     for v in verdicts:
-        counts[v.get("verdict")] = counts.get(v.get("verdict"), 0) + 1
+        label = str(v.get("verdict"))
+        counts[label] = counts.get(label, 0) + 1
     print(f"verdict 分布: {counts}")
     if errors:
         print(f"\n复核不通过 {len(errors)} 项：")

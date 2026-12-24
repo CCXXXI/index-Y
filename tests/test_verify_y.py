@@ -44,7 +44,7 @@ def verify_y_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, y_text: st
     candidates.write_text("\n".join(["旧\t新\t注释", *rows]) + "\n", encoding="utf-8")
     sync_dir = root / "scripts/sync"
     sync_dir.mkdir(parents=True)
-    for name in ("x2y.py", "lib_triage.py"):
+    for name in ("x2y.py", "lib_triage.py", "epub_text.py"):
         shutil.copyfile(REPO / "scripts/sync" / name, sync_dir / name)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
     monkeypatch.chdir(root)
@@ -77,6 +77,15 @@ def test_verify_y_accepts_output_derived_from_current_rules(
 ):
     module = verify_y_fixture(tmp_path, monkeypatch, "<p>乙</p>")
     assert module.main() == 0
+
+
+def test_verify_y_rejects_active_but_shadowed_candidate(tmp_path, monkeypatch):
+    module = verify_y_fixture(tmp_path, monkeypatch, "<p>丁</p>")
+    (module.RULES_DIR / "【S1_01】fixture.tsv").write_text(
+        "旧\t新\t注释\n甲丙\t丁\t\n甲\t乙\t\n丙\t\t\n", encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="位置"):
+        module.main()
 
 
 @pytest.mark.parametrize(

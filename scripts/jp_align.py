@@ -1,8 +1,8 @@
 """BW 行号对齐共享库：index-jp .cache/bw_aligned pass 卷的注册表与行号直读。
 
 index-jp `scripts/bw_align.py` 复用上游对齐管线，把 BW 分页格式卷重建为与中文侧
-**行号一一对应**的日文章节单元（`.cache/bw_aligned/<卷码>/`，manifest.json 中
-status=pass 的卷经 check_alignment 门禁：行数/h2/图片行/br 位置全等）。
+日文章节单元（`.cache/bw_aligned/<卷码>/`）。manifest.json 的 pass 是卷级结果，
+直读还需排除图片、节序差异，并核对当前译文与日文单元的物理行数。
 
 本库统一各校对流程对该产物的消费（prepare_review 行号直读、proofreading_locate
 直读标注、verify_findings 语料并入等）：
@@ -11,7 +11,7 @@ status=pass 的卷经 check_alignment 门禁：行数/h2/图片行/br 位置全�
 - `aligned_vols(jp_root)`：pass 卷注册表 卷码 → 对齐单元目录
 - `unit_code(name)`：译文文件名 → 内容序单元码（S3_04-09）
 - `strip_line(line)`：单行 xhtml → 剥 <rt>/标签、归并空白的纯文本
-- `jp_at(aligned_dir, unit, line, ctx)`：行号直读 → {line, jp, context}
+- `jp_at(aligned_dir, unit, line, expected_lines, ctx)`：行号直读 → {line, jp, context}
 - `aligned_corpus(jp_root, vol)`：全卷对齐剥标签文本（供逐字核验语料并入）
 """
 
@@ -22,14 +22,14 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
-UNIT_RE = re.compile(r"(S\d+_\d+(?:_\d+)?|S6_\d{2}\.\d{2}\.\d{2})-(\d+)", re.IGNORECASE)
 # 卷码：日期形在前，防 S6_10.06.26 被 S\d+_\d+ 截成 S6_10
 VOL_RE = re.compile(r"S6_\d{2}\.\d{2}\.\d{2}|S\d+_\d+(?:_\d+)?", re.IGNORECASE)
+UNIT_RE = re.compile(rf"({VOL_RE.pattern})-(\d+)(?:_.*)?\.xhtml", re.IGNORECASE)
 
 
 def unit_code(name: str) -> str | None:
     """译文文件名 → 内容序单元码（S3_04-09_Chapter4.xhtml → S3_04-09）。"""
-    m = UNIT_RE.search(Path(name).name)
+    m = UNIT_RE.fullmatch(Path(name).name)
     return f"{m.group(1).upper()}-{m.group(2)}" if m else None
 
 
@@ -82,17 +82,34 @@ def exempt_vols(jp_root: str | Path) -> set[str]:
         return {code for line in f if (code := line.partition("#")[0].strip())}
 
 
-def aligned_vols(jp_root: Path) -> dict[str, Path]:
-    """bw_aligned pass 卷：卷码 → 对齐单元目录（行号与译文一一对应）。"""
+def aligned_vols(jp_root: Path, *, required: bool = False) -> dict[str, Path]:
+    """只使用有原文且单元齐全的 pass 卷；门禁不允许降级为检索。"""
     mf = jp_root / ".cache" / "bw_aligned" / "manifest.json"
-    if not mf.exists():
+    if not required and not mf.exists():
         return {}
     m = json.loads(mf.read_text(encoding="utf-8"))
-    return {
-        v: jp_root / ".cache" / "bw_aligned" / v
-        for v, r in m.items()
-        if r.get("status") == "pass"
-    }
+    if not isinstance(m, dict) or not all(
+        isinstance(record, dict) for record in m.values()
+    ):
+        raise ValueError(f"{mf} 格式错误，请重建对齐")
+    pages = original_pages(jp_root)
+    result = {}
+    for vol, record in m.items():
+        if record.get("status") != "pass":
+            continue
+        directory = mf.parent / vol
+        count = record.get("units")
+        actual = sum(p.is_file() for p in directory.glob("*.xhtml"))
+        if vol not in pages or type(count) is not int or not actual or count != actual:
+            if required:
+                raise ValueError(
+                    f"{vol}: 原文缺失或单元不全（manifest {count}，实际 {actual}），请重建对齐"
+                )
+            continue
+        result[vol] = directory
+    if required and not result:
+        raise ValueError(f"{mf} 无可核验 pass 卷")
+    return result
 
 
 def strip_line(line: str) -> str:
@@ -102,17 +119,34 @@ def strip_line(line: str) -> str:
     return html.unescape(re.sub(r"\s+", "", t))
 
 
-def unit_stripped_lines(aligned_dir, unit: str) -> list[str] | None:
-    """对齐单元文件的剥标签行（保留空行占位，行号与译文物理行一致）。"""
+def paired_lines(aligned_dir, unit: str, expected_lines: int) -> list[str] | None:
+    """当前译文与单元等长且行序可对照时返回剥标签行，保留空行占位。"""
+    tools = ROOT / "index-X/tools"
+    if (tools / "alignment_rules.py").is_file():
+        if str(tools) not in sys.path:
+            sys.path.insert(0, str(tools))
+        from alignment_rules import PAIR_RULES, TEXTUAL_IMAGE_HEADERS  # ty: ignore[import-not-found]
+
+        if unit in TEXTUAL_IMAGE_HEADERS or PAIR_RULES.get(unit) == "section-order":
+            return None
     p = Path(aligned_dir) / f"{unit}.xhtml"
-    if not p.exists():
+    if not p.is_file():
         return None
-    return [strip_line(ln) for ln in p.read_text(encoding="utf-8").splitlines()]
+    lines = p.read_text(encoding="utf-8").splitlines()
+    if len(lines) != expected_lines:
+        return None
+    return [strip_line(ln) for ln in lines]
 
 
-def jp_at(aligned_dir, unit: str, line: int, ctx: int = 2) -> dict | None:
+def jp_at(
+    aligned_dir, unit: str, line: int, expected_lines: int, ctx: int = 2
+) -> dict | None:
     """行号直读：译文物理行号（1 起）→ {line, jp, context（L行号: 文本）}。"""
-    lines = unit_stripped_lines(aligned_dir, unit)
+    lines = paired_lines(aligned_dir, unit, expected_lines)
+    return line_context(lines, line, ctx)
+
+
+def line_context(lines: list[str] | None, line: int, ctx: int = 2) -> dict | None:
     if lines is None or not (1 <= line <= len(lines)):
         return None
     i = line - 1

@@ -8,7 +8,7 @@
 3. 归属验证：每条 old 的全语料命中须全部落在本卷（入分卷段）；有跨卷命中即失败
    并打印各条计数，由人裁决（加长旧串保分卷，或人工评估后另行入 _common.tsv）；
 4. 管道模拟：按 x2y 顺序（分卷先、通用后，文件内自上而下）对本卷 X 语料跑替换，
-   断言每条规则的触发次数等于其本卷命中数、终态（新串再过通用规则）出现；
+   逐文件跟踪 X 命中区间，核验每处触发位置和终态（新串再过通用规则）；
 5. 在临时 rules 树重新加载真实 x2y 模块再验一遍（真实规则校验 + 真管道终验），
    全过才原子替换目标 TSV（保留表头与 # 行、删 --replace 行、追加候选）。
 
@@ -34,9 +34,9 @@ from tqdm import tqdm
 ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
+from sync.epub_text import text_files
 
 RULES_DIR = ROOT / "rules"
-TEXT_EXT = (".xhtml", ".opf", ".ncx")
 HEADER = "旧\t新\t注释"
 
 
@@ -61,15 +61,70 @@ def corpus_files():
     for vol_dir in sorted((ROOT / "index-X" / "EPUB").iterdir()):
         if not vol_dir.is_dir():
             continue
-        for p in sorted(vol_dir.rglob("*")):
-            if p.is_file() and p.suffix in TEXT_EXT:
-                yield vol_dir.name, p
+        for p in text_files(vol_dir):
+            yield vol_dir.name, p
 
 
 def final_form(new: str, common: list[tuple[str, str]]) -> str:
     for old, new_ in common:
         new = re.sub(old, new_, new)
     return new
+
+
+def check_positions(vol, candidates, fixes, fixed):
+    """按文件跟踪 X 的半开区间；只允许无交叠的位移和区间内的终态变换。"""
+    rules = fixes.get(vol, [])
+    common = fixes.get("*", [])
+    expected = {o: final_form(n, common) for o, n, _ in candidates}
+    seen = set()
+    for path in text_files(ROOT / "index-X/EPUB" / vol):
+        original = content = path.read_text(encoding="utf-8")
+        spans = {
+            o: [m.span() for m in re.finditer(re.escape(o), original)] for o in expected
+        }
+        fired = set()
+        for index, (old, new) in enumerate(rules + common):
+            candidate = index < len(rules) and old in spans
+            edits = []
+
+            def replace(match, new=new, edits=edits):
+                value = match.expand(new)
+                if value != match.group():
+                    edits.append((*match.span(), len(value) - len(match.group())))
+                return value
+
+            content = re.sub(old, replace, content)
+            if candidate:
+                if [(a, b) for a, b, _ in edits] != spans[old]:
+                    sys.exit(f"{path.name}: {old} 实际触发位置与 X 不一致")
+                fired.add(old)
+                if edits:
+                    seen.add(old)
+            if not edits:
+                continue
+            for key, locations in spans.items():
+                for i, (start, end) in enumerate(locations):
+                    shift = growth = 0
+                    for a, b, delta in edits:
+                        if b <= start:
+                            shift += delta
+                        elif a >= end:
+                            break
+                        elif key in fired and start <= a and b <= end:
+                            growth += delta
+                        else:
+                            sys.exit(
+                                f"{path.name}: {key} 的位置与规则 {old} 交叠，请扩大候选上下文"
+                            )
+                    locations[i] = (start + shift, end + shift + growth)
+        if content != fixed(vol, original):
+            sys.exit(f"{path.name}: 位置模拟与实际 x2y 结果不一致")
+        for key, locations in spans.items():
+            for start, end in locations:
+                if content[start:end] != expected[key]:
+                    sys.exit(f"{path.name}: {key} 在位置 {start} 的终态不符")
+    if missing := expected.keys() - seen:
+        sys.exit(f"没有实际触发位置：{sorted(missing)}")
 
 
 def main() -> int:
@@ -93,12 +148,22 @@ def main() -> int:
 
     vol = resolve_vol(args.vol)
     tsv = RULES_DIR / f"{vol}.tsv"
-    common = [
-        (o, n)
-        for o, n, _ in parse_tsv(RULES_DIR / "_common.tsv")
-        if not o.startswith("#")
-    ]
     candidates = parse_tsv(args.candidates)
+    if not candidates or any(o.startswith("#") for o, _, _ in candidates):
+        sys.exit("候选不能为空或包含非规则行")
+    seen: set[str] = set()
+    for old, new, note in candidates:
+        if not old:
+            sys.exit("存在空 old")
+        if old == new:
+            sys.exit(f"old==new: {old[:40]}")
+        if old in seen:
+            sys.exit(f"候选内 old 重复: {old[:40]}")
+        seen.add(old)
+        try:
+            re.compile(old)
+        except re.error as e:
+            sys.exit(f"正则编译失败 {old[:40]}: {e}")
 
     if args.verify_y:
         spec = importlib.util.spec_from_file_location(
@@ -124,23 +189,9 @@ def main() -> int:
         if missing:
             details = "\n".join(f"  {old}→{new}" for old, new in missing)
             sys.exit("Y 终验失败：候选未进入活动分卷规则：\n" + details)
+        check_positions(vol, candidates, fixes, x2y_mod.__dict__["fixed"])
         print(f"Y 终验通过：全树与当前 X/rules 一致（{len(candidates)} 条候选）")
         return 0
-
-    # 1. 字段卫生
-    seen: set[str] = set()
-    for old, new, note in candidates:
-        if not old:
-            sys.exit("存在空 old")
-        if old == new:
-            sys.exit(f"old==new: {old[:40]}")
-        if old in seen:
-            sys.exit(f"候选内 old 重复: {old[:40]}")
-        seen.add(old)
-        try:
-            re.compile(old)
-        except re.error as e:
-            sys.exit(f"正则编译失败 {old[:40]}: {e}")
 
     existing_rows = parse_tsv(tsv) if tsv.exists() else []
     existing = [(o, n, c) for o, n, c in existing_rows if not o.startswith("#")]
@@ -187,36 +238,7 @@ def main() -> int:
     if out_of_vol:
         sys.exit("归属待裁决（跨卷命中或本卷无命中）：\n" + "\n".join(out_of_vol))
 
-    # 4. 管道模拟（与 x2y 同序）
-    vol_rules = [(o, n) for o, n, _ in active_kept] + [(o, n) for o, n, _ in candidates]
-    fired = {o: 0 for o, _, _ in candidates}
-    transformed = []
-    for p in sorted((ROOT / "index-X" / "EPUB" / vol).rglob("*")):
-        if not (p.is_file() and p.suffix in TEXT_EXT):
-            continue
-        content = p.read_text(encoding="utf-8")
-        for o, n in vol_rules:
-            if o in fired:
-                fired[o] += content.count(o)
-            content = re.sub(o, n, content)
-        for o, n in common:
-            content = re.sub(o, n, content)
-        transformed.append(content)
-    sim_text = "\n".join(transformed)
-    fails = [
-        f"{o[:40]}: 触发{fired[o]} ≠ 本卷{inv_lit[o]}"
-        for o, _, _ in candidates
-        if fired[o] != inv_lit[o]
-    ]
-    fails += [
-        f"终态未出现: {ff[:40]}"
-        for _, n, _ in candidates
-        if (ff := final_form(n, common)) and ff not in sim_text
-    ]
-    if fails:
-        sys.exit("管道模拟失败：\n" + "\n".join(fails))
-
-    # 5. 在临时 rules 树用真实 x2y 模块终验；全部通过后才原子替换目标。
+    # 在临时规则树逐处模拟并与真实 x2y 对拍；全部通过后才原子替换目标。
     rendered = (
         "\n".join([HEADER] + [f"{o}\t{n}\t{c}" for o, n, c in kept + candidates]) + "\n"
     )
@@ -233,19 +255,9 @@ def main() -> int:
         spec.loader.exec_module(x2y_mod)
         x2y_mod.__dict__["RULES_DIR"] = temp_rules
         x2y_mod.__dict__["fixes"] = x2y_mod.__dict__["load_rules"]()
-        fixed = x2y_mod.__dict__["fixed"]
-        real_text = "\n".join(
-            fixed(vol, p.read_text(encoding="utf-8"))
-            for p in sorted((ROOT / "index-X" / "EPUB" / vol).rglob("*"))
-            if p.is_file() and p.suffix in TEXT_EXT
+        check_positions(
+            vol, candidates, x2y_mod.__dict__["fixes"], x2y_mod.__dict__["fixed"]
         )
-        fails = [
-            f"真管道终态未出现: {ff[:40]}"
-            for _, n, _ in candidates
-            if (ff := final_form(n, common)) and ff not in real_text
-        ]
-        if fails:
-            sys.exit("真管道终验失败：\n" + "\n".join(fails))
 
     temp_output: Path | None = None
     try:

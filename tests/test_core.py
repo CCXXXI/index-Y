@@ -21,7 +21,8 @@ def prepare_x2y_project(root: Path) -> Path:
     (root / "rules" / "_common.tsv").write_text(HEADER, encoding="utf-8")
     sync = root / "scripts" / "sync"
     sync.mkdir(parents=True)
-    shutil.copy2(PROJECT_ROOT / "scripts" / "sync" / "x2y.py", sync / "x2y.py")
+    for name in ("x2y.py", "epub_text.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts/sync" / name, sync / name)
     return volume
 
 
@@ -106,7 +107,8 @@ def test_x2y_import_does_not_require_x_or_rules(
     root = tmp_path / "repo"
     sync = root / "scripts" / "sync"
     sync.mkdir(parents=True)
-    shutil.copy2(PROJECT_ROOT / "scripts" / "sync" / "x2y.py", sync / "x2y.py")
+    for name in ("x2y.py", "epub_text.py"):
+        shutil.copy2(PROJECT_ROOT / "scripts/sync" / name, sync / name)
 
     module = import_x2y(root, monkeypatch)
 
@@ -290,8 +292,9 @@ def test_disjoint_edits_on_same_line_are_not_span_overlap(
     assert "[0] 同行异改" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("bookmark", [None, "local-bookmark", "v20261341T9033"])
 def test_tag_push_retry_succeeds_at_same_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bookmark: str | None
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -303,6 +306,8 @@ def test_tag_push_retry_succeeds_at_same_head(
     run_git(repo, "commit", "-qm", "release")
     head = run_git(repo, "rev-parse", "HEAD").strip()
     run_git(repo, "update-ref", "refs/remotes/origin/main", head)
+    if bookmark:
+        run_git(repo, "tag", bookmark)
     spec = importlib.util.spec_from_file_location(
         f"tag_test_{uuid.uuid4().hex}", PROJECT_ROOT / "scripts/tag.py"
     )
@@ -323,7 +328,8 @@ def test_tag_push_retry_succeeds_at_same_head(
         if command[:2] == ["git", "fetch"]:
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if command[:2] == ["git", "push"]:
-            tag_name = command[-1]
+            assert command[-1].startswith("refs/tags/")
+            tag_name = command[-1].removeprefix("refs/tags/")
             push_attempts.append(tag_name)
             if len(push_attempts) == 1:
                 raise subprocess.CalledProcessError(1, command, stderr="rejected")
@@ -343,11 +349,33 @@ def test_tag_push_retry_succeeds_at_same_head(
     with pytest.raises(subprocess.CalledProcessError):
         tag_script.main()
     tag_script.main()
+    with pytest.raises(SystemExit, match="没有新 commits"):
+        tag_script.main()
 
     assert len(push_attempts) == 2
     assert push_attempts[0] == push_attempts[1]
+    assert push_attempts[0].removeprefix(
+        "refs/tags/"
+    ) == FixedDatetime.now().astimezone().strftime("v%Y%m%dT%H%M")
     assert published == {push_attempts[-1]}
     assert run_git(repo, "rev-parse", f"{push_attempts[-1]}^{{commit}}").strip() == head
+
+
+def test_deleted_file_keeps_its_own_identity(tmp_path: Path) -> None:
+    repo, _ = make_overlap_repo(tmp_path)
+    directory = repo / "EPUB" / VOLUME / "OEBPS/Text"
+    deleted = directory / "S1_01-02_删除.xhtml"
+    deleted.write_text("被删\n", encoding="utf-8")
+    run_git(repo, "add", ".")
+    run_git(repo, "commit", "-qm", "two files")
+    deleted.unlink()
+    (directory / "S1_01-01_中文.xhtml").write_text("更改\n", encoding="utf-8")
+    run_git(repo, "commit", "-am", "edit and delete")
+    pairs = import_proofread_overlap().extract_pairs(repo, "HEAD", "S1_01")
+    assert [(p.file, p.new) for p in pairs] == [
+        ("S1_01-01_中文.xhtml", "更改"),
+        (deleted.name, ""),
+    ]
 
 
 def test_active_rules_first_point_skips_noop_match(
@@ -355,11 +383,9 @@ def test_active_rules_first_point_skips_noop_match(
 ) -> None:
     import colorama
 
-    sync_package = types.ModuleType("sync")
+    monkeypatch.syspath_prepend(str(PROJECT_ROOT / "scripts"))
     x2y_stub = types.ModuleType("sync.x2y")
     x2y_stub.__dict__["load_rule_records"] = list
-    sync_package.__dict__["x2y"] = x2y_stub
-    monkeypatch.setitem(sys.modules, "sync", sync_package)
     monkeypatch.setitem(sys.modules, "sync.x2y", x2y_stub)
     monkeypatch.setattr(colorama, "init", lambda: None)
     spec = importlib.util.spec_from_file_location(

@@ -5,7 +5,7 @@
 时按 JP 行结构行内补入（如原文为同一段落则行内合并，不新增物理行）；
 规则删除上游误加内容同理。任何失配都会在此被拦截。
 
-豁免上游登记的文本化图片页（TEXTUAL_IMAGE_HEADERS）与结构差异（PAIR_RULES），
+豁免上游登记的文本化图片页（TEXTUAL_IMAGE_HEADERS），
 以及本脚本逐卷核实、显式登记的合法缺席单元（UNPAIRED_NUMERIC_UNITS）。
 run_all 在 freshness 门后调用；失配即非零退出。
 
@@ -25,7 +25,6 @@ import jp_align
 
 # 运行时经 sys.path 挂 index-X/tools 复用上游公开库；CI 不拉 submodule，静态不可解析
 from alignment_rules import (  # ty: ignore[import-not-found]
-    PAIR_RULES,
     TEXTUAL_IMAGE_HEADERS,
 )
 from lib_triage import repo_root
@@ -71,7 +70,11 @@ UNPAIRED_NUMERIC_UNITS = frozenset(
 
 def main() -> int:
     root = repo_root()
-    aligned = jp_align.aligned_vols(Path(root).parent / "index-jp")
+    try:
+        aligned = jp_align.aligned_vols(Path(root).parent / "index-jp", required=True)
+    except (OSError, ValueError) as exc:
+        print(f"JP 对齐缓存不可用：{exc}")
+        return 1
     y_root = os.path.join(root, "EPUB")
     bad = []
     checked = 0
@@ -94,19 +97,23 @@ def main() -> int:
             bad.append(f"{vol}/{yvol}: Y 缺少 OEBPS/Text 正文目录")
             continue
         y_files = [name for name in os.listdir(ytext) if name.endswith(".xhtml")]
+        units = {p.stem.upper() for p in adir.glob("*.xhtml") if p.is_file()}
+        for name in y_files:
+            if (
+                (code := jp_align.unit_code(name))
+                and code not in units
+                and code not in TEXTUAL_IMAGE_HEADERS
+            ):
+                bad.append(f"{vol}/{name}: Y 数字正文缺少 JP 单元 {code}")
         vol_checked = 0
-        vol_units = 0
         vol_failed = False
         for f in sorted(os.listdir(adir)):
             if not f.endswith(".xhtml"):
                 continue
             unit = os.path.splitext(f)[0]
-            # 豁免：文本化图片页（两侧本不同形态）与上游登记的合法结构差异
-            # （PAIR_RULES，如 S5_01_03-06 afterword-moved 行数本就不同）
-            if unit.upper() in TEXTUAL_IMAGE_HEADERS or unit.upper() in PAIR_RULES:
+            if unit.upper() in TEXTUAL_IMAGE_HEADERS:
                 exempted += 1
                 continue
-            vol_units += 1
             # 内容序后只可接 end 或下划线后缀；既避免 1 前缀误配 10，
             # 也允许无对应 Y 文件的非数字单元（如 fm01）诚实跳过。
             exact = f"{unit}.xhtml".upper()
@@ -137,7 +144,7 @@ def main() -> int:
                 y_n = len(fh.read().splitlines())
             if jp_n != y_n:
                 bad.append(f"{vol}/{yf}: JP {jp_n} 行 vs Y {y_n} 行")
-        if vol_units and not vol_checked and not vol_failed:
+        if not vol_checked and not vol_failed:
             bad.append(f"{vol}/{yvol}: JP pass 卷有正文单元，但 Y 配对数为 0")
     if bad:
         print("Y/JP 配对或行结构核验失败：")

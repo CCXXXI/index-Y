@@ -25,10 +25,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 import jp_align
+from sync.epub_text import text_files
 from tqdm import tqdm
 
 ROOT = Path(__file__).parent.parent
-TEXT_EXT = (".xhtml", ".html", ".htm")
 CONTEXT_CHARS = 60
 
 
@@ -73,13 +73,11 @@ def find_contexts(text: str, needle: str, width: int = CONTEXT_CHARS) -> list[st
 def corpus_counts(root: Path, needles: list[Needle]) -> dict[str, dict[str, int]]:
     """单遍扫描 root 下全语料，返回 {cn: {卷/文件: 次数}}（只保留有命中的条目）。"""
     counts: dict[str, dict[str, int]] = {n.cn: {} for n in needles}
-    files = [f for f in root.rglob("*") if f.suffix in TEXT_EXT]
-    for f in tqdm(files, desc="scan"):
+    for f in tqdm(text_files(root), desc="scan"):
         text = f.read_text(encoding="utf-8")
-        vol = f.relative_to(root).parts[0]
         for n in needles:
             if c := text.count(n.cn):
-                counts[n.cn][f"{vol}/{f.name}"] = c
+                counts[n.cn][f.relative_to(root).as_posix()] = c
     return counts
 
 
@@ -88,11 +86,12 @@ def vol_contexts(root: Path, vol: str, needle: str) -> list[str]:
     vol_dir = root / vol
     if not vol_dir.is_dir():
         return hits
-    for f in sorted(vol_dir.rglob("*")):
-        if f.suffix not in TEXT_EXT:
-            continue
+    for f in text_files(vol_dir):
         text = f.read_text(encoding="utf-8")
-        hits += [f"{f.name} :: {c}" for c in find_contexts(text, needle)]
+        hits += [
+            f"{f.relative_to(vol_dir).as_posix()} :: {c}"
+            for c in find_contexts(text, needle)
+        ]
     return hits
 
 
@@ -105,36 +104,36 @@ def jp_contexts(jp_root: Path, vol: str, needle: str) -> list[str]:
         return [f"(../index-jp 无 {code} 对应目录）"]
     hits = []
     for f in sorted(matches[0].rglob("*")):
-        if f.suffix not in TEXT_EXT:
+        if f.suffix not in (".xhtml", ".html", ".htm"):
             continue
         text = strip_jp(f.read_text(encoding="utf-8"))
         hits += [f"{f.name} :: {c}" for c in find_contexts(text, needle)]
     return hits
 
 
-def line_hits(root: Path, vol: str, needle: str) -> list[tuple[str, int]]:
-    """逐行扫描目标卷，返回 [(文件名, 行号)]（供行号直读定位）。"""
+def line_hits(root: Path, vol: str, needle: str) -> list[tuple[str, int, int]]:
+    """逐行扫描目标卷，返回 [(文件名, 行号, 文件行数)]。"""
     hits = []
-    for f in sorted((root / vol).rglob("*")):
-        if f.suffix not in TEXT_EXT:
+    for f in text_files(root / vol):
+        if f.suffix != ".xhtml":
             continue
-        for n, ln in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+        lines = f.read_text(encoding="utf-8").splitlines()
+        for n, ln in enumerate(lines, 1):
             if needle in ln:
-                hits.append((f.name, n))
+                hits.append((f.name, n, len(lines)))
     return hits
 
 
-def jp_direct(jp_root: Path, vol: str, needle: str, x_dir: Path) -> list[str]:
+def jp_direct(aligned: Path | None, vol: str, needle: str, x_dir: Path) -> list[str]:
     """行号直读（bw_aligned pass 卷）：所给语料侧命中行的同行号日文行。"""
-    aligned = jp_align.aligned_vols(jp_root).get(jp_align.vol_code(vol))
     if aligned is None:
         return []
     out = []
-    for name, lineno in line_hits(x_dir, vol, needle)[:5]:
+    for name, lineno, count in line_hits(x_dir, vol, needle)[:5]:
         unit = jp_align.unit_code(name)
         if not unit:
             continue
-        got = jp_align.jp_at(aligned, unit, lineno)
+        got = jp_align.jp_at(aligned, unit, lineno, count)
         if got:
             out.append(f"{unit} L{lineno} :: {got['jp'][:80]}")
     return out
@@ -163,6 +162,7 @@ def main() -> None:
     vol = resolve_vol(args.vol, ROOT / "index-X" / "EPUB")
     count_root = ROOT / "index-X" / "EPUB" if args.side == "both" else ROOT / "EPUB"
     counts = corpus_counts(count_root, needles)
+    aligned = jp_align.aligned_vols(args.jp_root).get(jp_align.vol_code(vol))
 
     for n in needles:
         print(f"===== {n.cn}")
@@ -174,7 +174,7 @@ def main() -> None:
                 if total and {k.split("/")[0] for k in per_file} == {vol}
                 else "_common.tsv"
             )
-            print(f"  [计数] 全语料 {total} 次 -> {placement}")
+            print(f"  [计数] 全语料 {total} 次 -> {placement if total else '无命中'}")
         else:
             print(f"  [计数] Y 全语料 {total} 次")
         for k, c in per_file.items():
@@ -187,7 +187,7 @@ def main() -> None:
         for label, side_root in sides:
             for hit in vol_contexts(side_root, vol, n.cn):
                 print(f"  [{label}] {hit}")
-        for hit in jp_direct(args.jp_root, vol, n.cn, count_root):
+        for hit in jp_direct(aligned, vol, n.cn, count_root):
             print(f"  [JP直读] {hit}")
         if n.jp:
             for hit in jp_contexts(args.jp_root, vol, n.jp):

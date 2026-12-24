@@ -50,6 +50,7 @@ from lib_triage import (
     text_chunks,
     triage_parser,
     x_head,
+    y_status,
 )
 
 # .triage 中脚本自管的状态文件；其余（verdicts、review_chunks 等）是审查草稿
@@ -227,30 +228,7 @@ def rule_firings(
     return out, content
 
 
-def y_status() -> list[tuple[str, str, str | None]]:
-    """Y 侧在途改动（暂存口径）：[(状态, rel, 旧rel)]；状态 M/A/D/R。"""
-    git("add", "-A")
-    entries = git("status", "--porcelain", "-z").decode("utf-8").split("\0")
-    out = []
-    i = 0
-    while i < len(entries):
-        e = entries[i]
-        if not e:
-            i += 1
-            continue
-        st, p = e[0], e[3:]
-        if st == "R":  # status -z 顺序为 to\0from
-            if p.startswith("EPUB/"):
-                out.append(("R", p[5:], entries[i + 1][5:]))
-            i += 2
-        else:
-            if p.startswith("EPUB/"):
-                out.append((st, p[5:], None))
-            i += 1
-    return out
-
-
-def collect() -> dict:
+def collect(changes: list[tuple[str, str, str | None]]) -> dict:
     """枚举 Y 侧在途改动并提取文本块 diff。
 
     返回 {blocks, new_files, deleted, nontext, format_only, rule_fx}：
@@ -270,8 +248,8 @@ def collect() -> dict:
     vol_rules: dict[str, list[dict]] | None = None
     common_rules: list[dict] = []
     try:
-        for st, rel, old_rel in y_status():
-            if not rel.lower().endswith(TEXT_EXT):
+        for st, rel, old_rel in changes:
+            if not rel.endswith(TEXT_EXT):
                 nontext.append(rel)
                 continue
             if st == "D":
@@ -341,12 +319,14 @@ def main() -> None:
     )
     do_commit = parser.parse_args().commit
 
-    # 挂起清单：失效条目（Y 侧无在途改动）每轮自动剔除
-    for _rel in prune_hold():
+    # 先展开新增目录并识别改名，后续剔除、分流、覆盖核验与提交共用同一清单。
+    git("add", "-A", "--", "EPUB", X_REPO)
+    changes = y_status()
+    for _rel in prune_hold({rel for _, rel, _ in changes}):
         print(f"挂起条目失效（Y 侧无在途改动），剔除: {_rel}")
     hold = read_hold()
 
-    r = collect()
+    r = collect(changes)
     blocks = r["blocks"]
     new_files, deleted = r["new_files"], r["deleted"]
     nontext, format_only = r["nontext"], r["format_only"]
@@ -370,6 +350,14 @@ def main() -> None:
     if nontext:
         print(f"{len(nontext):5d}  非文本改动（镜像校验后随原子提交）")
 
+    if not do_commit:
+        export_materials(review_blocks, rule_fx, hold)
+        return
+
+    commit_changes(changes, blocks, new_files, deleted, format_only, hold)
+
+
+def export_materials(review_blocks: dict, rule_fx: list, hold: dict) -> None:
     # 导出审查材料：按块聚合（相同改动跨文件去重为 [N次]）。
     # JSON 是跨脚本唯一机器权威；TXT 仅由同一结构渲染供人阅读。
     os.makedirs(STATE_DIR, exist_ok=True)
@@ -438,18 +426,26 @@ def main() -> None:
     elif os.path.exists(fx_path):
         os.remove(fx_path)
 
-    if not do_commit:
-        if hold:
-            print(f"挂起清单 {len(hold)} 条（{hold_path()}）")
-        clean_scratch()
-        msg = "审查 review_changes.txt"
-        if rule_fx:
-            msg += "与 review_rule_fx.txt（新增文件规则生效逐条确认）"
-        print(
-            f"{msg}；可疑改动写 x2y 规则（校正或回钉旧文本），"
-            "重跑 uv run python scripts/sync/x2y.py，再带 --commit 运行"
-        )
-        return
+    if hold:
+        print(f"挂起清单 {len(hold)} 条（{hold_path()}）")
+    clean_scratch()
+    msg = "审查 review_changes.txt"
+    if rule_fx:
+        msg += "与 review_rule_fx.txt（新增文件规则生效逐条确认）"
+    print(
+        f"{msg}；可疑改动写 x2y 规则（校正或回钉旧文本），"
+        "重跑 uv run python scripts/sync/x2y.py，再用 run_all.py --finish 收尾"
+    )
+
+
+def commit_changes(
+    changes: list,
+    blocks: dict,
+    new_files: list,
+    deleted: list,
+    format_only: list,
+    hold: dict,
+) -> None:
 
     # 覆盖核验（先于提交，中止时本轮不产生任何提交）：Y 侧每条在途改动
     # 都必须入覆盖集（文本块/新增/删除/纯格式化/非文本镜像/挂起），否则
@@ -457,10 +453,10 @@ def main() -> None:
     # gitlink（index-X）是本轮正常组成。
     covered = set(blocks) | set(new_files) | set(deleted) | set(format_only)
     uncovered, y_auto = [], set()
-    for st, rel, _old in y_status():
+    for st, rel, _old in changes:
         if rel in hold or rel in covered:
             continue
-        if not rel.lower().endswith(TEXT_EXT):
+        if not rel.endswith(TEXT_EXT):
             if mirrored(rel):
                 y_auto.add(rel)  # 非文本镜像改动：自动入仓
             else:
@@ -531,23 +527,22 @@ def main() -> None:
                 "两侧逐字节一致，随 pin 入仓）"
             )
 
-        # 暂存口径 = 工作区：reset 清空在途暂存（collect 的 add -A 会把挂起
-        # 文件也一并暂存），再精确暂存 gitlink 与 Y 侧待提交路径。
-        # rename 旧路径须在 reset 前取（y_status 自带 add -A，会把挂起文件
-        # 重新暂存；reset 之后不得再调任何带 add 的助手）
-        rename_olds = [
-            f"EPUB/{old_rel}"
-            for st, rel, old_rel in y_status()
-            if st == "R" and rel in commit_rels and old_rel
+        # 仅撤下挂起文件，改名两端一起保留在工作区；提交已核验的索引版本。
+        paths = [
+            f"EPUB/{p}"
+            for _, rel, old in changes
+            if rel in hold
+            for p in (rel, old)
+            if p
         ]
-        git("reset", "-q")
-        paths = [X_REPO] + [f"EPUB/{rel}" for rel in commit_rels] + rename_olds
-        git(
-            "add",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-            input_bytes="\0".join(paths).encode("utf-8"),
-        )
+        if paths:
+            git(
+                "reset",
+                "-q",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+                input_bytes="\0".join(paths).encode("utf-8"),
+            )
         args = ["commit", "-q", "-m", subject]
         if body:
             args += ["-m", body]
@@ -555,8 +550,12 @@ def main() -> None:
         # pin 已推进：同步 ref 状态失效（挂起残留同理，下一轮从新 pin 起算）
         clear_sync_ref()
 
-    git("add", "-A")
-    left = [l for l in git("status", "--porcelain").decode("utf-8").splitlines() if l]
+    if hold:
+        # reset 后的改名是删除 + 未跟踪文件；在提交完成后才恢复改名识别。
+        git("add", "-A", "--", "EPUB")
+    left = y_status()
+    if any(rel not in hold for _, rel, _ in left):
+        raise SystemExit("提交后出现未挂起改动，请核对工作区")
     if left:
         # 仅剩挂起改动：单列报告，非零退出（轮次保持开放）
         print(

@@ -18,12 +18,8 @@ def load_module(
 ):
     monkeypatch.syspath_prepend(str(REPO / "scripts"))
     if stub_x2y:
-        sync_pkg = types.ModuleType("sync")
-        sync_pkg.__path__ = []
         sync_x2y = types.ModuleType("sync.x2y")
         sync_x2y.__dict__["load_rule_records"] = list
-        sync_pkg.__dict__["x2y"] = sync_x2y
-        monkeypatch.setitem(sys.modules, "sync", sync_pkg)
         monkeypatch.setitem(sys.modules, "sync.x2y", sync_x2y)
     spec = importlib.util.spec_from_file_location(name, REPO / relative)
     assert spec is not None and spec.loader is not None
@@ -70,7 +66,8 @@ def apply_fixture(
     )
     sync_dir = root / "scripts/sync"
     sync_dir.mkdir(parents=True)
-    shutil.copyfile(REPO / "scripts/sync/x2y.py", sync_dir / "x2y.py")
+    for name in ("x2y.py", "epub_text.py"):
+        shutil.copyfile(REPO / "scripts/sync" / name, sync_dir / name)
     lib_triage = types.ModuleType("lib_triage")
     lib_triage.__dict__["ensure_x"] = lambda: None
     monkeypatch.setitem(sys.modules, "lib_triage", lib_triage)
@@ -275,7 +272,13 @@ def test_audit_missing_chapter_alignment_is_not_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     audit = load_rule_audit(monkeypatch)
-    hit = {"vol": VOL, "rel": "OEBPS/Text/S1_01-01.xhtml", "line": 1, "x_text": "甲"}
+    hit = {
+        "vol": VOL,
+        "rel": "OEBPS/Text/S1_01-01.xhtml",
+        "line": 1,
+        "x_text": "甲",
+        "line_count": 1,
+    }
     result = audit.jp_for_hit(hit, {"S1_01": tmp_path}, set())
     assert result == {"status": "search_needed"}
 
@@ -299,6 +302,22 @@ def test_audit_matches_only_changed_branches_and_handles_shifted_lines(
     assert (
         audit.jp_for_hit(hit, {"S1_01": tmp_path}, set())["status"] == "search_needed"
     )
+
+
+@pytest.mark.parametrize("missing", ["reason", "jp_evidence", "blank-reason"])
+def test_audit_verify_requires_complete_record(tmp_path, monkeypatch, missing):
+    audit = load_rule_audit(monkeypatch)
+    record = {"id": "S1_01:2", "verdict": "ok", "reason": "已复核", "jp_evidence": ""}
+    if missing == "blank-reason":
+        record["reason"] = " "
+    else:
+        record.pop(missing)
+    units = tmp_path / "units.json"
+    units.write_text(json.dumps([{"id": "S1_01:2", "samples": []}]), encoding="utf-8")
+    verdicts = tmp_path / "verdicts.json"
+    verdicts.write_text(json.dumps([record]), encoding="utf-8")
+    with pytest.raises(SystemExit):
+        audit.cmd_verify(units, verdicts)
 
 
 def test_audit_verify_rejects_duplicate_unit_ids(
@@ -354,7 +373,10 @@ def test_audit_verify_rejects_invalid_coverage(
         ),
         encoding="utf-8",
     )
-    verdicts_path.write_text(json.dumps(verdicts), encoding="utf-8")
+    verdicts_path.write_text(
+        json.dumps([dict(v, reason="判定", jp_evidence="") for v in verdicts]),
+        encoding="utf-8",
+    )
 
     with pytest.raises(SystemExit) as exc_info:
         audit.cmd_verify(units_path, verdicts_path)
@@ -564,9 +586,12 @@ def test_locator_side_y_uses_only_y_hits_for_jp_direct(
     aligned = root / "jp/.cache/bw_aligned/S1_01"
     aligned.mkdir(parents=True)
     (aligned.parent / "manifest.json").write_text(
-        json.dumps({"S1_01": {"status": "pass"}}), encoding="utf-8"
+        json.dumps({"S1_01": {"status": "pass", "units": 1}}), encoding="utf-8"
     )
     (aligned / "S1_01-01.xhtml").write_text("<p>日本語</p>\n", encoding="utf-8")
+    source = root / "jp" / VOL / "text/page.html"
+    source.parent.mkdir(parents=True)
+    source.write_text("日本語", encoding="utf-8")
     needles = root / "needles.txt"
     needles.write_text("新词\n旧词\n", encoding="utf-8")
     module = load_module(
@@ -594,6 +619,121 @@ def test_locator_side_y_uses_only_y_hits_for_jp_direct(
     assert "===== 新词" in new_section
     assert "[JP直读] S1_01-01 L1 :: 日本語" in new_section
     assert "[JP直读]" not in old_section
+    (aligned / "S1_01-01.xhtml").write_text("错行\n日本語\n", encoding="utf-8")
+    assert not module.jp_direct(aligned, VOL, "新词", root / "EPUB")
+
+
+def test_direct_uses_exact_chapter_and_skips_structural_exceptions(
+    tmp_path, monkeypatch
+):
+    mod = load_module("direct_policy", "scripts/jp_align.py", monkeypatch)
+    assert mod.unit_code("S1_01-02_Chapter.xhtml") == "S1_01-02"
+    assert mod.unit_code("metadata-S1_01-02.opf") is None
+    assert mod.unit_code("S1_01-02extra.xhtml") is None
+    tools = tmp_path / "index-X/tools"
+    tools.mkdir(parents=True)
+    (tools / "alignment_rules.py").touch()
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+    policy = types.ModuleType("alignment_rules")
+    policy.__dict__.update(
+        PAIR_RULES={"S1_01-02": "section-order", "S1_01-03": "right-wrapper"},
+        TEXTUAL_IMAGE_HEADERS={"S1_01-01"},
+    )
+    monkeypatch.setitem(sys.modules, "alignment_rules", policy)
+    for n in [1, 2, 3]:
+        unit = f"S1_01-{n:02d}"
+        (tmp_path / f"{unit}.xhtml").write_text("本文\n", encoding="utf-8")
+        assert (mod.jp_at(tmp_path, unit, 1, 1) is not None) == (n == 3)
+
+
+def test_locator_scans_conversion_corpus(tmp_path, monkeypatch):
+    mod = load_module("locate_meta", "scripts/proofreading_locate.py", monkeypatch)
+    for path in ("a.xhtml", "meta.opf", "a.ncx", "sub/a.xhtml", "skip.html"):
+        f = tmp_path / VOL / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("甲", encoding="utf-8")
+    counts = mod.corpus_counts(tmp_path, [mod.Needle("甲", None)])
+    assert sum(counts["甲"].values()) == 4
+    assert len(mod.vol_contexts(tmp_path, VOL, "甲")) == 4
+
+
+def test_findings_exact_line_beats_earlier_hit_and_ambiguous_fallback(
+    tmp_path, monkeypatch
+):
+    name = "S1_01-01.xhtml"
+    module, path = findings_fixture(
+        tmp_path,
+        monkeypatch,
+        x_text="ArsMagna\nars magna\n其他\n",
+        y_text="ArsMagna\nArs Magna\n其他\n",
+        findings=[
+            {"line": i, "file": name, "quote": "ArsMagna", "jp_direct": {"line": 99}}
+            for i in (2, 3)
+        ],
+    )
+    aligned = path.parent / "jp/.cache/bw_aligned/S1_01"
+    aligned.mkdir(parents=True)
+    (aligned.parent / "manifest.json").write_text(
+        '{"S1_01":{"status":"pass","units":1}}', encoding="utf-8"
+    )
+    (aligned / name).write_text("一\n二\n", encoding="utf-8")
+    src = path.parent / "jp" / VOL / "text/original.html"
+    src.parent.mkdir()
+    src.write_text("一二", encoding="utf-8")
+    assert module.main() == 0
+    first, second = json.loads(path.read_text(encoding="utf-8"))
+    assert first["found_at"] == 2 and first["x_same"] is False
+    assert (
+        second["quote_ambiguous"]
+        and not second["quote_ok"]
+        and second["x_same"] is None
+    )
+    assert all("jp_direct" not in row for row in (first, second))
+    audit = load_rule_audit(monkeypatch)
+    hit = {"vol": VOL, "rel": name, "line": 2, "x_text": "ars magna", "line_count": 3}
+    assert audit.jp_for_hit(hit, {"S1_01": aligned}, set()) == {
+        "status": "search_needed"
+    }
+
+
+@pytest.mark.parametrize(
+    "rows,existing,common",
+    [
+        ([], ["甲\t丙\t"], []),
+        (["甲\t丁\t"], ["原甲\t原丙\t", "新乙\t新甲\t"], []),
+        (["甲\t丁\t"], [], ["(?<=原)丁\t戊\t"]),
+        (["#甲\t丁\t"], [], []),
+    ],
+)
+def test_apply_rejects_missing_or_displaced_hits(
+    tmp_path, monkeypatch, rows, existing, common
+):
+    module, target = apply_fixture(
+        tmp_path,
+        monkeypatch,
+        x_text="原甲 新乙 丁",
+        target_rows=existing,
+        candidate_rows=rows,
+        common_rows=common,
+    )
+    if not rows:
+        monkeypatch.setattr(sys, "argv", [*sys.argv, "--replace", "甲"])
+    before = target.read_bytes()
+    with pytest.raises(SystemExit):
+        module.main()
+    assert target.read_bytes() == before
+
+
+def test_apply_tracks_shifts_and_deletion(tmp_path, monkeypatch):
+    module, _ = apply_fixture(
+        tmp_path,
+        monkeypatch,
+        x_text="前甲原乙原乙",
+        target_rows=["前\t前缀\t"],
+        candidate_rows=["甲\t\t", "乙\t丁丁\t"],
+        common_rows=["丁\t丙\t"],
+    )
+    assert module.main() == 0
 
 
 def test_findings_supports_raw_and_stripped_cross_line_quotes(
@@ -692,7 +832,7 @@ def test_plan_chunks_filters_empty_html_title_from_pairs(
     monkeypatch.setattr(module.jp_align, "unit_code", lambda _: "S1_10-01")
     monkeypatch.setattr(
         module.jp_align,
-        "unit_stripped_lines",
+        "paired_lines",
         lambda *_: [
             "宣言",
             "DOCTYPE",

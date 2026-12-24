@@ -62,13 +62,15 @@ def test_triage_export_writes_fixed_json_and_human_txt(
     expected = review_block()
     rel = expected["files"][0]
     monkeypatch.setattr(tt, "STATE_DIR", str(triage))
-    monkeypatch.setattr(tt, "prune_hold", list)
+    monkeypatch.setattr(tt, "y_status", list)
+    monkeypatch.setattr(tt, "git", lambda *args: b"")
+    monkeypatch.setattr(tt, "prune_hold", lambda pending: [])
     monkeypatch.setattr(tt, "read_hold", dict)
     monkeypatch.setattr(tt, "clean_scratch", lambda: None)
     monkeypatch.setattr(
         tt,
         "collect",
-        lambda: {
+        lambda changes: {
             "blocks": {rel: [(expected["old"], expected["new"])]},
             "new_files": [],
             "deleted": [],
@@ -499,6 +501,7 @@ def test_upstream_rewritten_context_base_accepts_nontext_only_differences(
         if args[0] == "diff":
             assert args[1:] == (
                 "--name-only",
+                "--no-renames",
                 "-z",
                 base,
                 candidate,
@@ -549,6 +552,31 @@ def test_upstream_rewritten_context_base_rejects_nonancestor(
 
     with pytest.raises(RuntimeError, match="不是新 HEAD 的祖先"):
         uc.rewritten_context_base("b" * 40, "a" * 40, candidate)
+
+
+def test_current_translation_is_the_first_anchor_and_mismatch_disables_direct(tmp_path):
+    name = "S1_01-02_Chapter1.xhtml"
+    vol = "【S1_01】一卷"
+    rel = f"{vol}/OEBPS/Text/{name}"
+    src = tmp_path / "index-X/EPUB" / rel
+    src.parent.mkdir(parents=True)
+    aligned = tmp_path / "aligned"
+    aligned.mkdir()
+    unit = aligned / "S1_01-02.xhtml"
+    unit.write_text("原文一\n原文二\n", encoding="utf-8")
+    old, new = "这里是更长且重复的旧译文原句。", "这里是修改后的新译文。"
+    src.write_text(old + "\n" + new + "\n", encoding="utf-8")
+    args = (
+        str(tmp_path),
+        {"S1_01": vol},
+        {"S1_01": aligned},
+        review_block(old=old, new=new, files=[rel]),
+    )
+    pr._JPLINES_CACHE.clear()
+    assert pr.locate_block(*args)[0]["line"] == 2
+    unit.write_text("多出行\n原文一\n原文二\n", encoding="utf-8")
+    pr._JPLINES_CACHE.clear()
+    assert pr.locate_block(*args) is None
 
 
 def test_review_prompts_use_portable_repository_paths() -> None:

@@ -64,16 +64,19 @@ def make_x_repo(root: Path) -> tuple[Path, Path, str]:
     return xrepo, source, head
 
 
-def load_jp_check(base: Path, monkeypatch: pytest.MonkeyPatch):
+def load_jp_check(base: Path, monkeypatch: pytest.MonkeyPatch, units=1):
     root = base / "super"
     init_repo(root)
     aligned = base / "index-jp" / ".cache" / "bw_aligned"
     adir = aligned / "S1_01"
     adir.mkdir(parents=True)
     (aligned / "manifest.json").write_text(
-        json.dumps({"S1_01": {"status": "pass"}}), encoding="utf-8"
+        json.dumps({"S1_01": {"status": "pass", "units": units}}), encoding="utf-8"
     )
     (adir / "S1_01-1.xhtml").write_text("jp1\njp2\n", encoding="utf-8")
+    page = base / "index-jp/【S1_01】fixture/text/source.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("jp1\njp2\n", encoding="utf-8")
     load_lib(root, monkeypatch)
     jp_align = load_module("test_sync_jp_align", REPO / "scripts" / "jp_align.py")
     monkeypatch.setitem(sys.modules, "jp_align", jp_align)
@@ -84,6 +87,31 @@ def load_jp_check(base: Path, monkeypatch: pytest.MonkeyPatch):
     check = load_module("test_sync_jp_check", SYNC / "check_y_jp_alignment.py")
     monkeypatch.setattr(sys, "argv", [str(SYNC / "check_y_jp_alignment.py")])
     return root, check
+
+
+@pytest.mark.parametrize(
+    "failure", ["missing", "empty", "partial", "no-files", "exception", "other-unit"]
+)
+def test_gate_requires_complete_alignment(tmp_path, monkeypatch, failure):
+    root, check = load_jp_check(tmp_path, monkeypatch, 2 if failure == "partial" else 1)
+    folder = root / "EPUB" / "【S1_01】fixture" / "OEBPS/Text"
+    folder.mkdir(parents=True)
+    (folder / "S1_01-1_a.xhtml").write_text("y1\ny2\n", encoding="utf-8")
+    cache = tmp_path / "index-jp/.cache/bw_aligned"
+    if failure == "missing":
+        (cache / "manifest.json").unlink()
+    elif failure == "empty":
+        (cache / "manifest.json").write_text("{}", encoding="utf-8")
+    elif failure == "no-files":
+        (cache / "S1_01/S1_01-1.xhtml").unlink()
+    elif failure == "other-unit":
+        (folder / "S1_01-2_c.xhtml").write_text("缺少日文单元", encoding="utf-8")
+    elif failure == "exception":
+        sys.modules["alignment_rules"].__dict__["PAIR_RULES"]["S1_01-1"] = (
+            "right-wrapper"
+        )
+        (folder / "S1_01-1_a.xhtml").write_text("y1\n", encoding="utf-8")
+    assert check.main() == 1
 
 
 def test_assert_x_clean_rejects_untracked_epub_source(
@@ -441,7 +469,7 @@ def test_jp_alignment_rejects_missing_numeric_unit_with_matched_sibling(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ):
-    root, check = load_jp_check(tmp_path, monkeypatch)
+    root, check = load_jp_check(tmp_path, monkeypatch, 2)
     ytext = root / "EPUB" / "【S1_01】fixture" / "OEBPS" / "Text"
     ytext.mkdir(parents=True)
     (ytext / "S1_01-1_correct.xhtml").write_text("y1\ny2\n", encoding="utf-8")
@@ -455,7 +483,7 @@ def test_jp_alignment_rejects_missing_numeric_unit_with_matched_sibling(
 def test_jp_alignment_allows_registered_numeric_absence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    root, check = load_jp_check(tmp_path, monkeypatch)
+    root, check = load_jp_check(tmp_path, monkeypatch, 2)
     ytext = root / "EPUB" / "【S1_01】fixture" / "OEBPS" / "Text"
     ytext.mkdir(parents=True)
     (ytext / "S1_01-1_correct.xhtml").write_text("y1\ny2\n", encoding="utf-8")
@@ -492,7 +520,7 @@ def test_jp_alignment_uses_exact_unit_code_on_prefix_collision(
 def test_jp_alignment_skips_unpaired_nonnumeric_unit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    root, check = load_jp_check(tmp_path, monkeypatch)
+    root, check = load_jp_check(tmp_path, monkeypatch, 2)
     ytext = root / "EPUB" / "【S1_01】fixture" / "OEBPS" / "Text"
     ytext.mkdir(parents=True)
     (ytext / "S1_01-1_correct.xhtml").write_text("y1\ny2\n", encoding="utf-8")

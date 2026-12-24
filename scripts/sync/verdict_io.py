@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import unicodedata
 
 import jp_align
+import sampling
 
 VERDICTS = {"ok", "suspect", "unsure", "unlocated"}
 CLASSES = {"form", "semantic", "auto"}
@@ -17,16 +19,40 @@ class VerdictError(ValueError):
     """审查产出格式或内容不合法。"""
 
 
+def compat_only(b: dict) -> bool:
+    """兼容规范化块：新旧文本 NFKC 等价——差异仅来自兼容字符形式
+    （全角/半角、兼容标点等，如 ＆→&）。意义不变、无审定价值，自动判 ok。"""
+    old, new = b["old"], b["new"]
+    return old != new and unicodedata.normalize("NFKC", old) == unicodedata.normalize(
+        "NFKC", new
+    )
+
+
 def norm_jp(s: str) -> str:
-    """归并空白并剥页码前缀〔…〕，供 jp 引用逐字子串比对。"""
-    return re.sub(r"〔[^〕]*〕|\s+", "", s)
+    return re.sub(r"\s+", "", s)
+
+
+def source_texts(lines, aligned: bool) -> list[str]:
+    """每页各自核验；对齐语料仅在同一单元内接行，正文中的〔…〕不是标签。"""
+    texts = []
+    previous = None
+    for line in lines:
+        if aligned and (match := re.match(r"〔([^〕]+) L\d+〕", line)):
+            unit = match[1]
+            if unit != previous:
+                texts.append([])
+            texts[-1].append(norm_jp(line[match.end() :]))
+            previous = unit
+        else:
+            texts.append([norm_jp(re.sub(r"^〔[^〕]+〕", "", line))])
+            previous = None
+    return ["".join(parts) for parts in texts]
 
 
 def validate_evidence(
     triage: str, blocks: list[dict], verdicts: dict[int, dict]
 ) -> None:
     """非豁免语义判定必须有真实原文；引文片段可在块的任一涉及卷中命中。"""
-    by_id = {b.get("id", i): b for i, b in enumerate(blocks)}
     jp_cache: dict[str, list[str]] = {}
     errors: list[str] = []
 
@@ -37,12 +63,12 @@ def validate_evidence(
                 path = os.path.join(triage, "jp_text", f"{vol}{suffix}")
                 if os.path.exists(path):
                     with open(path, encoding="utf-8") as f:
-                        texts.append(norm_jp(f.read()))
+                        texts.extend(source_texts(f, suffix == ".aligned.txt"))
             jp_cache[vol] = texts
         return jp_cache[vol]
 
     for block_id, value in sorted(verdicts.items()):
-        block = by_id[block_id]
+        block = blocks[block_id]
         jp = value["jp"]
         required = (
             value["cls"] == "semantic"
@@ -83,9 +109,11 @@ def validate_evidence(
         raise VerdictError("\n".join(errors))
 
 
-def load_verdicts(triage: str, blocks: list[dict]) -> dict[int, dict]:
+def load_verdicts(
+    triage: str, blocks: list[dict], *, reconcile_auto: bool = False
+) -> dict[int, dict]:
     """读取全部 verdict；任一记录非法则拒绝整批，不返回部分结果。"""
-    domain = {b.get("id", i) for i, b in enumerate(blocks)}
+    domain = range(len(blocks))
     verdicts: dict[int, dict] = {}
     errors: list[str] = []
     vdir = os.path.join(triage, "verdicts")
@@ -132,8 +160,28 @@ def load_verdicts(triage: str, blocks: list[dict]) -> dict[int, dict]:
                         errors.append(f"{where}: {key} 必须是字符串")
                         break
                 else:
-                    verdicts[block_id] = value
+                    sample = fname == "auto_sample.jsonl"
+                    compat = fname == "auto.jsonl"
+                    if (cls == "auto") != sample or (
+                        compat and (cls != "form" or not compat_only(blocks[block_id]))
+                    ):
+                        errors.append(f"{where}: 自动放行来源与块或类别不符")
+                        continue
+                    if (sample or compat) and (kind != "ok" or value["jp"]):
+                        errors.append(f"{where}: 自动放行必须是无引文的 ok")
+                        continue
+                    verdicts[block_id] = dict(value, source=fname)
     if errors:
         raise VerdictError("\n".join(errors))
     validate_evidence(triage, blocks, verdicts)
+    auto = {i for i, v in verdicts.items() if v["cls"] == "auto"}
+    if auto and not reconcile_auto:
+        try:
+            with open(os.path.join(triage, "sample_plan.json"), encoding="utf-8") as f:
+                doc = json.load(f)
+            _, _, allowed = sampling.decisions(doc, blocks, verdicts)
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise VerdictError(f"无法核实自动放行：{exc}") from exc
+        if invalid := auto - allowed:
+            raise VerdictError(f"抽样放行条件不成立：{sorted(invalid)}，请重新 --apply")
     return verdicts

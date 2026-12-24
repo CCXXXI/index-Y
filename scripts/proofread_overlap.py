@@ -60,9 +60,19 @@ class Pair:
 
 def extract_pairs(repo: Path, commit: str, vol_code: str) -> list[Pair]:
     """提取单个提交中该卷正文 xhtml 的改动行对（--unified=0，按序配对）。"""
-    out = git(repo, "show", commit, "--format=", "--unified=0")
+    out = git(
+        repo,
+        "show",
+        commit,
+        "--format=",
+        "--unified=0",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    )
     pairs: list[Pair] = []
     cur: str | None = None
+    previous = ""
+    in_hunk = False
     minus: list[str] = []
     plus: list[str] = []
 
@@ -74,11 +84,21 @@ def extract_pairs(repo: Path, commit: str, vol_code: str) -> list[Pair]:
             pairs.append(Pair(cur, o, n))
 
     for line in out.splitlines():
-        if line.startswith("+++ b/"):
+        if line.startswith(("diff --git ", "@@")):
             if cur and (minus or plus):
                 flush()
             minus, plus = [], []
-            path = line[6:].strip()  # 行尾可能带 \t
+            in_hunk = line.startswith("@@")
+            if not in_hunk:
+                previous, cur = "", None
+        elif not in_hunk and line.startswith("--- a/"):
+            previous = line[6:].rstrip("\t")
+        elif not in_hunk and line.startswith("+++ "):
+            path = (
+                previous
+                if line[4:].rstrip("\t") == "/dev/null"
+                else line[6:].rstrip("\t")
+            )
             base = path.rsplit("/", 1)[-1]
             if (
                 base.startswith(vol_code)
@@ -88,14 +108,10 @@ def extract_pairs(repo: Path, commit: str, vol_code: str) -> list[Pair]:
                 cur = base
             else:
                 cur = None
-        elif cur and line.startswith("-") and not line.startswith("---"):
+        elif in_hunk and cur and line.startswith("-"):
             minus.append(line[1:])
-        elif cur and line.startswith("+") and not line.startswith("+++"):
+        elif in_hunk and cur and line.startswith("+"):
             plus.append(line[1:])
-        elif line.startswith(("@@", "diff ")):
-            if cur and (minus or plus):
-                flush()
-            minus, plus = [], []
     if cur and (minus or plus):
         flush()
     return pairs

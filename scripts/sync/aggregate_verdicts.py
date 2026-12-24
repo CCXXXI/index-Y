@@ -21,6 +21,7 @@ from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import prepare_review as pr
 import verdict_io
 from lib_triage import repo_root, triage_parser
 
@@ -29,15 +30,21 @@ def main() -> int:
     triage_parser(__doc__).parse_args()
     root = repo_root()
     triage = os.path.join(root, ".triage")
-    with open(os.path.join(triage, "review_blocks.json"), encoding="utf-8") as f:
-        blocks = json.load(f)
-    # 兼容无 id 字段的旧格式：id 即块在材料中的位置（与 parse_blocks 一致）
-    want = {b.get("id", i): b for i, b in enumerate(blocks)}
     try:
+        blocks = pr.current_blocks(triage)
+        if any(b.get("jp_exempt") for b in blocks):
+            valid = pr.snapshot_exemptions(root)
+            for b in blocks:
+                if (
+                    b.get("jp_exempt")
+                    and not {pr.vol_code(f) for f in b["files"]} <= valid
+                ):
+                    raise ValueError(f"id {b['id']} 的原文豁免已失效，请刷新后补审")
         verdicts = verdict_io.load_verdicts(triage, blocks)
-    except verdict_io.VerdictError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(f"verdict 校验失败：\n{exc}")
         return 1
+    want = {b["id"]: b for b in blocks}
 
     missing = sorted(set(want) - set(verdicts))
     print(f"块总数 {len(want)}，已收 verdict {len(verdicts)}，缺 {len(missing)}")
@@ -47,7 +54,20 @@ def main() -> int:
 
     cited = sum(bool(v["jp"].strip()) for v in verdicts.values())
     print(f"jp 引用核验: {cited} 条，全部有效")
-    print("verdict 分布:", dict(Counter(v["verdict"] for v in verdicts.values())))
+    sources = Counter(v["source"] for v in verdicts.values())
+    print(
+        f"兼容规范化 {sources['auto.jsonl']}，抽样放行 {sources['auto_sample.jsonl']}"
+    )
+    print(
+        "逐块审查分布:",
+        dict(
+            Counter(
+                v["verdict"]
+                for v in verdicts.values()
+                if v["source"] not in {"auto.jsonl", "auto_sample.jsonl"}
+            )
+        ),
+    )
     for kind in ("suspect", "unsure", "unlocated"):
         items = [
             {

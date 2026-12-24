@@ -18,390 +18,167 @@ import json
 import os
 import re
 import sys
-from collections import Counter, defaultdict
-
-import regex
+from collections import Counter
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import jp_align
 import prepare_review as pr
+import sampling
 import verdict_io
 from lib_triage import repo_root, triage_parser
 
-K_BIG, K_MID = 8, 4  # 子波 ≥15 块抽 8；5-14 块抽 4；<5 全量
-ALNUM = re.compile(r"[^0-9A-Za-z]+")
-DUP2 = re.compile(r"([一-鿿぀-ヿ]{2})\1")
-DUP1 = re.compile(r"([一-鿿぀-ヿ])\1")
-DUP_PUNCT = regex.compile(r"(\p{P})\1")
+
+def save_plan(triage: Path, doc: dict) -> None:
+    path = triage / "sample_plan.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.replace(path)
 
 
-def red_flag(b: dict) -> str | None:
-    """机械红旗（宁多勿漏，误报由深审吸收）：删除内容/拉丁数字变动/新增重复字词。"""
-    old, new = b["old"], b["new"]
-    if old.strip() and not new.strip():
-        return "delete"
-    if ALNUM.sub("", old) != ALNUM.sub("", new):
-        return "alnum"
-    for pattern in (DUP2, DUP1, DUP_PUNCT):
-        for m in pattern.finditer(new):
-            repeated = m.group(0)
-            if new.count(repeated) > old.count(repeated):
-                return "dup"
-    return None
+def task_files(triage: Path, n: int) -> tuple[Path, Path, Path]:
+    name = f"task_{n:02d}"
+    return (
+        triage / f"review_chunks/{name}.json",
+        triage / f"review_prompts/{name}.md",
+        triage / f"verdicts/{name}.jsonl",
+    )
 
 
-def load_star(triage: str, n_blocks: int) -> list[list[str]]:
-    """从结构化 review_changes.json 读取逐块 commit 归属（与块 id 同序）。"""
-    with open(os.path.join(triage, "review_changes.json"), encoding="utf-8") as f:
-        changes = json.load(f)
-    stars = [list(change["commits"]) for change in changes]
-    assert len(stars) == n_blocks, f"commit 对齐失败：{len(stars)} != {n_blocks}"
-    return stars
-
-
-def load_done(triage: str, blocks: list[dict]) -> set[int]:
-    return set(verdict_io.load_verdicts(triage, blocks))
-
-
-def stratified(ids: list[int], k: int) -> list[int]:
-    """id 升序等距取 k 个（确定性，无种子）。"""
-    if k >= len(ids):
-        return list(ids)
-    return sorted({ids[round(i * (len(ids) - 1) / (k - 1))] for i in range(k)})
-
-
-def next_task_n(triage: str) -> int:
-    cdir = os.path.join(triage, "review_chunks")
-    prev = [
-        int(m.group(1))
-        for f in os.listdir(cdir)
-        if (m := re.match(r"task_(\d+)\.json$", f))
-    ]
-    return max(prev) + 1 if prev else 0
-
-
-def task_assignments(triage: str, task_ids: list[int]) -> set[int]:
-    """仅读取 sample_plan 本轮抽样/升级任务；缺失文件留待重跑补建。"""
-    cdir = os.path.join(triage, "review_chunks")
-    assigned: set[int] = set()
-    for task_id in task_ids:
-        path = os.path.join(cdir, f"task_{task_id:02d}.json")
-        if not os.path.exists(path):
+def assign(
+    triage: Path,
+    doc: dict,
+    kind: str,
+    wanted: set[int],
+    blocks: list[dict],
+    sources: tuple,
+) -> None:
+    """只认本计划内完整的任务对；保留已有产出，残缺任务按缺口补建。"""
+    pending = wanted.copy()
+    task_ids = doc.setdefault(kind, [])
+    for n in list(task_ids):
+        chunk, prompt, output = task_files(triage, n)
+        try:
+            task = json.loads(chunk.read_text(encoding="utf-8"))
+            rows = task["blocks"]
+            ids = {b["id"] for b in rows}
+            intact = (
+                len(ids) == len(rows)
+                and prompt.is_file()
+                and prompt.stat().st_size
+                and all(
+                    {k: r.get(k) for k in blocks[r["id"]]} == blocks[r["id"]]
+                    for r in rows
+                )
+            )
+        except FileNotFoundError, ValueError, KeyError, TypeError, IndexError:
+            intact = False
+            ids = set()
+        if intact:
+            pending.difference_update(ids)
             continue
-        with open(path, encoding="utf-8") as f:
-            task = json.load(f)
-        assigned.update(b["id"] for b in task["blocks"])
-    return assigned
-
-
-def save_plan(triage: str, plan_doc: dict) -> None:
-    """原子持久化任务分配，避免崩溃后把在途升级误判为旧归档。"""
-    path = os.path.join(triage, "sample_plan.json")
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(plan_doc, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+        if output.is_file() and output.stat().st_size:
+            continue
+        chunk.unlink(missing_ok=True)
+        prompt.unlink(missing_ok=True)
+        task_ids.remove(n)
+    ordered = sorted(pending, key=lambda i: (blocks[i]["files"][0], i))
+    n = pr.next_task_number(triage)
+    for start in range(0, len(ordered), pr.CHUNK):
+        group = [blocks[i] for i in ordered[start : start + pr.CHUNK]]
+        task_ids.append(n)
+        save_plan(triage, doc)
+        pr.write_task(str(triage.parent), str(triage), n, group, *sources)
+        n += 1
+    save_plan(triage, doc)
 
 
 def plan() -> int:
     root = repo_root()
-    triage = os.path.join(root, ".triage")
-    with open(os.path.join(triage, "review_blocks.json"), encoding="utf-8") as f:
-        blocks = json.load(f)
+    triage = Path(root) / ".triage"
     try:
-        done = load_done(triage, blocks)
-    except verdict_io.VerdictError as exc:
-        print(f"verdict 校验失败：\n{exc}")
+        blocks = pr.current_blocks(str(triage))
+        if not blocks:
+            print("审查材料 0 块，无需抽样")
+            return 0
+        sources = pr.bind_sources(root, blocks)
+        verdicts = verdict_io.load_verdicts(str(triage), blocks)
+        if any(v["cls"] == "auto" for v in verdicts.values()):
+            raise ValueError("已有抽样放行，请沿原计划执行 --apply")
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"审查材料或判定校验失败：{exc}")
         return 1
-    stars = load_star(triage, len(blocks))
-    pending = [b for b in blocks if b["id"] not in done]
-    print(f"待审 {len(pending)} 块（已完成 {len(done)}）")
-
-    # 机械排雷
-    flagged: dict[int, str] = {}
-    for b in pending:
-        r = red_flag(b)
-        if r:
-            flagged[b["id"]] = r
-    print(f"机械排雷命中 {len(flagged)} 块：{dict(Counter(flagged.values()))}")
-
-    # 子波分组：末次归属 commit × 卷 × 文件
-    groups: dict[tuple[str, str, str], list[int]] = defaultdict(list)
-    for b in pending:
-        commits = [c for c in stars[b["id"]] if c != "NONE"]
-        key = (
-            commits[-1] if commits else "NONE",
-            pr.vol_code(b["files"][0]),
-            b["files"][0],
-        )
-        groups[key].append(b["id"])
-
-    sampled: dict[tuple, list[int]] = {}
-    deferred: dict[tuple, list[int]] = {}
-    review: set[int] = set(flagged)
-    for key, ids in sorted(groups.items()):
-        ids = sorted(ids)
-        if key[0] == "NONE" or len(ids) < 5:
-            take = list(ids)  # 无归属与 <5 块子波全量
-        else:
-            take = stratified(ids, K_BIG if len(ids) >= 15 else K_MID)
-        sampled[key] = take
-        deferred[key] = [i for i in ids if i not in take and i not in flagged]
-        review.update(take)
+    doc = sampling.make_plan(blocks, set(verdicts))
+    doc.update(tasks=[], escalation_tasks=[], upgraded=[])
+    review, _, _ = sampling.decisions(doc, blocks, verdicts)
+    print(f"待审 {len(blocks) - len(verdicts)} 块，已完成 {len(verdicts)} 块")
     print(
-        f"子波 {len(groups)} 个：抽样 {sum(len(v) for v in sampled.values())} 块，"
-        f"覆盖外待定 {sum(len(v) for v in deferred.values())} 块，"
-        f"进深审合计 {len(review)} 块"
+        f"机械排雷命中 {len(doc['flagged'])} 块：{dict(Counter(doc['flagged'].values()))}"
     )
-
-    # 旧待审任务文件清理（无 verdict 的 chunk/prompt 对被抽样方案接管）
-    cdir = os.path.join(triage, "review_chunks")
-    pdir = os.path.join(triage, "review_prompts")
-    vdir = os.path.join(triage, "verdicts")
-    removed = 0
-    for fn in os.listdir(cdir):
-        m = re.match(r"task_(\d+)\.json$", fn)
-        if not m:
-            continue
-        vf = os.path.join(vdir, f"task_{m.group(1)}.jsonl")
-        if not os.path.exists(vf) or os.path.getsize(vf) == 0:
-            os.remove(os.path.join(cdir, fn))
-            pf = os.path.join(pdir, f"task_{m.group(1)}.md")
-            if os.path.exists(pf):
-                os.remove(pf)
-            removed += 1
-    print(f"清理在途旧任务文件 {removed} 对")
-
-    # 写抽样任务（按 卷/文件/id 排序保持线性，50 块/任务，编号续排）
-    by_id = {b["id"]: b for b in blocks}
-    sel = sorted(
-        review,
-        key=lambda i: (pr.vol_code(by_id[i]["files"][0]), by_id[i]["files"][0], i),
-    )
-    xdirs = {
-        c: d
-        for d in os.listdir(os.path.join(root, "index-X", "EPUB"))
-        if (c := jp_align.vol_code(d))
-        and os.path.isdir(os.path.join(root, "index-X", "EPUB", d))
-    }
-    vols = sorted({pr.vol_code(f) for b in blocks for f in b["files"]})
-    jp_paths, _missing = pr.build_jp_text(root, vols)
-    aligned = {
-        vol: path for vol, path in pr.aligned_vols(root).items() if vol not in _missing
-    }
-    aligned_paths = pr.build_aligned_text(root, vols, aligned)
-    exempt = pr.exempt_vols(os.path.normpath(os.path.join(root, pr.JP_REPO)))
-    missing_exempt = [v for v in _missing if v in exempt]
-    n = next_task_n(triage)
-    n_loc = 0
-    tasks = []
-    for k in range(0, len(sel), pr.CHUNK):
-        bs = [by_id[i] for i in sel[k : k + pr.CHUNK]]
-        n_loc += pr.write_task(
-            root, triage, n, bs, xdirs, aligned, aligned_paths, jp_paths, missing_exempt
-        )
-        tasks.append(n)
-        n += 1
-    print(
-        f"抽样任务 {len(tasks)} 个（task_{tasks[0]:02d}..task_{tasks[-1]:02d}），"
-        f"jp_loc 挂载 {n_loc}/{len(sel)}"
-        if tasks
-        else "无抽样任务"
-    )
-
-    with open(os.path.join(triage, "sample_plan.json"), "w", encoding="utf-8") as f:
-        json.dump(
-            {
-                "k": {"big": K_BIG, "mid": K_MID},
-                "groups": [
-                    {
-                        "key": list(key),
-                        "total": len(sampled[key]) + len(deferred[key]),
-                        "sampled": sampled[key],
-                        "deferred": deferred[key],
-                    }
-                    for key in sorted(groups)
-                ],
-                "flagged": flagged,
-                "tasks": tasks,
-                "escalation_tasks": [],
-            },
-            f,
-            ensure_ascii=False,
-            indent=1,
-        )
-    print("sample_plan.json 已写入；--apply 在抽样 verdict 齐后执行升级/放行")
+    print(f"子波 {len(doc['groups'])} 个，进深审合计 {len(review)} 块")
+    # 只接管无产出的旧任务。先持久化计划，写任务中断后可直接 --apply。
+    save_plan(triage, doc)
+    for directory in ("review_chunks", "review_prompts"):
+        for path in (triage / directory).glob("task_*"):
+            if m := re.fullmatch(r"task_(\d+)\.(?:md|json)", path.name):
+                _, _, output = task_files(triage, int(m[1]))
+                if not output.exists() or not output.stat().st_size:
+                    path.unlink()
+    assign(triage, doc, "tasks", review, blocks, sources)
+    print(f"抽样任务 {len(doc['tasks'])} 个；抽样判定齐后运行 --apply")
     return 0
+
+
+def save_auto(triage: Path, allowed: set[int]) -> None:
+    path = triage / "verdicts/auto_sample.jsonl"
+    if not allowed:
+        path.unlink(missing_ok=True)
+        return
+    tmp = path.with_suffix(".jsonl.tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for i in sorted(allowed):
+            value = {
+                "id": i,
+                "verdict": "ok",
+                "cls": "auto",
+                "jp": "",
+                "reason": "auto: 子波验收抽样覆盖外，未逐块审查",
+            }
+            f.write(json.dumps(value, ensure_ascii=False) + "\n")
+    tmp.replace(path)
 
 
 def apply() -> int:
     root = repo_root()
-    triage = os.path.join(root, ".triage")
-    with open(os.path.join(triage, "review_blocks.json"), encoding="utf-8") as f:
-        blocks = json.load(f)
-    if not blocks:
-        print("审查材料 0 块，无需 apply")
-        return 0
-    with open(os.path.join(triage, "sample_plan.json"), encoding="utf-8") as f:
-        plan_doc = json.load(f)
-    by_id = {b["id"]: b for b in blocks}
-    vdir = os.path.join(triage, "verdicts")
-    vols = sorted({pr.vol_code(f) for b in blocks for f in b["files"]})
-    jp_paths, missing_original = pr.build_jp_text(root, vols)
-    aligned = {
-        vol: path
-        for vol, path in pr.aligned_vols(root).items()
-        if vol not in missing_original
-    }
-    aligned_paths = pr.build_aligned_text(root, vols, aligned)
-    exempt = pr.exempt_vols(os.path.normpath(os.path.join(root, pr.JP_REPO)))
-    missing_exempt = [v for v in missing_original if v in exempt]
+    triage = Path(root) / ".triage"
     try:
-        verdicts = verdict_io.load_verdicts(triage, blocks)
-    except verdict_io.VerdictError as exc:
-        print(f"verdict 校验失败：\n{exc}")
+        blocks = pr.current_blocks(str(triage))
+        if not blocks:
+            print("审查材料 0 块，无需 apply")
+            return 0
+        doc = json.loads((triage / "sample_plan.json").read_text(encoding="utf-8"))
+        sources = pr.bind_sources(root, blocks)
+        verdicts = verdict_io.load_verdicts(str(triage), blocks, reconcile_auto=True)
+        missing, escalation, allowed = sampling.decisions(doc, blocks, verdicts)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        print(f"审查材料、计划或判定校验失败：{exc}")
         return 1
-
-    # 排雷块的子波归属（plan 时未记入 sampled/deferred，--apply 重算并入判定）
-    stars = load_star(triage, len(blocks))
-    flag_map: dict[tuple, list[int]] = defaultdict(list)
-    for fid_str in plan_doc["flagged"]:
-        fid = int(fid_str)
-        b = by_id[fid]
-        commits = [c for c in stars[fid] if c != "NONE"]
-        key = (
-            commits[-1] if commits else "NONE",
-            pr.vol_code(b["files"][0]),
-            b["files"][0],
-        )
-        flag_map[key].append(fid)
-
-    assigned = task_assignments(
-        triage,
-        [*plan_doc.get("tasks", []), *plan_doc.get("escalation_tasks", [])],
-    )
-
-    # 升级判定：样本+本子波排雷块的 verdict；≥1 suspect 或 ≥2 非 ok → 全量深审
-    escalate: list[tuple] = []
-    auto_lines: dict[int, str] = {}
-    missing: dict[tuple, list[int]] = {}
-    revoked_auto: set[int] = set()
-    for g in plan_doc["groups"]:
-        key = tuple(g["key"])
-        if not g["deferred"]:
-            continue  # 全量子波无放行项
-        judged = sorted(
-            {i for i in g["sampled"] + flag_map.get(key, []) if i in verdicts}
-        )
-        lack = sorted(
-            {i for i in g["sampled"] + flag_map.get(key, []) if i not in verdicts}
-        )
-        if lack:
-            missing[key] = lack
-            continue
-        if all(i in verdicts and verdicts[i]["cls"] != "auto" for i in g["deferred"]):
-            continue  # 升级块已全有实名 verdict，不再因原样本结论空转
-        non_ok = [i for i in judged if verdicts[i]["verdict"] != "ok"]
-        n_sus = sum(1 for i in judged if verdicts[i]["verdict"] == "suspect")
-        has_pending_assignment = any(
-            i not in verdicts and i in assigned for i in g["deferred"]
-        )
-        if n_sus >= 1 or len(non_ok) >= 2 or has_pending_assignment:
-            escalate.append(key)
-            revoked_auto.update(
-                i
-                for i in g["deferred"]
-                if i in verdicts and verdicts[i]["cls"] == "auto"
-            )
-            continue
-        if all(i in verdicts for i in g["deferred"]):
-            continue  # 覆盖外块已全有 verdict（升级完成后重跑 --apply 的情形）
-        for i in g["deferred"]:
-            if i in verdicts:  # 已被其他途径审过（排雷/重叠），不覆写
-                continue
-            auto_lines[i] = (
-                json.dumps(
-                    {
-                        "id": i,
-                        "verdict": "ok",
-                        "cls": "auto",
-                        "jp": "",
-                        "reason": f"auto: 验收抽样覆盖外（子波 {key[0]}/{key[1]} "
-                        f"{os.path.basename(key[2])} 样本通过）",
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+    manual = {i for i, v in verdicts.items() if v["cls"] != "auto"}
+    if revoked := verdicts.keys() - manual - allowed:
+        print(f"撤销抽样自动放行：{len(revoked)} 块")
+    save_auto(triage, allowed)
+    print(f"抽样放行 {len(allowed)} 块")
     if missing:
-        print(f"以下子波样本/排雷 verdict 未齐，未放行：{len(missing)} 个")
-        for key, ids in list(missing.items())[:10]:
-            print(f"  {key[0]}/{key[1]}/{os.path.basename(key[2])}: 缺 {ids}")
-    if revoked_auto:
-        path = os.path.join(vdir, "auto_sample.jsonl")
-        kept = []
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                if line.strip() and json.loads(line)["id"] not in revoked_auto:
-                    kept.append(line)
-        if kept:
-            with open(path, "w", encoding="utf-8") as f:
-                f.writelines(kept)
-        else:
-            os.remove(path)
-        for block_id in revoked_auto:
-            del verdicts[block_id]
-        print(f"撤销抽样自动放行并升级：{len(revoked_auto)} 块")
-    if auto_lines:
-        path = os.path.join(vdir, "auto_sample.jsonl")
-        with open(path, "a", encoding="utf-8") as f:
-            for i in sorted(auto_lines):
-                f.write(auto_lines[i])
-        print(f"放行（auto_sample.jsonl）：{len(auto_lines)} 块")
-    if escalate:
-        print(f"升级子波 {len(escalate)} 个，生成全量任务：")
-        xdirs = {
-            c: d
-            for d in os.listdir(os.path.join(root, "index-X", "EPUB"))
-            if (c := jp_align.vol_code(d))
-            and os.path.isdir(os.path.join(root, "index-X", "EPUB", d))
-        }
-        n = next_task_n(triage)
-        escalation_tasks = plan_doc.setdefault("escalation_tasks", [])
-        for key in escalate:
-            ids = [
-                i
-                for i in (
-                    next(g for g in plan_doc["groups"] if tuple(g["key"]) == key)[
-                        "sampled"
-                    ]
-                    + next(g for g in plan_doc["groups"] if tuple(g["key"]) == key)[
-                        "deferred"
-                    ]
-                )
-                if i not in verdicts and i not in assigned
-            ]
-            for k in range(0, len(ids), pr.CHUNK):
-                bs = [by_id[i] for i in ids[k : k + pr.CHUNK]]
-                if n not in escalation_tasks:
-                    escalation_tasks.append(n)
-                    save_plan(triage, plan_doc)
-                pr.write_task(
-                    root,
-                    triage,
-                    n,
-                    bs,
-                    xdirs,
-                    aligned,
-                    aligned_paths,
-                    jp_paths,
-                    missing_exempt,
-                )
-                n += 1
-        print("升级任务已生成，须派子代理深审后重新 --apply")
-    if not missing and not escalate:
-        print("全部子波样本通过，无升级；抽样审查闭环")
+        print(f"样本或排雷判定未齐，缺 {sorted(missing)[:50]}")
+        assign(triage, doc, "tasks", missing, blocks, sources)
+    if escalation:
+        print(f"升级子波待审 {len(escalation)} 块，补审后重新 --apply")
+        doc["upgraded"] = sorted(set(doc.get("upgraded", [])) | escalation)
+        assign(triage, doc, "escalation_tasks", escalation, blocks, sources)
+    if left := set(range(len(blocks))) - manual - allowed:
+        print(f"尚缺 {len(left)} 块，未闭环")
+    else:
+        print("全部块已覆盖；抽样审查闭环，须再聚合与复核")
     return 0
 
 

@@ -49,8 +49,7 @@ uv run python scripts/sync/upstream_context.py       # 上游上下文导出 + c
 # --finish：check_y_freshness →（规则在场时延迟落地流程）→ check_y_jp_alignment → triage_text --commit
 ```
 
-脚本间共享状态在仓库根目录 `.triage/`（已 gitignore），其中脚本自管的状态文件只有
-`hold.txt`、`review_changes.json`、`review_changes.txt`、`review_rule_fx.txt`、`upstream_context.txt`、`sync_ref`，其余均为审查草稿。
+脚本间共享状态在仓库根目录 `.triage/`（已 gitignore）。轮转范围见 `triage_text.clean_scratch`，不要把 `recovery/` 中的历史 pin 归档当审查草稿。推进 pin 后按 `AGENTS.md` 的灾难恢复说明续建、核验并另存归档。
 
 **数据模型**：`index-X/` 是上游仓库的 submodule（pin = superproject HEAD 的 gitlink，
 即上轮同步点），X 语料即其 `EPUB/` 树。X 侧「旧」= pin，「新」= submodule HEAD，轮内恒定。
@@ -112,7 +111,7 @@ x2y.py，Y 滞后一个上游版本）。
 
 - **NUL 分隔**：路径含空格/中文，解析 `git status --porcelain`、`--name-status` 等输出一律加 `-z`（非 z 模式下带空格路径被引号包裹、quotepath 下非 ASCII 被八进制转义，按行解析会静默失配）。rename 的两个路径顺序**因命令而异**：`git status --porcelain -z` 反转为 `to\0from`（省略 `->`），而 `git diff --name-status -z` 与非 z 相同为 `from\0to`（git 2.55 实测，勿凭文档记忆推断）。
 - **批量读 git 对象**：逐个 `git show HEAD:path` 起上千个子进程很慢；改用 `git ls-tree -r -z HEAD` 取 path→sha 映射，再挂一个持久的 `git cat-file --batch` 进程按需读内容。
-- **带 add 副作用的助手**：`triage_text.y_status()` 自带 `git add -A`（rename 检测需要暂存口径）；`git reset` 清空索引之后不得再调它，否则刚清掉的暂存（含挂起文件）全部回归、被裸 commit 卷进去。
+- **挂起与改名**：`triage_text` 先暂存 `EPUB` 和 `index-X`，展开新增目录后再核对挂起清单，改名按目标路径登记、两端一起挂起。`lib_triage.y_status()` 只读；`--commit` 不重导审查材料，非零退出时仍须核对 pin 与剩余改动。
 - **按路径提交**：分流在途期间索引长期保持大量暂存，任何提交（含文档/脚本这类无关提交）都必须带路径限定（`git commit -m msg -- <paths>`），否则裸 `git commit` 会把全部在途暂存卷进去；`--fixup`/`--amend` 等不接受 pathspec 的形式同样吞整个索引——手写 fixup 消息再带路径（`git commit -m "fixup! <目标主题>" -- <paths>`）。工作区恢复同理：`git checkout -- <path>` 从索引恢复（拿到的是已暂存的改动），要从 HEAD 恢复用 `git checkout HEAD -- <path>`。
 - **Python 生成清单喂 bash 循环**：Windows 文本模式写出 `\r\n`，`while read` 读入的路径带尾 `\r`，git 路径匹配全部失败；先 `tr -d '\r'`，或全程在 Python 内处理。
 - **cwd 漂移**：terminal 会话的 cwd 跨调用保持，`cd` 进相邻仓库后 `git show HEAD:EPUB/...` 会作用在错误仓库上（路径不存在时返回该仓库 HEAD 的提交信息而非报错，是假阳性来源）；跑仓库命令前先确认 cwd。Hermes 文件工具的相对路径同样跟随 terminal 实时 cwd。
@@ -144,8 +143,7 @@ x2y.py，Y 滞后一个上游版本）。
 - **行结构以 JP 为唯一权威**（`check_y_jp_alignment.py` 门禁强制，run_all 默认流与
   --finish 均跑）：bw_aligned pass 卷逐单元要求 Y 文件行数 == JP 对齐单元行数。
   回钉恢复被删内容、插入补译、删除上游误加时，值按 JP 行结构行内书写——JP 多句
-  合一段就并段，不照搬旧译的拆段（旧译拆段未必忠实 JP）。合法的结构差异豁免在上游
-  登记（PAIR_RULES、TEXTUAL_IMAGE_HEADERS），逐卷核实的合法缺席单元在
+  合一段就并段，不照搬旧译的拆段（旧译拆段未必忠实 JP）。清单缺失、无 pass 卷或单元不全时先在 index-jp 重建缓存。文本化图片页按上游 `TEXTUAL_IMAGE_HEADERS` 豁免；`PAIR_RULES` 不豁免配对和行数检查。逐卷核实的合法缺席单元在
   `check_y_jp_alignment.py` 的 `UNPAIRED_NUMERIC_UNITS` 显式登记，脚本自动跳过。门禁报失配时先复核 JP
   原始页：确系规则前提错误（如误判「原文无节号」删了上游正确行）则删除该规则
   （证伪证据写入 commit message），不改 Y 迁就规则。
@@ -205,7 +203,7 @@ uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用�
 - **非 ok 复核补充**：unlocated 先查 `jp_loc.context`，相邻行含有对应原文时可据以改判，仅前后文也无法定位才维持；卷外原文（如 BW 简介）的人工改判保留 unlocated 并另记依据，由人工复核承接，`sample_review.py --apply` 会重建 `jp_text`，正式 ok 所需的卷外原文应先纳入生成器；`Note.xhtml` 译注同样无原文可对照，verdict 保留 unlocated（cls=semantic、jp 空），人工按事实准确性复核并在 reason 记录放行，不改 cls=form 绕过聚合校验。数字改动不得按中文阅读语感直接判 suspect：本语料日文有按位记数形态（如一〇〇=100、一二時間=12 小时、二三日=23 天、四五センチ=45 厘米），须结合同语料数字形态与上下文核实。字形相似不构成放行依据，原文指定的字符被换成另一字符仍按语义变动审；标点全半角差异本身不构成 suspect。量词、单复数与指代以同卷前后文实证，不因原文未标量词就直接停在 unsure；仍无积极退化证据才放行。
 - **验收抽样**：默认全量深审。仅在本轮验收目标允许抽样时，结合改动风险和明确的资源约束决定是否抽样，说明依据；要求全量时不得自行降级。`uv run python scripts/sync/sample_review.py --plan` 会清理无产出的旧任务并生成 `sample_plan.json`，只在无运行中任务时切换。待审块中 `red_flag` 命中（整块删除、ASCII 字母数字序列变化、新增重复字词或标点）、小子波及无归属块全量深审，其余按子波等距抽取，参数见脚本。等距抽样可能漏掉孤例或集中在样本外的整组错误，不承诺固定检出率。
 - **抽样收尾**：首轮齐后运行 `uv run python scripts/sync/sample_review.py --apply`。按样本与排雷块的去重并集判定升级；补齐升级任务后重复 `--apply`，直到无新增升级、无缺口。覆盖外放行写入 `verdicts/auto_sample.jsonl`，与逐块深审和兼容规范化分列。全量聚合确认缺 0、复核非 ok 与抽查 ok 后，才写规则并走 `--finish`。
-- **在途续审**：`review_blocks.json` 的块 id 关联本轮 verdict。优先沿用原清单；确需重切且无在途写入时，确认材料未变后用 `prepare_review.py --pending` 续排未审块，不清空 `verdicts/`。抽样中沿用 `sample_plan.json` 和 `--apply`，不重建全量任务。
+- **在途续审**：id 只在同一份 `review_changes.json` 内有效。续审、抽样和聚合逐块对照 `review_blocks.json`（包括文件和归属预注），不一致时保留现场，不按编号套用旧判定。无在途写入时用 `prepare_review.py --pending` 续排未审块；抽样中沿用 `sample_plan.json` 和 `--apply` 修复缺失的任务或提示词。重建原文会同步重算豁免、复核已有引文；连续引文不可跨页文件或跨对齐单元，省略处用 `…` 分隔。`auto` 只由抽样脚本生成，聚合按当前计划与样本判定重验资格。
 - **暂停**：遇到实际阻塞或触及明确的停止条件时，暂停派发，保留已验收结果，报告原因、在途任务和待派清单，等用户消息；不自行设置定时任务或自动续跑。
 
 ## 3. 挂起清单

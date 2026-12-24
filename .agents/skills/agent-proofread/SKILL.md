@@ -25,13 +25,13 @@ description: "Use when agent 通读校对：按章分派子 agent 通读整卷 Y
 
 ### 2. 三层复核（子 agent 产出是自报，不复核不落规则）
 
-1. **机械验证**：合并本轮完整 findings 数组，按 `(file, line, category, quote)` 去重，只接收所属主区间的发现。跑 `uv run python scripts/agent_proofread/verify_findings.py <卷> findings.json`，逐项查看引文匹配、实际行号、日文依据与 X/Y 比对标记，不能只看退出码。
+1. **机械验证**：合并本轮完整 findings 数组，按 `(file, line, category, quote)` 去重，只接收所属主区间的发现。跑 `uv run python scripts/agent_proofread/verify_findings.py <卷> findings.json`，逐项查看引文匹配、实际行号、日文依据与 X/Y 比对标记。`quote_ambiguous` 时补足引文或校正行号再验，不按邻近同句归因；不能直读的单元回原文检索。
 2. **X≠Y 归因**：`x_same=false` 的条目查 rules/——良性归一化按上游问题处理；**规则改坏的是规则回归**，落分卷规则压回，不回改通用规则。
 3. **人工判定**：误译高置信条目逐条回原文终判；警惕**模式性误报**——单章看似衍字、全卷实是统一体例时不得按孤例采纳。**无法确定即不采**：本流程不留「存疑交人工」，agent 判定不了的条目按不采忽略并在 commit body 登记理由（含双关改写方案、体例口径冲突、首现写法存疑等）。
 
 ### 3. 落规则
 
-- 候选规则写 TSV（`旧<TAB>新<TAB>注释` 三列，注释含原文依据；旧串为 X 侧 xhtml 逐字，ruby 标签内联）。
+- 候选规则写 TSV（`旧<TAB>新<TAB>注释` 三列，注释含原文依据；旧串为 X 侧 xhtml 逐字，ruby 标签内联）。候选清单只放有效规则，不能用空清单配 `--replace` 删除旧规则。写入与 `--verify-y` 均跟踪每处 X 命中位置和终态；交叠改写无法单独归属时合并上下文重拟。
 - `uv run python scripts/agent_proofread/apply_rules.py <卷> candidates.tsv [--replace 旧串]...`：归属计数（全语料命中跨卷即报错交裁决——**裁决口径：默认顺带一并改**，各命中点逐条回原文确认同译无害后提升 _common 或逐卷落规则；仅当别卷命中不宜改时才加长旧串限本卷）、正则守卫、双模拟，全过才写 TSV。
 - 重跑 `uv run python scripts/sync/x2y.py`；逐卷运行 `uv run python scripts/agent_proofread/apply_rules.py <卷> candidates.tsv --verify-y` 终验分卷候选。通用规则另核实际命中位置和终态；逐处检查 `git diff` 为预期行内替换，不能只看增删行数相等。
 - rules/ 与 EPUB/ 同一 commit：`fix: 校正 <卷标识>（N 处文本修订）`，body 附全量 `旧→新`。

@@ -118,16 +118,16 @@ def plan(files: list[Path], target: int) -> list[Chunk]:
 
 def pair_lines(part: Part, aligned_dir: Path, overlap: int) -> list[str]:
     """一段的对照文本行：L<n> CN/JP 成对；无对齐时只列 CN 并在横幅标注兜底。"""
-    # splitlines 与 jp_align.unit_stripped_lines 口径一致（split("\n") 在文件
+    # splitlines 与 jp_align.paired_lines 口径一致（split("\n") 在文件
     # 末尾换行时多出空元素，会误判行数不等）；迭代上限按实际行数收。
     y_raw = part.path.read_text(encoding="utf-8").splitlines()
     unit = jp_align.unit_code(part.path.name)
     jp = (
-        jp_align.unit_stripped_lines(aligned_dir, unit)
+        jp_align.paired_lines(aligned_dir, unit, len(y_raw))
         if (aligned_dir and unit)
         else None
     )
-    paired = jp is not None and len(jp) == len(y_raw)
+    paired = jp is not None
     banner = f"== {part.path.name} 主区间 L{part.start}-L{part.end}"
     banner += "（整文件）" if part.whole else "（ctx 行为重叠上下文，只读不报）"
     if not paired:
