@@ -45,13 +45,15 @@ def triage_parser(description: str) -> argparse.ArgumentParser:
     )
 
 
-def git(*args: str, input_bytes: bytes | None = None) -> bytes:
+def git(
+    *args: str, input_bytes: bytes | None = None, index_file: Path | None = None
+) -> bytes:
     r = subprocess.run(
         ["git", *args],
         cwd=repo_root(),
         input=input_bytes,
         capture_output=True,
-        env=ENV,
+        env=ENV if index_file is None else dict(ENV, GIT_INDEX_FILE=str(index_file)),
         check=False,
     )
     if r.returncode != 0:
@@ -151,6 +153,11 @@ def x_changes() -> list[tuple[str, str, str | None]]:
     out = gitx(
         "diff", "--name-status", "-z", "-M", f"{pin_sha()}..HEAD", "--", X_PREFIX
     ).decode("utf-8")
+    return parse_changes(out)
+
+
+def parse_changes(out: str) -> list[tuple[str, str, str | None]]:
+    """解析 git diff --name-status -z -M 的 EPUB 改动（改名前路径在前）。"""
     parts = [p for p in out.split("\0") if p]
     out_list = []
     i = 0
@@ -207,8 +214,52 @@ def ensure_x() -> None:
             )
 
 
+def visible_index(run_git: Callable[..., bytes], prefix: str) -> dict[str, str]:
+    """status 会隐去稀疏检出、assume-unchanged 等条目，渲染输入不得隐藏。"""
+    entries = {}
+    raw = run_git("ls-files", "-v", "--stage", "-z", "--", prefix)
+    for entry in raw.decode().split("\0"):
+        if not entry:
+            continue
+        meta, path = entry.split("\t", 1)
+        tag, mode, sha, stage = meta.split()
+        if tag != "H" or stage != "0" or mode not in ("100644", "100755"):
+            raise RuntimeError(
+                f"{path} 不是完整可见的普通文件（检查稀疏检出、隐藏标记及合并状态）"
+            )
+        entries[path] = sha
+    return entries
+
+
+def assert_rules_visible() -> None:
+    visible_index(git, "rules")
+    ignored = git(
+        "ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "rules"
+    )
+    for path in ignored.decode().split("\0"):
+        if Path(path).suffix.lower() == ".tsv":
+            raise RuntimeError(f"渲染规则被 Git 忽略，不能从提交还原：{path}")
+
+
+def hash_paths(
+    run_git: Callable[..., bytes], paths: list[str], *options: str
+) -> list[str]:
+    if any("\n" in p or "\r" in p for p in paths):
+        raise RuntimeError("EPUB 含无法交给 git hash-object 的换行路径")
+    return (
+        run_git(
+            "hash-object",
+            "--stdin-paths",
+            *options,
+            input_bytes="".join(p + "\n" for p in paths).encode(),
+        )
+        .decode()
+        .splitlines()
+    )
+
+
 def assert_x_clean(expected_head: str | None = None) -> None:
-    """X/EPUB 必须与预期 HEAD 逐字一致，且不得混入未跟踪或忽略文件。"""
+    """X/EPUB 必须与预期 HEAD 逐字一致，完整可见，且不得混入未跟踪或忽略文件。"""
     if expected_head is not None:
         actual_head = x_head()
         if actual_head != expected_head:
@@ -230,6 +281,16 @@ def assert_x_clean(expected_head: str | None = None) -> None:
             "index-X/EPUB 工作区不干净（含 tracked 改动、未跟踪或忽略文件），"
             "渲染源必须等于 HEAD：\n" + "\n".join(entries[:20])
         )
+    # status 已核对 HEAD 与索引；再按索引的完整文件清单读取内容，兼容合法 CRLF 检出。
+    try:
+        expected = visible_index(gitx, X_PREFIX)
+        paths = list(expected)
+        hashes = hash_paths(gitx, paths)
+        for path, sha in zip(paths, hashes, strict=True):
+            if expected[path] != sha:
+                raise RuntimeError(f"工作区文件内容不符：{path}")
+    except RuntimeError as exc:
+        raise RuntimeError(f"index-X/EPUB 渲染源不完整：{exc}") from exc
 
 
 def _tree_files(root: str) -> dict[str, str]:
@@ -280,22 +341,18 @@ def freshness_errors(
     return errors
 
 
-def rendered_blobs() -> dict[str, str]:
-    """暂存前冻结完整渲染结果；忽略规则和 clean filter 不能改变交付内容。"""
-    paths = sorted("EPUB/" + p for p in _tree_files(os.path.join(repo_root(), "EPUB")))
-    if not paths or any("\n" in p or "\r" in p for p in paths):
-        raise RuntimeError("EPUB 为空或含无法交给 git hash-object 的换行路径")
-    hashes = (
-        git(
-            "hash-object",
-            "--stdin-paths",
-            "--no-filters",
-            input_bytes="".join(p + "\n" for p in paths).encode(),
-        )
-        .decode()
-        .splitlines()
-    )
-    return dict(zip(paths, hashes, strict=True))
+def rendered_blobs(epub: Path | None = None, *, write: bool = False) -> dict[str, str]:
+    """冻结完整渲染结果，不允许忽略规则或 clean filter 改变交付内容。"""
+    root = epub if epub is not None else Path(repo_root()) / "EPUB"
+    files = _tree_files(str(root))
+    if not files:
+        raise RuntimeError("EPUB 为空")
+    options = ["--no-filters"]
+    if write:
+        options.append("-w")
+    names = sorted(files)
+    hashes = hash_paths(git, [Path(files[p]).as_posix() for p in names], *options)
+    return dict(zip(("EPUB/" + p for p in names), hashes, strict=True))
 
 
 def check_rendered_tree(

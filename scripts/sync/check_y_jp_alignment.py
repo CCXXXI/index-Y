@@ -68,14 +68,17 @@ UNPAIRED_NUMERIC_UNITS = frozenset(
 )
 
 
-def main() -> int:
+def main(y_root: str | None = None) -> int:
     root = repo_root()
     try:
         aligned = jp_align.aligned_vols(Path(root).parent / "index-jp", required=True)
     except (OSError, ValueError) as exc:
         print(f"JP 对齐缓存不可用：{exc}")
         return 1
-    y_root = os.path.join(root, "EPUB")
+    y_root = y_root or os.path.join(root, "EPUB")
+    if not os.path.isdir(y_root):
+        print(f"Y 目录不存在：{y_root}")
+        return 1
     bad = []
     checked = 0
     exempted = 0

@@ -7,21 +7,29 @@
 （在途审查会被新版顶掉）；另校验 HEAD 自洽（Y == x2y(X)），拦上轮改 rules/
 后漏跑 x2y.py 的陈旧 Y。默认导出会轮转已有审查草稿，不用于续审。
 --finish（人工审查后）：check_y_freshness → JP 门禁 → triage_text --commit
-（原子同步提交，纯上游形态）；rules/ 有在途改动时自动备份还原 rules/ → 原子提交 → 恢复 →
-重渲染，报告待提交清单并以非零码退出（轮次保持开放）——规则提交
+（原子同步提交，纯上游形态）；rules/ 有在途改动时以 HEAD 规则在独立临时目录渲染纯上游 Y，
+经临时索引落纯上游提交（不拆卸工作区 rules/，暂存规则原样留在索引，提交窗口内对 rules/ 的
+新写入不被覆盖），报告待提交清单并以非零码退出（轮次保持开放）——规则提交
 （rules/ 与 Y 侧规则效果同 commit，diff 即规则生效形态）落地后本轮才收尾。
 
-子脚本失败即中止。非零退出不代表未提交；先核对 HEAD、在途任务和规则备份再恢复。
+子脚本失败即中止。非零退出不代表未提交；先核对 HEAD、在途任务和索引状态再恢复；
+遗留 rules_backup(.tmp) 时 --finish/--sync/直接 --commit 均阻断，须先人工核对恢复。
 用法: uv run python scripts/sync/run_all.py [--sync [REF] | --finish]
 """
 
 import os
-import shutil
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from lib_triage import ensure_x, pin_sha, repo_root, triage_parser, x_head
+from lib_triage import (
+    assert_rules_visible,
+    ensure_x,
+    pin_sha,
+    repo_root,
+    triage_parser,
+    x_head,
+)
 
 SCRIPTS = os.path.dirname(os.path.abspath(__file__))
 
@@ -35,14 +43,8 @@ def run(script: str, *args: str) -> None:
         raise SystemExit(f"{script} 失败（exit {r.returncode}），中止")
 
 
-def git_ok(*args: str) -> subprocess.CompletedProcess:
-    env = {**os.environ, "GIT_LITERAL_PATHSPECS": "1"}
-    return subprocess.run(
-        ["git", *args], capture_output=True, text=True, check=False, env=env
-    )
-
-
-def guard_rules_backup(root: str) -> None:
+def guard_rules_backup(root: str | None = None) -> None:
+    root = root or repo_root()
     backup = os.path.join(root, ".triage", "rules_backup")
     for transaction_path in (backup, backup + ".tmp"):
         if os.path.lexists(transaction_path):
@@ -55,66 +57,8 @@ def guard_rules_backup(root: str) -> None:
 
 
 def finish() -> None:
-    root = repo_root()
-    guard_rules_backup(root)
-    backup = os.path.join(root, ".triage", "rules_backup")
-    staging = backup + ".tmp"
-    status = git_ok(
-        "status", "--porcelain", "--no-renames", "-z", "-uall", "--", "rules/"
-    )
-    if status.returncode:
-        raise SystemExit(f"无法核对规则暂存状态：{status.stderr}")
-    conflicts = [
-        entry[3:]
-        for entry in status.stdout.split("\0")
-        if entry and entry[0] not in " ?" and entry[1] != " "
-    ]
-    if conflicts:
-        raise SystemExit(
-            "规则同时有暂存和工作树改动，先保全并核对两个版本：\n"
-            + "\n".join(conflicts)
-        )
-    if not status.stdout:
-        run("triage_text.py", "--commit")
-        return
-    run("check_y_freshness.py")  # 拆下在途规则前另验这一版本的 Y
-    # rules/ 有在途改动：整目录备份 → 还原 HEAD 形态 → 落纯上游形态的原子同步提交
-    # → 恢复规则并重渲染——随后的规则提交（rules/ 与 Y 侧规则效果同 commit）diff 即生效形态。
-    # 不用 git stash：stash commit 记录全树（含当时 EPUB 暂存状态），pop 的合并语义会
-    # 与原子提交改过的一批 Y 文件撞出 both modified 假冲突；文件系统备份/还原无合并语义。
-    rules = os.path.join(root, "rules")
-    shutil.copytree(rules, staging)
-    with open(os.path.join(staging, ".complete"), "w", encoding="utf-8") as f:
-        f.write("rules backup complete\n")
-    os.replace(staging, backup)  # 完整标记就位后才发布为正式事务备份
-    try:
-        # 还原 rules/ 至 HEAD：卸下暂存（在途新增文件回到未跟踪）→ 恢复已跟踪 → 清除未跟踪
-        for args in (
-            ("reset", "-q", "HEAD", "--", "rules/"),
-            ("checkout", "HEAD", "--", "rules/"),
-            ("clean", "-fd", "--", "rules/"),
-        ):
-            r = git_ok(*args)
-            if r.returncode != 0:
-                raise SystemExit(f"git {' '.join(args)} 失败：\n{r.stdout}{r.stderr}")
-        run("x2y.py")  # HEAD 规则重渲染：Y 回到纯上游形态
-        run("triage_text.py", "--commit")
-    finally:
-        # 恢复在途规则并重渲染——无论成败都回到在途形态（x2y 幂等，兼作失败自愈）
-        shutil.rmtree(rules)
-        shutil.copytree(backup, rules, ignore=shutil.ignore_patterns(".complete"))
-        run("x2y.py")
-        # 只有规则恢复且重渲染成功后，备份才不再是唯一副本，可以删除。
-        shutil.rmtree(backup)
-    run("check_y_jp_alignment.py")  # Y 与 JP 行结构一致性门禁（bw_aligned pass 卷）
-    left = [e for e in git_ok("status", "--porcelain", "-z").stdout.split("\0") if e]
-    listing = "\n".join(f"  {e[:2]} {e[3:]}" for e in left)
-    raise SystemExit(
-        "原子同步提交已完成（纯上游形态）。以下在途改动应作为单个规则提交入仓"
-        "（rules/ 与 Y 侧规则效果同 commit，diff 即规则生效形态；body 附 旧→新 "
-        "最小差异摘要），提交后工作区清零，本轮收尾完成（非失败，无需再跑 --finish）：\n"
-        + listing
-    )
+    guard_rules_backup()
+    run("triage_text.py", "--commit")
 
 
 def update_x(ref: str | None) -> None:
@@ -139,6 +83,7 @@ def update_x(ref: str | None) -> None:
             "错误：submodule HEAD 已离开 pin（上轮在途），拒绝再并入。"
             "先核对在途任务，完成审查验收后用 --finish 收尾。"
         )
+    assert_rules_visible()
     # 先核验实际提交树，不能让缺件或陈旧的 Y 混进新轮。
     print("\n===== check_y_freshness.py（HEAD 自洽门控） =====", flush=True)
     r = subprocess.run(

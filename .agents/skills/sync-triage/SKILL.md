@@ -7,7 +7,7 @@ description: "Use when 同步上游：index-X 推进 pin 起新轮并分流提�
 
 本文记录「index-X checkout 新 ref + 重跑 x2y.py 后」把改动审查、入仓的完整方法。
 
-**按阶段选择入口。** 恢复时先核对 HEAD、pin、submodule HEAD、工作区、`.triage/` 在途结果与规则备份。重新导出会轮转草稿；`--finish` 非零退出也可能已经提交，先查实际状态再决定下一步。
+**按阶段选择入口。** 恢复时先核对 HEAD、pin、submodule HEAD、工作区、`.triage/` 在途结果与遗留规则备份。重新导出会轮转草稿；`--finish` 非零退出也可能已经提交，先查实际状态再决定下一步。
 
 ```bash
 # ===== 起新轮：index-X checkout 上游 ref（自动跑 update_x）+ 导出审查材料 =====
@@ -33,7 +33,7 @@ uv run python scripts/sync/run_all.py
 # ===== 审查后收尾（自动） =====
 uv run python scripts/sync/run_all.py --finish
 # 无在途规则和挂起项：有改动时落一笔原子同步提交，工作区清零。
-# 有在途规则：自动备份 rules/ → 落纯上游形态的原子同步提交 → 恢复规则并重渲染，
+# 有在途规则：按 HEAD 规则独立渲染纯上游 Y，用临时索引提交，不替换工作区规则与 Y，
 # 报告待提交清单（非零码退出，轮次保持开放）；把 rules/ 改动与 Y 侧规则效果文件
 # 作为单个规则提交入仓（diff 即规则生效形态），工作区清零后本轮才结束。
 # 终态：pin 推进到新 ref（X 与上游逐字一致）、Y == x2y(X)，无任何改动残留在工作区
@@ -42,11 +42,11 @@ uv run python scripts/sync/run_all.py --finish
 `run_all.py` 依次调用的单步脚本（调试/单步重跑时用）：
 
 ```bash
-uv run python scripts/sync/check_y_freshness.py      # 前置校验：Y == x2y(X)
+uv run python scripts/sync/check_y_freshness.py      # 前置校验：工作区 Y == x2y(X)；--committed 按 HEAD 规则、pin 和已提交的 Y 验证
 uv run python scripts/sync/check_y_jp_alignment.py   # 门禁：Y 与 JP 行结构一致（bw_aligned pass 卷）
 uv run python scripts/sync/triage_text.py            # 导出审查材料；--commit 覆盖核验 + 原子提交
 uv run python scripts/sync/upstream_context.py       # 上游上下文导出 + commit 归属预注（--fetch 起新轮）
-# --finish：check_y_freshness →（规则在场时延迟落地流程）→ check_y_jp_alignment → triage_text --commit
+# --finish 调用 triage_text --commit，入口内核验 X、Y、JP、轮次和拟提交树。
 ```
 
 脚本间共享状态在仓库根目录 `.triage/`（已 gitignore）。轮转范围见 `triage_text.clean_scratch`，不要把 `recovery/` 中的历史 pin 归档当审查草稿。
@@ -211,7 +211,7 @@ uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用�
 
 需暂缓提交的 rel 写入 `.triage/hold.txt`（每行 `相对路径（不带 EPUB/ 前缀）<TAB>理由`，
 `#` 开头为注释）：该 rel 的块不进审查材料，`--commit` 跳过其 Y 侧提交（X 侧随 pin
-全量入仓）。失效条目（Y 侧无在途改动）每轮自动剔除。`--commit` 后仅剩挂起改动时
+全量入仓）。按完整 Y 与 HEAD 的差集判定失效，核验通过后自动剔除；缺件等校验失败不改清单，重试不解挂。`--commit` 后仅剩挂起改动时
 单列报告并以非零码退出（轮次保持开放，下一轮 `--sync` 仍被 update_x 拒绝）；
 核实完成后从清单删行重跑 `--finish`（Y 侧改动经 freshness 验证后直接随原子提交
 入仓），直至输出「工作区已清零」。
@@ -220,11 +220,8 @@ uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用�
 
 只要实际推进了 pin（包括挂起或规则延迟提交导致的非零退出），按 `AGENTS.md`「X 历史备份」另跑 `uv run python scripts/sync/backup_x.py` 核对远端。缺口与同步状态分开报告，把脚本给出的补传命令交维护者手动执行。不能因备份未完成而重复提交同步或覆盖旧引用。
 
-`--finish` 先跑 check_y_freshness（不变式前提），再按 rules/ 是否有在途改动分路：
+`--finish` 与直接 `triage_text.py --commit` 共用收尾入口。X 的 EPUB 树须完整，拒绝隐藏跟踪文件或忽略新规则表。遇到遗留的 `.triage/rules_backup` 或 `.tmp` 备份时，收尾及 `--sync` 均阻断，先保全并人工核对恢复。
 
 - **无在途规则**：先跑 check_y_jp_alignment，再由 triage_text `--commit` 核验覆盖（文本块/新增/删除/纯格式化/非文本镜像/挂起；非 Y 侧 stray 同样列出）。覆盖核验失败时该次调用不提交，先处理未覆盖项。核验通过后可提交未挂起的改动；若仍有挂起项，非零退出时 pin 可能已推进。
-- **有在途规则**：自动备份 rules/ → 还原 HEAD 规则并重渲染 → JP 门禁 → triage_text `--commit`
-  落原子同步提交 → 恢复规则 → 重渲染（Y 侧只剩规则效果）→ 再次 JP 门禁 → 报告待提交清单并以
-  非零码退出（轮次保持开放）。遗留 rules_backup(.tmp) 时 --finish/--sync 均阻断，先人工恢复备份。
-  把 rules/ 改动与 Y 侧规则效果文件作为单个规则提交
-  入仓（diff 即规则生效形态），工作区清零后本轮才结束——无需再跑 `--finish`。
+- **有在途规则**：同一路径在暂存区和工作树各有改动（包括暂存删除后磁盘仍有该文件）时先保全、核对两份改动。单侧改动可保留，已暂存的规则不会混入同步提交。工作区 Y 与按 HEAD 规则独立渲染的纯上游 Y 均须通过 JP 门禁。用临时索引提交纯上游形态，不替换工作区 `rules/` 或 `EPUB/`；非零退出，轮次保持开放。
+  先处理剩余挂起项，再核对待提交清单，把 `rules/` 改动与 Y 侧规则效果文件作为单个规则提交入仓（diff 即规则生效形态），工作区清零后本轮结束，无需再跑 `--finish`。

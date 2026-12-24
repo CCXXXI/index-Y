@@ -15,8 +15,8 @@ diff，天然不进审查；opf 时间戳块机械过滤。可疑块在审查期
 - 非文本改动（css/图片/字体等）经两侧逐字节镜像校验后自动随原子提交入仓
   （X 侧随 pin，Y 侧随暂存）；校验不过列出并中止。
 - 挂起清单 .triage/hold.txt 内的 rel 跳过 Y 侧提交（X 侧随 pin 入仓）。
-- 一笔原子提交 {gitlink 推进, 全部 Y 侧改动}；提交后工作区必须清零
-  （仅剩挂起时单列报告并以非零码退出，轮次保持开放）。
+- 一笔原子提交 {gitlink 推进, 未挂起的纯上游 Y 改动}；
+  仍有挂起或在途规则时单列报告并以非零码退出，轮次保持开放。
 用法: uv run python scripts/sync/triage_text.py [--commit]
 """
 
@@ -26,7 +26,10 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections import Counter, defaultdict
+from functools import partial
+from pathlib import Path
 
 import regex
 
@@ -44,6 +47,7 @@ from lib_triage import (
     git,
     hold_path,
     norm_ws,
+    parse_changes,
     pin_sha,
     prune_hold,
     read_hold,
@@ -253,7 +257,9 @@ def rule_firings(
     return out, content
 
 
-def collect(changes: list[tuple[str, str, str | None]]) -> dict:
+def collect(
+    changes: list[tuple[str, str, str | None]], epub: Path | None = None
+) -> dict:
     """枚举 Y 侧在途改动并提取文本块 diff。
 
     返回 {blocks, new_files, deleted, nontext, format_only, rule_fx}：
@@ -284,6 +290,8 @@ def collect(changes: list[tuple[str, str, str | None]]) -> dict:
             old_path = "EPUB/" + (old_rel or rel)
             if st == "A" or old_path not in yhm:
                 new_files.append(rel)
+                if epub is not None:  # 规则归因只在工作区导出审查材料时使用
+                    continue
                 xp = os.path.join(X_REPO, X_PREFIX, rel)
                 if not os.path.exists(xp):
                     print(f"警告: {rel} 无 X 侧对应文件，规则生效无法归因")
@@ -302,8 +310,7 @@ def collect(changes: list[tuple[str, str, str | None]]) -> dict:
                         )
                 continue
             old = cf.read(yhm[old_path])
-            with open(os.path.join("EPUB", rel), "rb") as f:
-                new = f.read()
+            new = ((epub or Path("EPUB")) / rel).read_bytes()
             ranges[rel] = []
             ch = block_changes(old, new, rel, ranges=ranges[rel])
             if ch:
@@ -338,34 +345,176 @@ def mirrored(rel: str) -> bool:
     return xb == yb
 
 
+def pending_rules() -> bool:
+    """同路径先暂存再改动须单独核对；暂存删除和磁盘重建可分属两条记录。"""
+    raw = git(
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+        "rules",
+    )
+    entries = [e for e in raw.decode().split("\0") if e]
+    staged = {e[3:] for e in entries if e[0] not in " ?"}
+    worktree = {e[3:] for e in entries if e[1] != " "}
+    if conflicts := staged & worktree:
+        raise SystemExit(
+            "规则路径同时有暂存和工作树改动，请先保全并核对：\n"
+            + "\n".join(sorted(conflicts))
+        )
+    return bool(entries)
+
+
+def assert_no_stray(allow_rules: bool) -> None:
+    """展开改名两端，不能把移入规则目录的其他改动漏作在途规则。"""
+    raw = git("status", "--porcelain", "-z", "--no-renames")
+    allowed = ("EPUB/", "rules/") if allow_rules else ("EPUB/",)
+    stray = [
+        e
+        for e in raw.decode().split("\0")
+        if e and e[3:] != X_REPO and not e[3:].startswith(allowed)
+    ]
+    if stray:
+        raise SystemExit("中止：以下改动未被覆盖，请先核对：\n" + "\n".join(stray[:30]))
+
+
+def y_covered_sets(changes: list, r: dict, hold: dict) -> tuple[set[str], set[str]]:
+    """Y 侧逐文件覆盖核验：未挂起改动必须入覆盖集或为镜像非文本。"""
+    covered = (
+        set(r["blocks"])
+        | set(r["new_files"])
+        | set(r["deleted"])
+        | set(r["format_only"])
+    )
+    uncovered, y_auto = [], set()
+    for _st, rel, _old in changes:
+        if rel in hold or rel in covered:
+            continue
+        if not rel.endswith(TEXT_EXT):
+            if mirrored(rel):
+                y_auto.add(rel)  # 非文本镜像改动：自动入仓
+            else:
+                uncovered.append(f"EPUB/{rel}（非文本，两侧不一致）")
+        else:
+            uncovered.append(f"EPUB/{rel}（未入覆盖集）")
+    if uncovered:
+        print("中止：以下 Y 侧改动未被覆盖，请核对后重跑 --commit：")
+        print("\n".join(uncovered[:30]))
+        raise SystemExit(1)
+    return covered, y_auto
+
+
+def stage_render(target: str) -> tuple[str, dict[str, str]]:
+    """先核验全部渲染产物，再考虑挂起。忽略的新增文件也不得从计划中消失。"""
+    rendered = rendered_blobs()
+    git("add", "-A", "--", "EPUB", X_REPO)
+    tree = git("write-tree").decode().strip()
+    check_rendered_tree(tree, target, rendered, [])
+    return tree, rendered
+
+
+def active_holds(*renders: dict[str, str]) -> dict[str, str]:
+    hold = read_hold()
+    if not hold:
+        return {}
+    head = tree_sha_map("HEAD")
+    return {
+        rel: reason
+        for rel, reason in hold.items()
+        if any(
+            render.get("EPUB/" + rel) != head.get("EPUB/" + rel) for render in renders
+        )
+    }
+
+
+def prune_inactive(hold: dict[str, str]) -> None:
+    for rel in prune_hold(set(hold)):
+        print(f"挂起条目失效（Y 侧无在途改动），剔除: {rel}")
+
+
+def finish(staged: str, work: dict[str, str], index: Path, epub: Path | None) -> None:
+    """临时索引只接收已核验的 EPUB 与 gitlink。保留原索引内的规则及工作树。"""
+    candidate = partial(git, index_file=index)
+    candidate("read-tree", "HEAD")
+    candidate("reset", "-q", staged, "--", "EPUB", X_REPO)
+    rendered = work
+    if epub is not None:
+        # 规则只替换内容，不增删文件。以相同的路径集替换成 HEAD 规则的输出。
+        rendered = rendered_blobs(epub, write=True)
+        if rendered.keys() != work.keys():
+            raise SystemExit("纯上游与工作区 Y 文件清单不一致，拒绝提交")
+        payload = "".join(
+            f"100644 {sha}\t{path}\0"
+            for path, sha in rendered.items()
+            if sha != work[path]
+        )
+        if payload:
+            candidate(
+                "update-index", "-z", "--index-info", input_bytes=payload.encode()
+            )
+    changes = parse_changes(
+        candidate(
+            "diff", "--cached", "--name-status", "-z", "-M", "HEAD", "--", "EPUB"
+        ).decode()
+    )
+    hold = active_holds(work, rendered)
+    result = collect(changes, epub)
+    covered = y_covered_sets(changes, result, hold)
+    paths = [
+        f"EPUB/{p}" for _, rel, old in changes if rel in hold for p in (rel, old) if p
+    ]
+    if paths:
+        candidate(
+            "reset",
+            "-q",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+            input_bytes="\0".join(paths).encode(),
+        )
+    tree = candidate("write-tree").decode().strip()
+    check_rendered_tree(tree, sync_round.check(), rendered, paths)
+    assert_no_stray(allow_rules=epub is not None)
+    if git("write-tree").decode().strip() != staged:
+        raise SystemExit("核验后暂存区改变，拒绝提交")
+    commit_changes(result, hold, covered, tree, candidate, deferred=epub is not None)
+
+
 def main() -> None:
     parser = triage_parser(__doc__)
     parser.add_argument(
         "--commit",
         action="store_true",
-        help="覆盖核验后一笔原子提交全部改动；默认只导出审查材料",
+        help="覆盖核验后一笔原子提交纯上游改动；默认只导出审查材料",
     )
-    do_commit = parser.parse_args().commit
+    if parser.parse_args().commit:
+        from run_all import guard_rules_backup
 
-    base, target = pin_sha(), x_head()
-    rendered = {}
-    if do_commit:
-        from check_y_freshness import check
+        guard_rules_backup()
+        deferred = pending_rules()
+        from check_y_freshness import check, head_render
         from check_y_jp_alignment import main as check_jp
 
         if check() or check_jp():
             raise SystemExit(1)
-        sync_round.check()
-        rendered = rendered_blobs()
+        target = sync_round.check()
+        staged, work = stage_render(target)
+        with tempfile.TemporaryDirectory(prefix="index-y-commit-") as tmp:
+            index = Path(tmp) / "index"
+            if deferred:
+                with head_render() as epub:
+                    if check_jp(y_root=str(epub)):
+                        raise SystemExit(1)
+                    finish(staged, work, index, epub)
+            else:
+                finish(staged, work, index, None)
+        return
 
-    # 先展开新增目录并识别改名，后续剔除、分流、覆盖核验与提交共用同一清单。
-    git("add", "-A", "--", "EPUB", X_REPO)
-    changes = y_status()
-    for _rel in prune_hold({rel for _, rel, _ in changes}):
-        print(f"挂起条目失效（Y 侧无在途改动），剔除: {_rel}")
-    hold = read_hold()
-
-    r = collect(changes)
+    base, target = pin_sha(), x_head()
+    _, rendered = stage_render(target)
+    r = collect(y_status())
+    hold = active_holds(rendered)
     blocks = r["blocks"]
     new_files, deleted = r["new_files"], r["deleted"]
     nontext, format_only = r["nontext"], r["format_only"]
@@ -389,12 +538,9 @@ def main() -> None:
     if nontext:
         print(f"{len(nontext):5d}  非文本改动（镜像校验后随原子提交）")
 
-    if not do_commit:
-        export_materials(review_blocks, rule_fx, hold, r["ranges"])
-        sync_round.save(base, target)
-        return
-
-    commit_changes(changes, blocks, new_files, deleted, format_only, hold, rendered)
+    export_materials(review_blocks, rule_fx, hold, r["ranges"])
+    sync_round.save(base, target)
+    prune_inactive(hold)
 
 
 def export_materials(
@@ -484,50 +630,16 @@ def export_materials(
 
 
 def commit_changes(
-    changes: list,
-    blocks: dict,
-    new_files: list,
-    deleted: list,
-    format_only: list,
+    r: dict,
     hold: dict,
-    rendered: dict[str, str],
+    covered_sets: tuple[set[str], set[str]],
+    tree: str,
+    candidate,
+    *,
+    deferred: bool,
 ) -> None:
-
-    # 覆盖核验（先于提交，中止时本轮不产生任何提交）：Y 侧每条在途改动
-    # 都必须入覆盖集（文本块/新增/删除/纯格式化/非文本镜像/挂起），否则
-    # 列出并中止；非 Y 侧改动（rules/、scripts/ 等 stray）同样列出；
-    # gitlink（index-X）是本轮正常组成。
-    covered = set(blocks) | set(new_files) | set(deleted) | set(format_only)
-    uncovered, y_auto = [], set()
-    for st, rel, _old in changes:
-        if rel in hold or rel in covered:
-            continue
-        if not rel.endswith(TEXT_EXT):
-            if mirrored(rel):
-                y_auto.add(rel)  # 非文本镜像改动：自动入仓
-            else:
-                uncovered.append(f"EPUB/{rel}（非文本，两侧不一致）")
-        else:
-            uncovered.append(f"EPUB/{rel}（未入覆盖集）")
-    entries = git("status", "--porcelain", "-z").decode("utf-8").split("\0")
-    i = 0
-    while i < len(entries):
-        e = entries[i]
-        i += 2 if e[:1] == "R" else 1  # rename 占两槽（to\0from）
-        if not e:
-            continue
-        p = e[3:]
-        if p == X_REPO or p.startswith("EPUB/"):
-            continue  # gitlink 是本轮正常组成；Y 侧已逐条覆盖核验
-        uncovered.append(f"{e[:2]} {p}")
-    if uncovered:
-        print(
-            "中止：以下改动未被覆盖（stray 文件/非镜像二进制等），"
-            "人工审查按性质提交后重跑 --commit："
-        )
-        print("\n".join(uncovered[:30]))
-        raise SystemExit(1)
-
+    blocks, new_files, deleted = r["blocks"], r["new_files"], r["deleted"]
+    covered, y_auto = covered_sets
     # 原子提交 {gitlink 推进, 全部 Y 侧改动}（跳过挂起清单内 rel 的 Y 侧；
     # X 侧随 pin 全量入仓）。
     commit_rels = sorted((covered | y_auto) - set(hold))
@@ -537,19 +649,6 @@ def commit_changes(
         for rel in commit_rels
         if rel not in set(new_files) | set(deleted)
     )
-    paths = [
-        f"EPUB/{p}" for _, rel, old in changes if rel in hold for p in (rel, old) if p
-    ]
-    if paths:
-        git(
-            "reset",
-            "-q",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-            input_bytes="\0".join(paths).encode("utf-8"),
-        )
-    tree = git("write-tree").decode().strip()
-    check_rendered_tree(tree, sync_round.check(), rendered, paths)
     if commit_rels or need_bump:
         ref = sync_ref()
         if not commit_rels:
@@ -588,9 +687,9 @@ def commit_changes(
         args = ["commit", "-q", "-m", subject]
         if body:
             args += ["-m", body]
-        if git("write-tree").decode().strip() != tree:
+        if candidate("write-tree").decode().strip() != tree:
             raise SystemExit("核验后暂存区改变，拒绝提交")
-        git(*args)
+        candidate(*args)
         if git("rev-parse", "HEAD^{tree}").decode().strip() != tree:
             raise SystemExit("提交已发生，但提交树不同于核验树，请检查 HEAD 和 pin")
         if need_bump:
@@ -600,21 +699,31 @@ def commit_changes(
         # pin 已推进：同步 ref 状态失效（挂起残留同理，下一轮从新 pin 起算）
         clear_sync_ref()
 
+    prune_inactive(hold)
     if hold:
-        # reset 后的改名是删除 + 未跟踪文件；在提交完成后才恢复改名识别。
-        git("add", "-A", "--", "EPUB")
-    left = y_status()
-    if any(rel not in hold for _, rel, _ in left):
-        raise SystemExit("提交后出现未挂起改动，请核对工作区")
-    if left:
-        # 仅剩挂起改动：单列报告，非零退出（轮次保持开放）
         print(
-            f"挂起 {len(left)} 条在途改动（{hold_path()}；原因消除后从清单删行，"
-            "重跑 --finish 即可清零）："
+            f"挂起 {len(hold)} 条在途改动（{hold_path()}；核实后删行并重跑 --finish）："
         )
         for rel, reason in sorted(hold.items()):
             print(f"  {rel}: {reason}")
         raise SystemExit(1)
+    if deferred or pending_rules():
+        left = git(
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--",
+            "rules",
+            "EPUB",
+        )
+        raise SystemExit(
+            "纯上游同步已完成。以下待提交规则与 Y 侧效果请核对后一并提交（body 附旧→新），无需再跑 --finish：\n"
+            + "\n".join(e for e in left.decode().split("\0") if e)
+        )
+    if y_status():
+        raise SystemExit("提交后出现未挂起改动，请核对工作区")
     if commit_rels:
         print(
             f"完成。一笔原子提交 {len(commit_rels)} 个文件"

@@ -28,13 +28,14 @@ RULES_DIR = ROOT / "rules"
 HEADER = "旧\t新\t注释"
 
 
-def load_rule_records() -> list[dict]:
+def load_rule_records(rules_dir: Path | None = None) -> list[dict]:
     """加载 rules/*.tsv 为规则记录（含出处行号）并校验；异常直接报错退出。"""
     ensure_x()  # submodule init + override stub（幂等）
     x_vols = {p.name for p in (ROOT / "index-X" / "EPUB").iterdir() if p.is_dir()}
+    rules_dir = rules_dir if rules_dir is not None else RULES_DIR
     records = []
     errors = []
-    for tsv in sorted(RULES_DIR.glob("*.tsv")):
+    for tsv in sorted(rules_dir.glob("*.tsv")):
         section = "*" if tsv.stem == "_common" else tsv.stem
         if section != "*" and section not in x_vols:
             errors.append(f"{tsv.name}: 文件名与 index-X/EPUB/ 下卷目录不对应")
@@ -87,10 +88,10 @@ def load_rule_records() -> list[dict]:
     return records
 
 
-def load_rules() -> dict[str, list[tuple[str, str]]]:
+def load_rules(rules_dir: Path | None = None) -> dict[str, list[tuple[str, str]]]:
     """把规则记录按段聚合为应用管道。"""
     fixes: dict[str, list[tuple[str, str]]] = {}
-    for r in load_rule_records():
+    for r in load_rule_records(rules_dir):
         fixes.setdefault(r["section"], []).append((r["old"], r["new"]))
     return fixes
 
@@ -102,18 +103,16 @@ def fixed(vol: str, content: str) -> str:
     global fixes
     if fixes is None:
         fixes = load_rules()
-    for old, new in fixes.get(vol, []) + fixes.get("*", []):
+    return apply_rules(vol, content, fixes)
+
+
+def apply_rules(vol: str, content: str, pipeline: dict) -> str:
+    for old, new in pipeline.get(vol, []) + pipeline.get("*", []):
         content = re.sub(old, new, content)
     return content
 
 
-def x2y():
-    # fixed() 的轻量调用方只需 ensure_x stub；干净源门禁仅在直接渲染时加载。
-    from lib_triage import assert_x_clean
-
-    ensure_x()  # submodule init + override stub（幂等）
-    assert_x_clean()  # 直接入口同样只从 HEAD 渲染，且在 staging 前 fail closed
-    x, y = ROOT / "index-X" / "EPUB", ROOT / "EPUB"
+def _render_tree(x: Path, y: Path, apply_rule) -> None:
     staging = Path(tempfile.mkdtemp(prefix=f".{y.name}.", dir=y.parent))
     backup = None
     try:
@@ -125,7 +124,7 @@ def x2y():
                 with open(file, "r", encoding="utf-8") as f:
                     content = f.read()
                 with open(file, "w", encoding="utf-8", newline="") as f:
-                    f.write(fixed(vol.name, content))
+                    f.write(apply_rule(vol.name, content))
         try:
             if y.exists():
                 backup = Path(tempfile.mkdtemp(prefix=f".{y.name}.old.", dir=y.parent))
@@ -142,6 +141,25 @@ def x2y():
         if staging.exists():
             shutil.rmtree(staging)
         raise
+
+
+def x2y():
+    # fixed() 的轻量调用方只需 ensure_x stub；干净源门禁仅在直接渲染时加载。
+    from lib_triage import assert_x_clean
+
+    ensure_x()  # submodule init + override stub（幂等）
+    assert_x_clean()  # 直接入口同样只从 HEAD 渲染，且在 staging 前 fail closed
+    _render_tree(ROOT / "index-X" / "EPUB", ROOT / "EPUB", fixed)
+
+
+def render(rules_dir: Path, dest: Path) -> None:
+    """从已核验的 X 和指定规则生成独立候选，不替换工作区文件。"""
+    pipeline = load_rules(rules_dir)
+    _render_tree(
+        ROOT / "index-X" / "EPUB",
+        dest,
+        lambda vol, text: apply_rules(vol, text, pipeline),
+    )
 
 
 if __name__ == "__main__":

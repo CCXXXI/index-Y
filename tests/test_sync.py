@@ -222,29 +222,22 @@ def test_freshness_matches_x2y_case_sensitive_text_extensions(
     assert lib.freshness_errors(str(root), lambda _vol, _text: "new\n") == []
 
 
-@pytest.mark.parametrize(
-    "rules_pending", [False, True], ids=["no-rules", "dirty-rules"]
-)
+@pytest.mark.parametrize("backup_name", ["rules_backup", "rules_backup.tmp"])
 def test_stranded_rules_backup_blocks_finish_without_data_loss(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rules_pending: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backup_name: str
 ):
     root = tmp_path / "repo"
     rules = root / "rules"
     rules.mkdir(parents=True)
     current = rules / "_common.tsv"
     current.write_text("current rules\n", encoding="utf-8")
-    backup_file = root / ".triage" / "rules_backup" / "new.tsv"
+    backup_file = root / ".triage" / backup_name / "new.tsv"
     backup_file.parent.mkdir(parents=True)
     backup_file.write_text("sole copy of old in-flight rules\n", encoding="utf-8")
     load_lib(root, monkeypatch)
     run_all = load_module("test_sync_backup_guard", SYNC / "run_all.py")
     calls: list[str] = []
 
-    def fake_git_ok(*args: str) -> subprocess.CompletedProcess:
-        stdout = " M rules/_common.tsv\0" if rules_pending else ""
-        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr(run_all, "git_ok", fake_git_ok)
     monkeypatch.setattr(run_all, "run", lambda script, *args: calls.append(script))
     with pytest.raises(SystemExit, match="rules_backup"):
         run_all.finish()
@@ -253,94 +246,6 @@ def test_stranded_rules_backup_blocks_finish_without_data_loss(
     )
     assert current.read_text(encoding="utf-8") == "current rules\n"
     assert calls == []
-
-
-@pytest.mark.parametrize("fail_stage", ["head-render", "commit", "restore"])
-def test_interrupted_delayed_rules_restore_preserves_completed_backup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_stage: str
-):
-    root = tmp_path / "repo"
-    rules = root / "rules"
-    rules.mkdir(parents=True)
-    current = rules / "_common.tsv"
-    original = "sole copy of in-flight rules\n"
-    current.write_text(original, encoding="utf-8")
-    load_lib(root, monkeypatch)
-    run_all = load_module("test_sync_backup_interruption", SYNC / "run_all.py")
-
-    def fake_git_ok(*args: str) -> subprocess.CompletedProcess:
-        stdout = " M rules/_common.tsv\0" if args[0] == "status" else ""
-        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
-
-    render_calls = 0
-
-    def interrupt(script: str, *args: str) -> None:
-        nonlocal render_calls
-        if script == "x2y.py":
-            render_calls += 1
-            if (fail_stage == "head-render" and render_calls == 1) or (
-                render_calls >= 2
-            ):
-                raise SystemExit("fixture render interrupted")
-        elif (
-            script == "triage_text.py"
-            and args == ("--commit",)
-            and fail_stage == "commit"
-        ):
-            raise SystemExit("fixture commit interrupted")
-
-    monkeypatch.setattr(run_all, "git_ok", fake_git_ok)
-    monkeypatch.setattr(run_all, "run", interrupt)
-    with pytest.raises(SystemExit, match="fixture"):
-        run_all.finish()
-
-    backup = root / ".triage" / "rules_backup"
-    assert current.read_text(encoding="utf-8") == original
-    assert (backup / "_common.tsv").read_text(encoding="utf-8") == original
-    assert (backup / ".complete").is_file()
-    assert not (rules / ".complete").exists()
-
-
-def test_interrupted_backup_creation_leaves_guarded_staging_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    root = tmp_path / "repo"
-    rules = root / "rules"
-    rules.mkdir(parents=True)
-    current = rules / "_common.tsv"
-    current.write_text("current in-flight rules\n", encoding="utf-8")
-    load_lib(root, monkeypatch)
-    run_all = load_module("test_sync_backup_creation", SYNC / "run_all.py")
-    monkeypatch.setattr(
-        run_all,
-        "git_ok",
-        lambda *args: subprocess.CompletedProcess(
-            args, 0, stdout=" M rules/_common.tsv\0", stderr=""
-        ),
-    )
-    monkeypatch.setattr(run_all, "run", lambda _script, *args: None)
-
-    def interrupt_copy(_src, dst, *args, **kwargs) -> None:
-        target = Path(dst)
-        target.mkdir(parents=True)
-        (target / "partial.tsv").write_text("partial backup\n", encoding="utf-8")
-        raise OSError("fixture backup copy interrupted")
-
-    monkeypatch.setattr(run_all.shutil, "copytree", interrupt_copy)
-    with pytest.raises(OSError, match="backup copy interrupted"):
-        run_all.finish()
-
-    backup = root / ".triage" / "rules_backup"
-    staging = root / ".triage" / "rules_backup.tmp"
-    assert not backup.exists()
-    assert (staging / "partial.tsv").read_text(encoding="utf-8") == ("partial backup\n")
-    assert not (staging / ".complete").exists()
-    assert current.read_text(encoding="utf-8") == "current in-flight rules\n"
-
-    with pytest.raises(SystemExit, match="rules_backup"):
-        run_all.finish()
-    assert (staging / "partial.tsv").is_file()
-    assert current.read_text(encoding="utf-8") == "current in-flight rules\n"
 
 
 def test_sync_with_stranded_rules_backup_is_rejected(

@@ -66,6 +66,8 @@ def test_triage_export_writes_fixed_json_and_human_txt(
     monkeypatch.setattr(tt, "x_head", lambda: "b" * 40)
     monkeypatch.setattr(tt.sync_round, "save", lambda *args: None)
     monkeypatch.setattr(tt, "y_status", list)
+    monkeypatch.setattr(tt, "rendered_blobs", dict)
+    monkeypatch.setattr(tt, "check_rendered_tree", lambda *args: None)
     monkeypatch.setattr(tt, "git", lambda *args: b"")
     monkeypatch.setattr(tt, "prune_hold", lambda pending: [])
     monkeypatch.setattr(tt, "read_hold", dict)
