@@ -12,6 +12,7 @@ from pathlib import Path
 import jp_align
 import sampling
 
+PLAN_FILES = ("sample_plan.json", "sample_plan_mirror.json")
 VERDICTS = {"ok", "suspect", "unsure", "unlocated"}
 CLASSES = {"form", "semantic", "auto"}
 REQUIRED_FIELDS = ("id", "verdict", "cls", "jp", "reason")
@@ -57,6 +58,24 @@ def material_key(triage: Path) -> str:
     )
 
 
+def read_plan(triage: Path) -> dict:
+    """核对同轮次检查点。主文件丢失时允许 --apply 恢复，不接受相互矛盾的计划。"""
+    path, checkpoint = (triage / name for name in PLAN_FILES)
+    if not checkpoint.is_file():
+        return json.loads(path.read_bytes())
+    saved = json.loads(checkpoint.read_bytes())
+    if not isinstance(saved, dict) or saved.get("material") != material_key(triage):
+        raise VerdictError("抽样计划备份与当前材料不符")
+    doc = saved.get("plan")
+    if not isinstance(doc, dict) or not {"prior", "groups", "flagged"} <= doc.keys():
+        raise VerdictError("抽样计划备份缺少必要字段")
+    if path.exists() and json.loads(path.read_bytes()) != doc:
+        raise VerdictError(
+            "抽样计划与备份不一致，先保全并核对两份计划，再用 --apply 续排"
+        )
+    return doc
+
+
 def norm_jp(s: str) -> str:
     return re.sub(r"\s+", "", s)
 
@@ -79,9 +98,16 @@ def source_texts(lines, aligned: bool) -> list[str]:
 
 
 def validate_evidence(
-    triage: str, blocks: list[dict], verdicts: dict[int, dict]
+    triage: str,
+    blocks: list[dict],
+    verdicts: dict[int, dict],
+    rebuilt: dict[str, dict[str, list[str]]] | None = None,
 ) -> None:
-    """非豁免语义判定必须有真实原文；引文片段可在块的任一涉及卷中命中。"""
+    """非豁免语义判定必须有真实原文；引文片段可在块的任一涉及卷中命中。
+
+    rebuilt 提供按当前权威分页/对齐单元在内存重建的快照行时，不依赖盘上快照，
+    避免快照文件丢失时误判或仅凭旧对齐文本放行。
+    """
     jp_cache: dict[str, list[str]] = {}
     originals: dict[str, str] = {}
     errors: list[str] = []
@@ -90,10 +116,17 @@ def validate_evidence(
         if vol not in jp_cache:
             texts = []
             for suffix in (".txt", ".aligned.txt"):
-                path = os.path.join(triage, "jp_text", f"{vol}{suffix}")
-                if os.path.exists(path):
-                    with open(path, encoding="utf-8") as f:
-                        texts.extend(source_texts(f, suffix == ".aligned.txt"))
+                if rebuilt is None:
+                    path = os.path.join(triage, "jp_text", f"{vol}{suffix}")
+                    lines = (
+                        Path(path).read_text(encoding="utf-8").splitlines()
+                        if os.path.exists(path)
+                        else None
+                    )
+                else:
+                    lines = rebuilt.get(vol, {}).get(suffix)
+                if lines is not None:
+                    texts.extend(source_texts(lines, suffix == ".aligned.txt"))
                 if suffix == ".txt":
                     originals[vol] = "".join(texts)
             jp_cache[vol] = texts
@@ -144,20 +177,61 @@ def validate_evidence(
         raise VerdictError("\n".join(errors))
 
 
+def current_task_owners(triage: Path, version: str) -> dict[int, int]:
+    """各块当前可提交的任务号：同材料派发记录中最近一次包含该块的任务。
+
+    续排与升级补派均使用更大的新任务号；未被重新派发的已完成块仍归原任务。
+    """
+    owners: dict[int, int] = {}
+    ddir = triage / "dispatch"
+    for path in ddir.glob("task_*.json"):
+        match = re.fullmatch(r"task_(\d+)\.json", path.name)
+        if not match:
+            continue
+        number = int(match[1])
+        record = json.loads(path.read_bytes())
+        if (
+            not isinstance(record, dict)
+            or record.get("material") != version
+            or not isinstance(record.get("ids"), list)
+        ):
+            continue
+        for bid in record["ids"]:
+            if (
+                isinstance(bid, int)
+                and not isinstance(bid, bool)
+                and number > owners.get(bid, -1)
+            ):
+                owners[bid] = number
+    return owners
+
+
 def load_verdicts(
-    triage: str, blocks: list[dict], *, reconcile_auto: bool = False
+    triage: str,
+    blocks: list[dict],
+    *,
+    reconcile_auto: bool = False,
+    rebuilt: dict[str, dict[str, list[str]]] | None = None,
 ) -> dict[int, dict]:
-    """读取全部 verdict；任一记录非法则拒绝整批，不返回部分结果。"""
+    """读取全部 verdict；任一记录非法则拒绝整批，不返回部分结果。
+
+    已转派给更新任务的原任务块只保留归属期内结果：旧任务迟到的新答案忽略并提示，
+    不填补缺口、不与当前任务或 manual.jsonl 的合法答复冲突。
+    """
     domain = range(len(blocks))
     verdicts: dict[int, dict] = {}
     errors: list[str] = []
+    stale: list[str] = []
     vdir = os.path.join(triage, "verdicts")
     if not os.path.isdir(vdir):
         return verdicts
     version = material_key(Path(triage))
+    owners = current_task_owners(Path(triage), version)
     for fname in sorted(f for f in os.listdir(vdir) if f.endswith(".jsonl")):
         dispatch = None
-        if re.fullmatch(r"task_\d+\.jsonl", fname):
+        task_match = re.fullmatch(r"task_(\d+)\.jsonl", fname)
+        my_num = int(task_match[1]) if task_match else None
+        if my_num is not None:
             record = Path(triage) / "dispatch" / Path(fname).with_suffix(".json")
             if record.is_file():
                 dispatch = json.loads(record.read_bytes())
@@ -200,6 +274,9 @@ def load_verdicts(
                         f"{where}: id {block_id} 不属于本轮派发或任务版本不符"
                     )
                     continue
+                if my_num is not None and my_num != owners.get(block_id, my_num):
+                    stale.append(f"{where} 的 id {block_id}")
+                    continue
                 if block_id in verdicts:
                     errors.append(f"{where}: 重复 id {block_id}")
                     continue
@@ -227,14 +304,18 @@ def load_verdicts(
                         errors.append(f"{where}: 自动放行必须是无引文的 ok")
                         continue
                     verdicts[block_id] = dict(value, source=fname)
+    if stale:
+        print(
+            f"忽略已转派块在旧任务中的迟到判定 {len(stale)} 条"
+            f"（{'、'.join(stale[:5])}），以当前归属任务或 manual.jsonl 为准"
+        )
     if errors:
         raise VerdictError("\n".join(errors))
-    validate_evidence(triage, blocks, verdicts)
+    validate_evidence(triage, blocks, verdicts, rebuilt=rebuilt)
     auto = {i for i, v in verdicts.items() if v["cls"] == "auto"}
     if auto and not reconcile_auto:
         try:
-            with open(os.path.join(triage, "sample_plan.json"), encoding="utf-8") as f:
-                doc = json.load(f)
+            doc = read_plan(Path(triage))
             _, _, allowed = sampling.decisions(doc, blocks, verdicts)
         except (OSError, KeyError, TypeError, ValueError) as exc:
             raise VerdictError(f"无法核实自动放行：{exc}") from exc

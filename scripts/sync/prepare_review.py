@@ -280,6 +280,19 @@ def locate_block(root: str, xdirs: dict, aligned: dict, b: dict) -> list[dict] |
     return locs
 
 
+def aligned_lines(directory: str) -> list[str]:
+    lines = []
+    for path in sorted(Path(directory).glob("*.xhtml")):
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if text := jp_align.strip_line(line):
+                lines.append(f"〔{path.stem} L{n:04d}〕{text}")
+    return lines
+
+
+def page_lines(pages) -> list[str]:
+    return [f"〔{pg.stem}〕{page_text(pg)}" for pg in pages]
+
+
 def build_aligned_text(root: str, vols: list[str], aligned: dict) -> dict[str, str]:
     """为 aligned 卷导出 jp_text/<卷>.aligned.txt（〔单元 L行号〕前缀剥标签文本）。"""
     out_dir = os.path.join(root, ".triage", "jp_text")
@@ -291,16 +304,7 @@ def build_aligned_text(root: str, vols: list[str], aligned: dict) -> dict[str, s
             if os.path.exists(stale):
                 os.remove(stale)
             continue
-        lines = []
-        for f in sorted(os.listdir(aligned[vol])):
-            if not f.endswith(".xhtml"):
-                continue
-            unit = os.path.splitext(f)[0]
-            with open(os.path.join(aligned[vol], f), encoding="utf-8") as fh:
-                for n, ln in enumerate(fh.read().splitlines(), 1):
-                    t = jp_align.strip_line(ln)
-                    if t:
-                        lines.append(f"〔{unit} L{n:04d}〕{t}")
+        lines = aligned_lines(aligned[vol])
         paths[vol] = os.path.join(out_dir, f"{vol}.aligned.txt")
         with open(paths[vol], "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -363,7 +367,7 @@ def build_jp_text(root: str, vols: list[str]) -> tuple[dict[str, str], list[str]
             missing.append(vol)
             remove_jp_artifacts(out_dir, vol)
             continue
-        lines = [f"〔{pg.stem}〕{page_text(pg)}" for pg in available[vol]]
+        lines = page_lines(available[vol])
         paths[vol] = os.path.join(out_dir, f"{vol}.txt")
         with open(paths[vol], "w", encoding="utf-8") as f:
             f.write("\n".join(lines))
@@ -407,6 +411,28 @@ def source_versions(root: str, vols: list[str]) -> dict:
         }
         for v in vols
     }
+
+
+def preview_snapshots(root: str, blocks: list[dict]) -> dict[str, dict[str, list[str]]]:
+    """在内存按当前权威分页与对齐单元生成快照文本，不写盘。
+
+    供快照文件丢失时的 --pending 预校验；分页原文始终是 originals 基准，
+    不会退化为只凭旧对齐缓存放行。
+    """
+    jp_root = (Path(root) / JP_REPO).resolve()
+    pages = jp_align.original_pages(jp_root) if jp_root.is_dir() else {}
+    aligned = aligned_vols(root)
+    vols = sorted({vol_code(f) for b in blocks for f in b["files"]})
+    preview: dict[str, dict[str, list[str]]] = {}
+    for vol in vols:
+        lines = page_lines(pages.get(vol, []))
+        preview[vol] = {
+            ".txt": lines,
+            ".aligned.txt": aligned_lines(aligned[vol])
+            if lines and vol in aligned
+            else [],
+        }
+    return preview
 
 
 def check_sources(root: str, blocks: list[dict]) -> None:
@@ -673,8 +699,10 @@ def next_task_number(triage: Path) -> int:
 
 
 def clear_task_outputs(triage: str) -> None:
-    for name in ("sample_plan.json", "sample_plan.json.tmp"):
-        (Path(triage) / name).unlink(missing_ok=True)
+    for name in verdict_io.PLAN_FILES:
+        path = Path(triage) / name
+        path.unlink(missing_ok=True)
+        path.with_suffix(".json.tmp").unlink(missing_ok=True)
     for name in ("review_chunks", "review_prompts", "verdicts", "dispatch"):
         directory = os.path.join(triage, name)
         os.makedirs(directory, exist_ok=True)
@@ -712,14 +740,18 @@ def main() -> int:
     if args.pending:
         try:
             previous = current_blocks(triage, blocks)
-            verdict_io.load_verdicts(triage, previous)
+            verdict_io.load_verdicts(
+                triage,
+                previous,
+                rebuilt=preview_snapshots(root, previous),
+            )
         except (ValueError, OSError) as exc:
             print(f"续审校验失败：{exc}")
             return 1
     elif any(path.read_bytes().strip() for path in Path(verdict_dir).glob("*.jsonl")):
         print("verdicts/ 已有审查产出，拒绝重建；同一材料重切未审块用 --pending")
         return 1
-    if blocks and (Path(triage) / "sample_plan.json").exists():
+    if blocks and any((Path(triage) / name).exists() for name in verdict_io.PLAN_FILES):
         print("抽样在途，请沿原计划执行 sample_review.py --apply")
         return 1
     if not blocks:

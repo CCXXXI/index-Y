@@ -233,3 +233,222 @@ def test_only_width_compatibility_is_automatic(review):
         "".join(json.dumps(dict(row, id=i)) + "\n" for i in range(3)), encoding="utf-8"
     )
     assert av.main() == 1
+
+
+def triage_files(triage):
+    return {
+        str(p.relative_to(triage)): p.read_bytes()
+        for p in triage.rglob("*")
+        if p.is_file()
+    }
+
+
+def run_argv(fn, *argv):
+    old = sys.argv
+    sys.argv = [old[0], *argv]
+    try:
+        return fn()
+    finally:
+        sys.argv = old
+
+
+@pytest.mark.parametrize("late_first", [True, False])
+@pytest.mark.parametrize("completion", ["task", "manual"])
+def test_pending_reassignment_ignores_old_task_late_results(
+    review, monkeypatch, late_first, completion
+):
+    sr, av, triage, _, unit, prepare = review
+    prepare(14)
+    key0 = json.loads((triage / "review_chunks/task_00.json").read_bytes())["task_key"]
+    (triage / "verdicts/task_00.jsonl").write_text(
+        answer(triage, 0, 0), encoding="utf-8"
+    )
+    unit.write_text("<p>对应原文</p>\n<p>新增对齐上下文</p>\n", encoding="utf-8")
+    assert run_argv(sr.pr.main, "--pending") == 0
+    task1 = json.loads((triage / "review_chunks/task_01.json").read_bytes())
+    assert {b["id"] for b in task1["blocks"]} == set(range(1, 14))
+    assert task1["task_key"] != key0
+
+    def deliver_late():
+        with (triage / "verdicts/task_00.jsonl").open("a", encoding="utf-8") as f:
+            for i in range(1, 14):
+                f.write(answer(triage, 0, i, key=key0))
+
+    if late_first:
+        deliver_late()
+        assert run_argv(av.main) == 1
+        blocks = sr.pr.current_blocks(str(triage))
+        assert set(sr.pr.verdict_io.load_verdicts(str(triage), blocks)) == {0}
+
+    if completion == "task":
+        with (triage / "verdicts/task_01.jsonl").open("w", encoding="utf-8") as f:
+            for i in range(1, 14):
+                f.write(
+                    answer(
+                        triage,
+                        1,
+                        i,
+                        kind="suspect" if i == 13 else "ok",
+                    )
+                )
+    else:
+        rows = [
+            {
+                "id": i,
+                "verdict": "suspect" if i == 13 else "ok",
+                "cls": "form",
+                "jp": "",
+                "reason": "手工补审",
+            }
+            for i in range(1, 14)
+        ]
+        (triage / "verdicts/manual.jsonl").write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding="utf-8",
+        )
+    if not late_first:
+        deliver_late()
+    assert av.main() == 0
+    suspect = json.loads((triage / "verdict_suspect.json").read_bytes())
+    assert [item["id"] for item in suspect] == [13]
+
+
+def test_sampling_reassignment_late_old_results_cannot_fill_new_tasks(
+    review, monkeypatch
+):
+    sr, av, triage, _, unit, prepare = review
+    prepare(14)
+    assert sr.plan() == 0
+    chunk0 = json.loads((triage / "review_chunks/task_00.json").read_bytes())
+    key0 = chunk0["task_key"]
+    sampled = [b["id"] for b in chunk0["blocks"]]
+    assert len(sampled) == 4
+    (triage / "verdicts/task_00.jsonl").write_text(
+        answer(triage, 0, sampled[0]), encoding="utf-8"
+    )
+    unit.write_text("<p>对应原文</p>\n<p>换源后的对齐上下文</p>\n", encoding="utf-8")
+    assert sr.apply() == 0
+
+    later_tasks = [
+        json.loads(p.read_bytes())
+        for p in sorted((triage / "review_chunks").glob("task_*.json"))
+        if p.name != "task_00.json"
+    ]
+    moved = [
+        i
+        for t in later_tasks
+        for b in t["blocks"]
+        for i in [b["id"]]
+        if i in sampled[1:]
+    ]
+    assert set(moved) == set(sampled[1:])
+
+    with (triage / "verdicts/task_00.jsonl").open("a", encoding="utf-8") as f:
+        for i in moved:
+            f.write(answer(triage, 0, i, key=key0))
+
+    assert sr.apply() == 0
+    current = sr.pr.current_blocks(str(triage))
+    got = sr.pr.verdict_io.load_verdicts(str(triage), current)
+    assert got[sampled[0]]["source"] == "task_00.jsonl"
+    assert not (set(moved) & set(got))
+    assert av.main() == 1
+
+    for p in sorted((triage / "review_chunks").glob("task_*.json")):
+        if p.name == "task_00.json":
+            continue
+        task = json.loads(p.read_bytes())
+        n = int(p.stem.split("_")[1])
+        out = triage / f"verdicts/task_{n:02d}.jsonl"
+        lines = [
+            answer(triage, n, b["id"], key=task["task_key"])
+            for b in task["blocks"]
+            if b["id"] not in got
+        ]
+        if lines:
+            out.write_text("".join(lines), encoding="utf-8")
+    assert sr.apply() == 0
+    assert av.main() == 0
+
+
+@pytest.mark.parametrize("missing", ["txt", "aligned", "both"])
+def test_pending_rebuilds_missing_snapshots_from_authoritative_pages(
+    review, monkeypatch, missing
+):
+    sr, av, triage, _, _, prepare = review
+    prepare(14)
+    (triage / "verdicts/task_00.jsonl").write_text(
+        answer(triage, 0, 0), encoding="utf-8"
+    )
+    txt_path = triage / "jp_text/S1_01.txt"
+    aligned_path = triage / "jp_text/S1_01.aligned.txt"
+    orig_txt, orig_aligned = txt_path.read_bytes(), aligned_path.read_bytes()
+
+    if missing in ("txt", "both"):
+        txt_path.unlink()
+    if missing in ("aligned", "both"):
+        aligned_path.unlink()
+    assert run_argv(av.main) == 1
+
+    for _ in range(2):
+        assert run_argv(sr.pr.main, "--pending") == 0
+        assert txt_path.read_bytes() == orig_txt
+        assert aligned_path.read_bytes() == orig_aligned
+
+    rows = [
+        {"id": i, "verdict": "ok", "cls": "form", "jp": "", "reason": "补审"}
+        for i in range(1, 14)
+    ]
+    (triage / "verdicts/manual.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8"
+    )
+    assert av.main() == 0
+
+
+def test_pending_missing_snapshot_still_rejects_changed_original_without_writes(
+    review, monkeypatch
+):
+    sr, av, triage, page, _, prepare = review
+    prepare()
+    (triage / "verdicts/task_00.jsonl").write_text(answer(triage), encoding="utf-8")
+    (triage / "jp_text/S1_01.txt").unlink()
+    page.write_text("<p>已经彻底替换的新原文内容</p>\n", encoding="utf-8")
+    before = triage_files(triage)
+    for _ in range(2):
+        assert run_argv(sr.pr.main, "--pending") == 1
+        assert run_argv(av.main) == 1
+        assert triage_files(triage) == before
+
+
+def test_reassignment_with_invalidated_quote_recovers_after_fresh_review(
+    review, monkeypatch
+):
+    sr, av, triage, page, unit, prepare = review
+    prepare(2)
+    (triage / "verdicts/task_00.jsonl").write_text(
+        answer(triage, 0, 0) + answer(triage, 0, 1), encoding="utf-8"
+    )
+    page.write_text("<p>完全不同的替换文本</p>\n", encoding="utf-8")
+    unit.write_text("<p>完全不同的替换文本</p>\n", encoding="utf-8")
+    before = triage_files(triage)
+    assert run_argv(sr.pr.main, "--pending") == 1
+    assert triage_files(triage) == before
+    assert run_argv(av.main) == 1
+
+    page.write_text("<p>新原文含对应原文片段</p>\n", encoding="utf-8")
+    unit.write_text("<p>新原文含对应原文片段</p>\n", encoding="utf-8")
+    assert run_argv(sr.pr.main, "--pending") == 0
+    assert run_argv(av.main) == 0
+
+
+def test_lost_plan_cannot_be_reset_by_full_review(review):
+    sr, _, triage, _, _, prepare = review
+    prepare(14)
+    assert sr.plan() == 0
+    path = triage / "sample_plan.json"
+    plan = path.read_bytes()
+    path.unlink()
+    assert sr.pr.main() == 1
+    assert run_argv(sr.pr.main, "--pending") == 1
+    assert sr.apply() == 0
+    assert path.read_bytes() == plan

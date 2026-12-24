@@ -31,10 +31,10 @@ from sync_round import review_root as repo_root
 
 
 def save_plan(triage: Path, doc: dict) -> None:
-    path = triage / "sample_plan.json"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    """先记录同材料检查点，避免升级后因主文件丢失退回首次抽样。"""
+    path, checkpoint = (triage / name for name in verdict_io.PLAN_FILES)
+    pr.save_json(checkpoint, {"material": verdict_io.material_key(triage), "plan": doc})
+    pr.save_json(path, doc)
 
 
 def task_files(triage: Path, n: int) -> tuple[Path, Path, Path]:
@@ -101,7 +101,10 @@ def plan() -> int:
     triage = Path(root) / ".triage"
     try:
         blocks = pr.current_blocks(str(triage))
-        if (triage / "sample_plan.json").exists():
+        path, checkpoint = (triage / name for name in verdict_io.PLAN_FILES)
+        if path.exists() or checkpoint.exists():
+            if not path.exists():
+                pr.save_json(path, verdict_io.read_plan(triage))
             raise ValueError("已有抽样计划，请沿原计划执行 --apply")
         if not blocks:
             print("审查材料 0 块，无需抽样")
@@ -161,7 +164,7 @@ def apply() -> int:
         if not blocks:
             print("审查材料 0 块，无需 apply")
             return 0
-        doc = json.loads((triage / "sample_plan.json").read_text(encoding="utf-8"))
+        doc = verdict_io.read_plan(triage)
         sources = pr.bind_sources(root, blocks)
         verdicts = verdict_io.load_verdicts(str(triage), blocks, reconcile_auto=True)
         missing, escalation, allowed = sampling.decisions(doc, blocks, verdicts)
@@ -173,7 +176,7 @@ def apply() -> int:
         print(f"撤销抽样自动放行：{len(revoked)} 块")
     if escalation:
         doc["upgraded"] = sorted(set(doc.get("upgraded", [])) | escalation)
-        save_plan(triage, doc)
+    save_plan(triage, doc)
     save_auto(triage, allowed)
     print(f"抽样放行 {len(allowed)} 块")
     if missing:

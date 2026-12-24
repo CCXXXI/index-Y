@@ -52,6 +52,7 @@ def main() -> int:
     print(f"块总数 {len(want)}，已收 verdict {len(verdicts)}，缺 {len(missing)}")
     if missing:
         print("缺 id:", missing[:50])
+        print("续排/补派仅由当前归属任务提交；手工补审可写入 verdicts/manual.jsonl")
         return 1
 
     cited = sum(bool(v["jp"].strip()) for v in verdicts.values())

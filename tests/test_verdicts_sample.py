@@ -1069,3 +1069,124 @@ def test_sample_apply_completed_escalation_does_not_spin(
     assert "抽样审查闭环" in stdout.getvalue()
     assert "升级子波" not in stdout.getvalue()
     assert task_snapshot(root) == before
+
+
+def test_lost_sample_plan_after_upgrade_never_resamples_or_autoreleases(
+    tmp_path, monkeypatch
+):
+    blocks = [block(i) for i in range(14)]
+    sr, root = sample_root(tmp_path, monkeypatch, blocks, [])
+    triage = root / ".triage"
+    av = load_review_module("aggregate_verdicts", monkeypatch)
+    monkeypatch.setattr(av, "repo_root", lambda: str(root))
+    monkeypatch.setattr(sys, "argv", ["aggregate_verdicts"])
+
+    assert sr.plan() == 0
+    original = json.loads((triage / "sample_plan.json").read_text(encoding="utf-8"))
+    sampled = original["groups"][0]["sampled"]
+    assert len(sampled) == 4 and len(original["groups"][0]["deferred"]) == 10
+
+    sample_rows = [
+        verdict(i, verdict="suspect" if i == sampled[0] else "ok") for i in sampled
+    ]
+    write_json_lines(triage / "verdicts/manual.jsonl", sample_rows)
+    assert sr.apply() == 0
+    escalated = sorted(
+        json.loads((triage / "sample_plan.json").read_bytes())["upgraded"]
+    )
+    assert len(escalated) == 10
+    before_chunks = task_snapshot(root)
+    round_bytes = (
+        (triage / "sync_round.json").read_bytes()
+        if (triage / "sync_round.json").exists()
+        else None
+    )
+
+    for entry in ("plan", "apply"):
+        moved = root / f"saved_plan_{entry}.json"
+        (triage / "sample_plan.json").replace(moved)
+        rows_now = [verdict(i) for i in sampled]
+        write_json_lines(triage / "verdicts/manual.jsonl", rows_now)
+        if entry == "plan":
+            assert sr.plan() != 0
+            assert task_snapshot(root) == before_chunks
+        assert sr.apply() == 0
+        assert (triage / "sample_plan.json").is_file()
+        current_doc = json.loads((triage / "sample_plan.json").read_bytes())
+        assert current_doc["groups"] == original["groups"]
+        assert current_doc["prior"] == original["prior"]
+        assert current_doc["upgraded"] == escalated
+        auto_file = triage / "verdicts/auto_sample.jsonl"
+        assert not auto_file.exists() or not [
+            line
+            for line in auto_file.read_text(encoding="utf-8").splitlines()
+            if json.loads(line)["id"] in escalated
+        ]
+        assert av.main() == 1
+        assert (triage / "sample_plan.json").is_file()
+        if round_bytes is not None:
+            assert (triage / "sync_round.json").read_bytes() == round_bytes
+        moved.unlink(missing_ok=True)
+
+    write_json_lines(
+        triage / "verdicts/manual.jsonl",
+        [verdict(i) for i in range(14)],
+    )
+    assert sr.apply() == 0
+    assert av.main() == 0
+
+
+def test_lost_sample_plan_before_samples_complete_recovers_original_groups(
+    tmp_path, monkeypatch
+):
+    blocks = [block(i) for i in range(14)]
+    sr, root = sample_root(tmp_path, monkeypatch, blocks, [])
+    triage = root / ".triage"
+    assert sr.plan() == 0
+    original = json.loads((triage / "sample_plan.json").read_text(encoding="utf-8"))
+    sampled = original["groups"][0]["sampled"]
+    before_chunks = task_snapshot(root)
+    (triage / "sample_plan.json").unlink()
+
+    write_json_lines(
+        triage / "verdicts/manual.jsonl", [verdict(i) for i in sampled[:2]]
+    )
+    assert sr.plan() != 0
+    assert task_snapshot(root) == before_chunks
+    restored = json.loads((triage / "sample_plan.json").read_text(encoding="utf-8"))
+    assert restored["groups"] == original["groups"]
+    assert restored["prior"] == original["prior"]
+
+    assert sr.apply() == 0
+    assert not (triage / "verdicts/auto_sample.jsonl").exists()
+
+
+def write_json_lines(path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+        encoding="utf-8",
+    )
+
+
+def test_sample_state_marker_rotates_with_round(tmp_path, monkeypatch):
+    sr = load_review_module("sample_review", monkeypatch)
+    tt = load_review_module("triage_text", monkeypatch)
+    triage = tmp_path / ".triage"
+    triage.mkdir()
+    write_json(triage / "review_changes.json", [])
+    write_json(triage / "sync_round.json", {"base": "a", "head": "b"})
+    round_before = (triage / "sync_round.json").read_bytes()
+    sr.save_plan(triage, {"prior": [], "groups": [], "flagged": {}, "tasks": []})
+
+    mirror = triage / "sample_plan_mirror.json"
+    assert mirror.is_file()
+    assert not (triage / "sample_review").exists()
+
+    monkeypatch.setattr(tt, "STATE_DIR", str(triage))
+    tt.clean_scratch()
+    assert not mirror.exists()
+    assert not (triage / "sample_plan.json").exists()
+    assert (triage / "prev/sample_plan_mirror.json").is_file()
+    assert (triage / "prev/sample_plan.json").is_file()
+    assert (triage / "sync_round.json").read_bytes() == round_before
