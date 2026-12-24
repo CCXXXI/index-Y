@@ -32,7 +32,7 @@ def commit(root: Path) -> str:
     return git(root, "rev-parse", "HEAD").decode().strip()
 
 
-def run(root: Path, script: str, *args: str):
+def run(root: Path, script: str, *args: str, local: bool = False):
     return subprocess.run(
         [sys.executable, str(root / "scripts/sync" / script), *args],
         cwd=root,
@@ -42,7 +42,7 @@ def run(root: Path, script: str, *args: str):
         check=False,
         env={
             **os.environ,
-            "GIT_ALLOW_PROTOCOL": "",
+            "GIT_ALLOW_PROTOCOL": "file" if local else "",
             "PYTHONUTF8": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         },
@@ -73,8 +73,49 @@ def repo(tmp_path: Path):
     return root
 
 
+CHAPTER = "EPUB/【S1_01】测试/OEBPS/Text/S1_01-02_Chapter1.xhtml"
+
+
+@pytest.fixture
+def aligned_repo(repo):
+    x = repo / "index-X"
+    (repo / "scripts/jp_align.py").write_bytes(
+        (SYNC.parent / "jp_align.py").read_bytes()
+    )
+    (x / "tools").mkdir()
+    (x / "tools/alignment_rules.py").write_text(
+        "TEXTUAL_IMAGE_HEADERS=set()\nPAIR_RULES={}\n", encoding="utf-8"
+    )
+    for where in (x, repo):
+        chapter = where / CHAPTER
+        chapter.parent.mkdir(parents=True)
+        chapter.write_text("<p>旧词</p>\n", encoding="utf-8", newline="\n")
+        commit(where)
+    jp = repo.parent / "index-jp"
+    page = jp / "【S1_01】测试/text/page.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("原文", encoding="utf-8")
+    cache = jp / ".cache/bw_aligned/S1_01"
+    cache.mkdir(parents=True)
+    (cache / "S1_01-02.xhtml").write_text("原文\n", encoding="utf-8")
+    (cache.parent / "manifest.json").write_text(
+        '{"S1_01":{"status":"pass","units":1}}', encoding="utf-8"
+    )
+    return repo
+
+
+def advance(repo, text="新词"):
+    x = repo / "index-X"
+    (x / CHAPTER).write_text(f"<p>{text}</p>\n", encoding="utf-8", newline="\n")
+    target = commit(x)
+    git(x, "update-ref", "refs/remotes/origin/master", target)
+    assert run(repo, "x2y.py").returncode == 0
+    return target
+
+
 @pytest.mark.parametrize("rename", [False, True])
-def test_hold_survives_unstaging_and_retry(repo: Path, rename: bool):
+def test_hold_survives_unstaging_and_retry(aligned_repo: Path, rename: bool):
+    repo = aligned_repo
     x = repo / "index-X"
     rel = "新 卷/新章.xhtml"
     new = x / "EPUB" / rel
@@ -90,9 +131,6 @@ def test_hold_survives_unstaging_and_retry(repo: Path, rename: bool):
     hold = repo / ".triage/hold.txt"
     hold.write_text(rel + "\t待查\n", encoding="utf-8")
     materials = repo / ".triage/review_changes.json"
-    materials.write_text(
-        json.dumps([{"id": 0, "annotations": ["保留"]}]), encoding="utf-8"
-    )
     before = materials.read_bytes()
     for attempt in range(2):
         result = run(repo, "triage_text.py", "--commit")
@@ -110,38 +148,36 @@ def test_hold_survives_unstaging_and_retry(repo: Path, rename: bool):
     assert not git(repo, "status", "--porcelain")
 
 
-def test_offline_finish_requires_alignment_and_preserves_annotated_material(repo):
-    x = repo / "index-X"
-    (repo / "scripts/jp_align.py").write_bytes(
-        (SYNC.parent / "jp_align.py").read_bytes()
-    )
-    (x / "tools").mkdir()
-    (x / "tools/alignment_rules.py").write_text(
-        "TEXTUAL_IMAGE_HEADERS=set()\nPAIR_RULES={}\n", encoding="utf-8"
-    )
-    rel = "【S1_01】测试/OEBPS/Text/S1_01-02_Chapter1.xhtml"
-    for where in (x, repo):
-        chapter = where / "EPUB" / rel
-        chapter.parent.mkdir(parents=True)
-        chapter.write_text("<p>旧词</p>\n", encoding="utf-8")
-        commit(where)
-    pin = git(repo, "rev-parse", "HEAD:index-X")
-    (x / "EPUB" / rel).write_text("<p>新词</p>\n", encoding="utf-8")
-    current = commit(x)
-    git(x, "update-ref", "refs/remotes/origin/master", current)
-    assert run(repo, "x2y.py").returncode == 0
-    assert run(repo, "run_all.py", "--finish").returncode != 0
-    assert git(repo, "rev-parse", "HEAD:index-X") == pin
-    jp = repo.parent / "index-jp"
-    page = jp / "【S1_01】测试/text/page.html"
-    page.parent.mkdir(parents=True)
-    page.write_text("原文", encoding="utf-8")
-    cache = jp / ".cache/bw_aligned/S1_01"
-    cache.mkdir(parents=True)
-    (cache / "S1_01-02.xhtml").write_text("原文\n", encoding="utf-8")
-    (cache.parent / "manifest.json").write_text(
-        '{"S1_01":{"status":"pass","units":1}}', encoding="utf-8"
-    )
+@pytest.mark.parametrize("failure", ["dirty-x", "jp", "jp-with-rules"])
+def test_finish_checks_actual_source_and_alignment(aligned_repo, failure):
+    repo = aligned_repo
+    before = git(repo, "rev-parse", "HEAD")
+    advance(repo)
+    assert run(repo, "run_all.py").returncode == 0
+    rules = repo / "rules/_common.tsv"
+    if failure == "jp-with-rules":
+        rules.write_text("旧\t新\t注释\n新词\t修订\t\n", encoding="utf-8")
+        assert run(repo, "x2y.py").returncode == 0
+    if failure == "dirty-x":
+        for where in (repo, repo / "index-X"):
+            (where / CHAPTER).write_bytes(b"dirty")
+    else:
+        (repo.parent / "index-jp/.cache/bw_aligned/manifest.json").unlink()
+    pending = rules.read_bytes(), (repo / CHAPTER).read_bytes()
+    result = run(repo, "run_all.py", "--finish")
+    assert (
+        result.returncode
+        and ("index-X/EPUB" if failure == "dirty-x" else "JP")
+        in result.stdout + result.stderr
+    ), result
+    assert git(repo, "rev-parse", "HEAD") == before
+    assert pending == (rules.read_bytes(), (repo / CHAPTER).read_bytes())
+
+
+def test_offline_finish_preserves_annotated_material(aligned_repo):
+    repo = aligned_repo
+    rel = CHAPTER.removeprefix("EPUB/")
+    current = advance(repo)
     for script in ("run_all.py", "prepare_review.py"):
         result = run(repo, script)
         assert result.returncode == 0, result
@@ -174,6 +210,159 @@ def test_offline_finish_requires_alignment_and_preserves_annotated_material(repo
     assert not git(repo, "status", "--porcelain")
     assert run(repo, "aggregate_verdicts.py").returncode == 0
     assert changes.read_bytes() == before
+
+
+def test_sync_rejects_reverse_before_checkout_and_accepts_annotated_tag(aligned_repo):
+    repo = aligned_repo
+    x = repo / "index-X"
+    start = git(x, "rev-parse", "HEAD").decode().strip()
+    target = advance(repo)
+    git(x, "tag", "-a", "2026.12.10", "-m", "fixture")
+    git(x, "checkout", "--detach", start)
+    assert run(repo, "x2y.py").returncode == 0
+    remote = repo.parent / "origin.git"
+    git(repo, "init", "--bare", "-q", str(remote))
+    git(
+        remote,
+        "fetch",
+        str(x),
+        f"{target}:refs/heads/master",
+        "refs/tags/2026.12.10:refs/tags/2026.12.10",
+    )
+    git(x, "remote", "add", "origin", str(remote))
+    for ref in ("HEAD~1", "HEAD^{tree}"):
+        result = run(repo, "run_all.py", "--sync", ref, local=True)
+        assert result.returncode != 0
+        assert git(x, "rev-parse", "HEAD").decode().strip() == start
+        assert not git(repo, "status", "--porcelain")
+        assert not (repo / ".triage/review_changes.json").exists()
+    result = run(repo, "run_all.py", "--sync", "2026.12.10", local=True)
+    assert result.returncode == 0, result
+    assert run(repo, "run_all.py", "--finish").returncode == 0
+    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
+    git(x, "checkout", "--detach", start)
+    assert run(repo, "x2y.py").returncode == 0
+    assert run(repo, "triage_text.py").returncode == 0
+    assert run(repo, "upstream_context.py", "--context-base", start).returncode != 0
+    assert run(repo, "run_all.py", "--finish").returncode != 0
+    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
+
+
+def test_finish_and_aggregate_reject_changed_source(aligned_repo):
+    repo = aligned_repo
+    start = git(repo, "rev-parse", "HEAD")
+    advance(repo)
+    for cmd in ("run_all.py", "prepare_review.py"):
+        assert run(repo, cmd).returncode == 0
+    row = {
+        "id": 0,
+        "verdict": "ok",
+        "cls": "semantic",
+        "jp": "原文",
+        "reason": "已核实",
+    }
+    (repo / ".triage/verdicts/task_00.jsonl").write_text(
+        json.dumps(row) + "\n", encoding="utf-8"
+    )
+    assert run(repo, "aggregate_verdicts.py").returncode == 0
+    advance(repo, "换源")
+    for script, args in [
+        ("aggregate_verdicts.py", ()),
+        ("prepare_review.py", ("--pending",)),
+        ("run_all.py", ("--finish",)),
+        ("triage_text.py", ("--commit",)),
+    ]:
+        result = run(repo, script, *args)
+        assert result.returncode != 0 and "轮次" in result.stderr + result.stdout, (
+            result
+        )
+        assert git(repo, "rev-parse", "HEAD") == start
+
+
+def test_rewrite_requires_verified_context_before_finish(aligned_repo):
+    repo = aligned_repo
+    x = repo / "index-X"
+    git(x, "checkout", "--orphan", "replacement")
+    (x / "docs").mkdir()
+    doc = x / "docs/translation-spec.md"
+    doc.write_text("说明", encoding="utf-8")
+    equivalent = commit(x)
+    doc.write_text("规范", encoding="utf-8")
+    policy = commit(x)
+    target = advance(repo)
+    assert run(repo, "run_all.py").returncode != 0
+    assert run(repo, "run_all.py", "--finish").returncode != 0
+    assert (
+        run(repo, "upstream_context.py", "--context-base", equivalent).returncode == 0
+    )
+    context = (repo / ".triage/upstream_context.txt").read_text(encoding="utf-8")
+    assert "docs/translation-spec.md" in context and policy[:8] in context
+    assert run(repo, "run_all.py", "--finish").returncode == 0
+    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
+
+
+@pytest.mark.parametrize("kind", ["modify", "add-delete", "rename"])
+def test_finish_preserves_distinct_staged_rules(aligned_repo, kind):
+    repo = aligned_repo
+    advance(repo)
+    assert run(repo, "run_all.py").returncode == 0
+    common = repo / "rules/_common.tsv"
+    other = repo / "rules/旧卷.tsv"
+    target = common if kind == "modify" else other
+    if kind == "rename":
+        common.rename(other)
+    target.write_text("旧\t新\t注释\n临时\t独有\t\n", encoding="utf-8")
+    git(repo, "add", "-A", "rules")
+    if kind == "add-delete":
+        target.unlink()
+    else:
+        target.write_text("旧\t新\t注释\n", encoding="utf-8")
+    before = git(repo, "write-tree"), git(repo, "rev-parse", "HEAD")
+    result = run(repo, "run_all.py", "--finish")
+    assert result.returncode != 0 and "暂存" in result.stderr + result.stdout, result
+    assert before == (git(repo, "write-tree"), git(repo, "rev-parse", "HEAD"))
+    assert not (repo / ".triage/rules_backup").exists()
+
+
+def test_ignored_file_cannot_be_omitted_from_sync(aligned_repo):
+    repo = aligned_repo
+    x = repo / "index-X"
+    new = "EPUB/旧卷/图.jpg"
+    (x / new).write_bytes(b"image")
+    (repo / ".git/info").mkdir(exist_ok=True)
+    (repo / ".git/info/exclude").write_text("*.jpg\n", encoding="utf-8")
+    before = git(repo, "rev-parse", "HEAD")
+    advance(repo)
+    result = run(repo, "run_all.py")
+    if not result.returncode:
+        result = run(repo, "run_all.py", "--finish")
+    assert result.returncode and "图.jpg" in result.stderr + result.stdout, result
+    assert git(repo, "rev-parse", "HEAD") == before
+    (repo / ".git/info/exclude").write_text("", encoding="utf-8")
+    assert run(repo, "run_all.py").returncode == 0
+    assert run(repo, "run_all.py", "--finish").returncode == 0
+    assert git(repo, "show", "HEAD:" + new) == b"image"
+    assert run(repo, "check_y_freshness.py", "--committed").returncode == 0
+    git(repo, "rm", "--cached", new)
+    git(repo, "commit", "-qm", "omit")
+    assert run(repo, "check_y_freshness.py").returncode == 0
+    result = run(repo, "check_y_freshness.py", "--committed")
+    assert result.returncode and "图.jpg" in result.stderr, result
+
+
+def test_direct_commit_requires_rendered_tree_and_alignment(aligned_repo):
+    repo = aligned_repo
+    before = git(repo, "rev-parse", "HEAD")
+    advance(repo)
+    assert run(repo, "run_all.py").returncode == 0
+    (repo / CHAPTER).write_text("手改", encoding="utf-8")
+    result = run(repo, "triage_text.py", "--commit")
+    assert result.returncode and "滞后" in result.stdout + result.stderr, result
+    assert run(repo, "x2y.py").returncode == 0
+    (repo.parent / "index-jp/.cache/bw_aligned/manifest.json").unlink()
+    result = run(repo, "triage_text.py", "--commit")
+    assert result.returncode and "JP" in result.stdout + result.stderr, result
+    assert git(repo, "rev-parse", "HEAD") == before
 
 
 def test_archive_restores_orphaned_pins_and_extends_without_source_history(repo):

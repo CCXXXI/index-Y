@@ -61,13 +61,17 @@ def git(*args: str, input_bytes: bytes | None = None) -> bytes:
     return r.stdout
 
 
-def head_sha_map() -> dict[str, str]:
-    out = git("ls-tree", "-r", "-z", "HEAD").decode("utf-8")
+def tree_sha_map(tree: str) -> dict[str, str]:
+    out = git("ls-tree", "-r", "-z", tree, "--", "EPUB", "index-X").decode("utf-8")
     m = {}
     for ent in out.split("\0"):
         if not ent:
             continue
         meta, path = ent.split("\t", 1)
+        if meta.split()[0] not in (
+            {"160000"} if path == "index-X" else {"100644", "100755"}
+        ):
+            raise RuntimeError(f"非法树条目：{path}")
         m[path] = meta.split()[2]
     return m
 
@@ -274,6 +278,47 @@ def freshness_errors(
             if expect_bytes != actual_bytes:
                 errors.append((rel, "二进制内容不一致"))
     return errors
+
+
+def rendered_blobs() -> dict[str, str]:
+    """暂存前冻结完整渲染结果；忽略规则和 clean filter 不能改变交付内容。"""
+    paths = sorted("EPUB/" + p for p in _tree_files(os.path.join(repo_root(), "EPUB")))
+    if not paths or any("\n" in p or "\r" in p for p in paths):
+        raise RuntimeError("EPUB 为空或含无法交给 git hash-object 的换行路径")
+    hashes = (
+        git(
+            "hash-object",
+            "--stdin-paths",
+            "--no-filters",
+            input_bytes="".join(p + "\n" for p in paths).encode(),
+        )
+        .decode()
+        .splitlines()
+    )
+    return dict(zip(paths, hashes, strict=True))
+
+
+def check_rendered_tree(
+    tree: str, target: str, rendered: dict[str, str], held: list[str]
+) -> None:
+    """核对提交树的 gitlink 与全部 Y；挂起目标和改名前路径均沿用 HEAD。"""
+    expected = {**rendered, X_REPO: target}
+    if held:
+        old = tree_sha_map("HEAD")
+        for path in held:
+            if path in old:
+                expected[path] = old[path]
+            else:
+                expected.pop(path, None)
+    actual = tree_sha_map(tree)
+    bad = sorted(
+        p for p in actual.keys() | expected.keys() if actual.get(p) != expected.get(p)
+    )
+    if bad:
+        raise SystemExit(
+            "Git 树与渲染结果不一致（缺件请用 git check-ignore -v 核对）：\n"
+            + "\n".join(bad[:30])
+        )
 
 
 # ---------- 挂起清单（.triage/hold.txt）----------

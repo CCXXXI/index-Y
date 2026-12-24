@@ -59,11 +59,25 @@ def finish() -> None:
     guard_rules_backup(root)
     backup = os.path.join(root, ".triage", "rules_backup")
     staging = backup + ".tmp"
-    run("check_y_freshness.py")  # 原子提交的不变式前提：Y == x2y(X)
-    if not git_ok("status", "--porcelain", "-z", "--", "rules/").stdout:
-        run("check_y_jp_alignment.py")  # 先验证待提交的确切 Y，再允许原子提交
+    status = git_ok(
+        "status", "--porcelain", "--no-renames", "-z", "-uall", "--", "rules/"
+    )
+    if status.returncode:
+        raise SystemExit(f"无法核对规则暂存状态：{status.stderr}")
+    conflicts = [
+        entry[3:]
+        for entry in status.stdout.split("\0")
+        if entry and entry[0] not in " ?" and entry[1] != " "
+    ]
+    if conflicts:
+        raise SystemExit(
+            "规则同时有暂存和工作树改动，先保全并核对两个版本：\n"
+            + "\n".join(conflicts)
+        )
+    if not status.stdout:
         run("triage_text.py", "--commit")
         return
+    run("check_y_freshness.py")  # 拆下在途规则前另验这一版本的 Y
     # rules/ 有在途改动：整目录备份 → 还原 HEAD 形态 → 落纯上游形态的原子同步提交
     # → 恢复规则并重渲染——随后的规则提交（rules/ 与 Y 侧规则效果同 commit）diff 即生效形态。
     # 不用 git stash：stash commit 记录全树（含当时 EPUB 暂存状态），pop 的合并语义会
@@ -84,7 +98,6 @@ def finish() -> None:
             if r.returncode != 0:
                 raise SystemExit(f"git {' '.join(args)} 失败：\n{r.stdout}{r.stderr}")
         run("x2y.py")  # HEAD 规则重渲染：Y 回到纯上游形态
-        run("check_y_jp_alignment.py")  # 门禁必须先于原子提交
         run("triage_text.py", "--commit")
     finally:
         # 恢复在途规则并重渲染——无论成败都回到在途形态（x2y 幂等，兼作失败自愈）
@@ -126,11 +139,11 @@ def update_x(ref: str | None) -> None:
             "错误：submodule HEAD 已离开 pin（上轮在途），拒绝再并入。"
             "先核对在途任务，完成审查验收后用 --finish 收尾。"
         )
-    # HEAD 自洽门控：工作区干净时等价于校验 HEAD——上轮改 rules/ 后漏跑
-    # x2y.py 会留下陈旧 Y，本轮重跑 x2y 会把规则补渲染混进审查
+    # 先核验实际提交树，不能让缺件或陈旧的 Y 混进新轮。
     print("\n===== check_y_freshness.py（HEAD 自洽门控） =====", flush=True)
     r = subprocess.run(
-        [sys.executable, os.path.join(SCRIPTS, "check_y_freshness.py")], check=False
+        [sys.executable, os.path.join(SCRIPTS, "check_y_freshness.py"), "--committed"],
+        check=False,
     )
     if r.returncode != 0:
         raise SystemExit(

@@ -43,8 +43,15 @@ def main() -> None:
     print("fetch index-X ...", flush=True)
     gitx("fetch", "-q", "--tags", "--force", "origin")
     ref = args.ref or "origin/master"
-    sha = gitx("rev-parse", ref).decode().strip()
-    gitx("checkout", "-q", sha)
+    sha = (
+        gitx("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+        .decode()
+        .strip()
+    )
+    base = pin_sha()
+    if sha != base and gitx("rev-list", "--count", f"{base}..{sha}").strip() == b"0":
+        sys.exit("拒绝反向同步：目标是当前 pin 的祖先")
+    gitx("checkout", "--detach", "-q", sha)
     assert_x_clean(sha)  # checkout 后、渲染前再次绑定确切 HEAD 与干净源树
     tags = gitx("tag", "--points-at", "HEAD").decode().split()
     set_sync_ref(max(tags) if tags else sha[:10])

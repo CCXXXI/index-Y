@@ -174,8 +174,9 @@ def main() -> int:
         spec.loader.exec_module(x2y_mod)
         fixes = x2y_mod.__dict__["load_rules"]()
         x2y_mod.__dict__["fixes"] = fixes
-        from sync.lib_triage import freshness_errors
+        from sync.lib_triage import assert_x_clean, freshness_errors, pin_sha
 
+        assert_x_clean(pin_sha())
         stale = freshness_errors(str(ROOT), x2y_mod.__dict__["fixed"])
         if stale:
             details = "\n".join(f"  {why}: {rel}" for rel, why in stale[:20])

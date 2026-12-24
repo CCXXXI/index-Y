@@ -127,45 +127,6 @@ def test_assert_x_clean_rejects_untracked_epub_source(
         lib.assert_x_clean()
 
 
-def test_finish_rejects_tracked_dirty_x_before_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    root = tmp_path / "repo"
-    _, source, _ = make_x_repo(root)
-    source.write_text("uncommitted content\n", encoding="utf-8")
-    yfile = root / "EPUB" / "Vol" / "chapter.xhtml"
-    yfile.parent.mkdir(parents=True)
-    yfile.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
-    load_lib(root, monkeypatch)
-    fake_x2y = types.ModuleType("x2y")
-    fake_x2y.__dict__["fixed"] = lambda _vol, content: content
-    monkeypatch.setitem(sys.modules, "x2y", fake_x2y)
-    check = load_module("test_sync_dirty_x_check", SYNC / "check_y_freshness.py")
-    monkeypatch.setattr(check, "ensure_x", lambda: None)
-    monkeypatch.setattr(sys, "argv", [str(SYNC / "check_y_freshness.py")])
-    run_all = load_module("test_sync_dirty_x_run_all", SYNC / "run_all.py")
-    monkeypatch.setattr(
-        run_all,
-        "git_ok",
-        lambda *args: subprocess.CompletedProcess(args, 0, stdout="", stderr=""),
-    )
-    committed = False
-
-    def fake_run(script: str, *args: str) -> None:
-        nonlocal committed
-        if script == "check_y_freshness.py":
-            rc = check.main()
-            if rc:
-                raise SystemExit(rc)
-        elif script == "triage_text.py" and args == ("--commit",):
-            committed = True
-
-    monkeypatch.setattr(run_all, "run", fake_run)
-    with pytest.raises(RuntimeError, match="index-X/EPUB"):
-        run_all.finish()
-    assert not committed
-
-
 def test_update_x_rejects_head_mismatch_before_render(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -262,41 +223,6 @@ def test_freshness_matches_x2y_case_sensitive_text_extensions(
 
 
 @pytest.mark.parametrize(
-    "rules_pending", [False, True], ids=["no-rules", "delayed-rules"]
-)
-def test_jp_failure_blocks_atomic_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rules_pending: bool
-):
-    root = tmp_path / "repo"
-    root.mkdir()
-    if rules_pending:
-        rules = root / "rules"
-        rules.mkdir()
-        (rules / "_common.tsv").write_text("in-flight rules\n", encoding="utf-8")
-    load_lib(root, monkeypatch)
-    run_all = load_module("test_sync_jp_gate_run_all", SYNC / "run_all.py")
-
-    def fake_git_ok(*args: str) -> subprocess.CompletedProcess:
-        stdout = " M rules/_common.tsv\0" if rules_pending else ""
-        return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
-
-    committed = False
-
-    def fail_jp(script: str, *args: str) -> None:
-        nonlocal committed
-        if script == "triage_text.py" and args == ("--commit",):
-            committed = True
-        elif script == "check_y_jp_alignment.py":
-            raise SystemExit("fixture JP mismatch")
-
-    monkeypatch.setattr(run_all, "git_ok", fake_git_ok)
-    monkeypatch.setattr(run_all, "run", fail_jp)
-    with pytest.raises(SystemExit, match="fixture JP mismatch"):
-        run_all.finish()
-    assert not committed
-
-
-@pytest.mark.parametrize(
     "rules_pending", [False, True], ids=["no-rules", "dirty-rules"]
 )
 def test_stranded_rules_backup_blocks_finish_without_data_loss(
@@ -329,7 +255,7 @@ def test_stranded_rules_backup_blocks_finish_without_data_loss(
     assert calls == []
 
 
-@pytest.mark.parametrize("fail_stage", ["head-render", "jp", "commit"])
+@pytest.mark.parametrize("fail_stage", ["head-render", "commit", "restore"])
 def test_interrupted_delayed_rules_restore_preserves_completed_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_stage: str
 ):
@@ -356,8 +282,6 @@ def test_interrupted_delayed_rules_restore_preserves_completed_backup(
                 render_calls >= 2
             ):
                 raise SystemExit("fixture render interrupted")
-        elif script == "check_y_jp_alignment.py" and fail_stage == "jp":
-            raise SystemExit("fixture JP interrupted")
         elif (
             script == "triage_text.py"
             and args == ("--commit",)

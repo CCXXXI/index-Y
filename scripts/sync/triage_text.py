@@ -11,7 +11,7 @@ diff，天然不进审查；opf 时间戳块机械过滤。可疑块在审查期
 新增内容未经审查，规则在其上的生效（按规则归组，含出处与注释）须逐条
 确认，误伤修规则后重跑 x2y.py 与本脚本同步刷新。
 
---commit（run_all --finish 调用，前置 check_y_freshness）：
+--commit（run_all --finish 调用，自行核验渲染源、Y、JP 与同步轮次）：
 - 非文本改动（css/图片/字体等）经两侧逐字节镜像校验后自动随原子提交入仓
   （X 侧随 pin，Y 侧随暂存）；校验不过列出并中止。
 - 挂起清单 .triage/hold.txt 内的 rel 跳过 Y 侧提交（X 侧随 pin 入仓）。
@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 import regex
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sync_round
 from lib_triage import (
     STATE_DIR,
     TEXT_EXT,
@@ -38,16 +39,18 @@ from lib_triage import (
     X_REPO,
     CatFile,
     TextChunks,
+    check_rendered_tree,
     clear_sync_ref,
     git,
-    head_sha_map,
     hold_path,
     norm_ws,
     pin_sha,
     prune_hold,
     read_hold,
+    rendered_blobs,
     sync_ref,
     text_chunks,
+    tree_sha_map,
     triage_parser,
     x_head,
     y_status,
@@ -61,6 +64,7 @@ MANAGED_STATE = {
     "review_rule_fx.txt",
     "upstream_context.txt",
     "sync_ref",
+    "sync_round.json",
 }
 
 # 审查草稿目录（prepare_review 的产物），随新一轮导出整体轮转
@@ -240,7 +244,7 @@ def collect(changes: list[tuple[str, str, str | None]]) -> dict:
       审查天然不可见，随原子提交）
     - nontext: 非文本改动 rel（--commit 时经镜像校验自动入仓）
     """
-    yhm = head_sha_map()
+    yhm = tree_sha_map("HEAD")
     cf = CatFile()
     blocks: dict[str, list[tuple[str, str]]] = {}
     rule_fx: list[tuple[str, dict, str, str]] = []
@@ -319,6 +323,17 @@ def main() -> None:
     )
     do_commit = parser.parse_args().commit
 
+    base, target = pin_sha(), x_head()
+    rendered = {}
+    if do_commit:
+        from check_y_freshness import check
+        from check_y_jp_alignment import main as check_jp
+
+        if check() or check_jp():
+            raise SystemExit(1)
+        sync_round.check()
+        rendered = rendered_blobs()
+
     # 先展开新增目录并识别改名，后续剔除、分流、覆盖核验与提交共用同一清单。
     git("add", "-A", "--", "EPUB", X_REPO)
     changes = y_status()
@@ -352,9 +367,10 @@ def main() -> None:
 
     if not do_commit:
         export_materials(review_blocks, rule_fx, hold)
+        sync_round.save(base, target)
         return
 
-    commit_changes(changes, blocks, new_files, deleted, format_only, hold)
+    commit_changes(changes, blocks, new_files, deleted, format_only, hold, rendered)
 
 
 def export_materials(review_blocks: dict, rule_fx: list, hold: dict) -> None:
@@ -445,6 +461,7 @@ def commit_changes(
     deleted: list,
     format_only: list,
     hold: dict,
+    rendered: dict[str, str],
 ) -> None:
 
     # 覆盖核验（先于提交，中止时本轮不产生任何提交）：Y 侧每条在途改动
@@ -483,8 +500,7 @@ def commit_changes(
         raise SystemExit(1)
 
     # 原子提交 {gitlink 推进, 全部 Y 侧改动}（跳过挂起清单内 rel 的 Y 侧；
-    # X 侧随 pin 全量入仓）。Y == x2y(X) 由 check_y_freshness 保证
-    # （run_all --finish 前置）。
+    # X 侧随 pin 全量入仓）。
     commit_rels = sorted((covered | y_auto) - set(hold))
     need_bump = x_head() != pin_sha()
     n_commit_blocks = sum(
@@ -492,6 +508,19 @@ def commit_changes(
         for rel in commit_rels
         if rel not in set(new_files) | set(deleted)
     )
+    paths = [
+        f"EPUB/{p}" for _, rel, old in changes if rel in hold for p in (rel, old) if p
+    ]
+    if paths:
+        git(
+            "reset",
+            "-q",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+            input_bytes="\0".join(paths).encode("utf-8"),
+        )
+    tree = git("write-tree").decode().strip()
+    check_rendered_tree(tree, sync_round.check(), rendered, paths)
     if commit_rels or need_bump:
         ref = sync_ref()
         if not commit_rels:
@@ -527,26 +556,14 @@ def commit_changes(
                 "两侧逐字节一致，随 pin 入仓）"
             )
 
-        # 仅撤下挂起文件，改名两端一起保留在工作区；提交已核验的索引版本。
-        paths = [
-            f"EPUB/{p}"
-            for _, rel, old in changes
-            if rel in hold
-            for p in (rel, old)
-            if p
-        ]
-        if paths:
-            git(
-                "reset",
-                "-q",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-                input_bytes="\0".join(paths).encode("utf-8"),
-            )
         args = ["commit", "-q", "-m", subject]
         if body:
             args += ["-m", body]
+        if git("write-tree").decode().strip() != tree:
+            raise SystemExit("核验后暂存区改变，拒绝提交")
         git(*args)
+        if git("rev-parse", "HEAD^{tree}").decode().strip() != tree:
+            raise SystemExit("提交已发生，但提交树不同于核验树，请检查 HEAD 和 pin")
         if need_bump:
             print(
                 "pin 已推进；另行检查私有备份：uv run python scripts/sync/backup_x.py"

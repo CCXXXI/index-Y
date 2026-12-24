@@ -62,6 +62,9 @@ def test_triage_export_writes_fixed_json_and_human_txt(
     expected = review_block()
     rel = expected["files"][0]
     monkeypatch.setattr(tt, "STATE_DIR", str(triage))
+    monkeypatch.setattr(tt, "pin_sha", lambda: "a" * 40)
+    monkeypatch.setattr(tt, "x_head", lambda: "b" * 40)
+    monkeypatch.setattr(tt.sync_round, "save", lambda *args: None)
     monkeypatch.setattr(tt, "y_status", list)
     monkeypatch.setattr(tt, "git", lambda *args: b"")
     monkeypatch.setattr(tt, "prune_hold", lambda pending: [])

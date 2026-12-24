@@ -44,7 +44,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import jp_align
 import verdict_io
 from jp_align import exempt_vols
-from lib_triage import repo_root, triage_parser
+from lib_triage import triage_parser
+from sync_round import review_root as repo_root
 from triage_text import read_review_changes
 from verdict_io import compat_only
 

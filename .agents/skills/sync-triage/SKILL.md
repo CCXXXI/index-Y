@@ -54,7 +54,7 @@ uv run python scripts/sync/upstream_context.py       # 上游上下文导出 + c
 **数据模型**：`index-X/` 是上游仓库的 submodule（pin = superproject HEAD 的 gitlink，
 即上轮同步点），X 语料即其 `EPUB/` 树。X 侧「旧」= pin，「新」= submodule HEAD，轮内恒定。
 
-`review_changes.json` 聚合导出时 Y 侧 HEAD→工作区的文本块差异。起新轮时规则未变，差异由上游驱动；修改规则后重导会混入本轮规则效果。新增文件的规则效果另审 `review_rule_fx.txt`。`--finish` 验证文件覆盖和渲染一致性，不代替审查结论验收。
+`review_changes.json` 聚合导出时 Y 侧 HEAD→工作区的文本块差异。起新轮时规则未变，差异由上游驱动；修改规则后重导会混入本轮规则效果。新增文件的规则效果另审 `review_rule_fx.txt`。`sync_round.json` 绑定真实 pin、目标 X、规则基线、材料摘要与上下文基线。轮次失配时保留现场，不把其他轮的文件混入本轮。`--finish` 核验覆盖和拟提交树，不代替审查结论验收。规则有独立暂存版本时先分别保全、核对暂存和工作树改动。
 以下改动不进 `review_changes.json`（文本块提取不可见或机械过滤），未挂起时随原子提交入仓：
 
 - 纯格式化/属性/版式改动（文本块零差异的文本文件）；

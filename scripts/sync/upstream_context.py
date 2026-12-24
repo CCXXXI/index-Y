@@ -26,6 +26,7 @@ from functools import cache
 from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sync_round
 from lib_triage import (
     STATE_DIR,
     TEXT_EXT,
@@ -77,16 +78,22 @@ def changed_vols() -> list[str]:
 
 
 def policy_changes(base: str, head: str) -> list[str]:
-    out = gitx(
-        "log",
-        "--format=",
-        "--name-only",
-        f"{base}..{head}",
-        "--",
+    paths = (
         "AGENTS.md",
         ".agents",
-    ).decode("utf-8")
-    return sorted({l for l in out.splitlines() if l})
+        "docs/translation-spec.md",
+        "docs/translation-name-rulings.md",
+    )
+    commits = (
+        gitx("log", "--format=%H", f"{base}..{head}", "--", *paths).decode().split()
+    )
+    result = []
+    for sha in commits:
+        names = gitx(
+            "show", "--format=", "--no-renames", "--name-only", "-z", sha, "--", *paths
+        )
+        result.extend(f"{sha[:8]} {p}" for p in names.decode().split("\0") if p)
+    return result
 
 
 class CommitDiff(NamedTuple):
@@ -243,7 +250,7 @@ def main() -> int:
     context_base = base
     rewrite_note = ""
     if merge_base != base:
-        if not args.context_base:
+        if merge_base == head or not args.context_base:
             print(
                 "错误：仅支持 pin 为新 HEAD 祖先的正向区间；"
                 f"拒绝反向/分叉区间 {base[:8]}..{head[:8]}；"
@@ -267,6 +274,7 @@ def main() -> int:
         print("错误：pin 已是新 HEAD 祖先，无须 --context-base")
         return 2
 
+    sync_round.check(annotating=True)
     vols = changed_vols()
     commits = {
         v: [(s, commit_brief(s)) for s in vol_commits(context_base, head, v)]
@@ -304,7 +312,7 @@ def main() -> int:
     if not any_commit:
         w.append("（无）")
     if policies:
-        w += ["", "## 政策文件变更（AGENTS.md/.agents，区间内）"]
+        w += ["", "## 政策文件变更（项目指令、技能及翻译规范与裁定，区间内）"]
         w += [f"- {p}" for p in policies]
     with open(ctx_path, "w", encoding="utf-8") as f:
         f.write("\n".join(w) + "\n")
@@ -317,6 +325,7 @@ def main() -> int:
         os.path.join(STATE_DIR, "review_changes.txt"),
         commit_corpus(context_base, head),
     )
+    sync_round.save(base, head, context_base)
     print(f"review_changes.txt: {n_commit} 块归属上游 commit（★ 预注）")
     return 0
 

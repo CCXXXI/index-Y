@@ -46,7 +46,21 @@ def verify_y_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, y_text: st
     sync_dir.mkdir(parents=True)
     for name in ("x2y.py", "lib_triage.py", "epub_text.py"):
         shutil.copyfile(REPO / "scripts/sync" / name, sync_dir / name)
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+    for folder, target in ((root / "index-X", "EPUB"), (root, "index-X")):
+        for args in [
+            ("init", "-q"),
+            ("add", target),
+            (
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "source",
+            ),
+        ]:
+            subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True)
     monkeypatch.chdir(root)
 
     module = load_apply_module()
@@ -85,6 +99,14 @@ def test_verify_y_rejects_active_but_shadowed_candidate(tmp_path, monkeypatch):
         "旧\t新\t注释\n甲丙\t丁\t\n甲\t乙\t\n丙\t\t\n", encoding="utf-8"
     )
     with pytest.raises(SystemExit, match="位置"):
+        module.main()
+
+
+def test_verify_y_rejects_matching_dirty_source(tmp_path, monkeypatch):
+    module = verify_y_fixture(tmp_path, monkeypatch, "<p>改乙</p>")
+    source = next((module.ROOT / "index-X/EPUB").rglob("*.xhtml"))
+    source.write_text("<p>改甲丙</p>", encoding="utf-8")
+    with pytest.raises((SystemExit, RuntimeError), match="index-X"):
         module.main()
 
 

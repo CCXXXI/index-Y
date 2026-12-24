@@ -26,7 +26,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import prepare_review as pr
 import sampling
 import verdict_io
-from lib_triage import repo_root, triage_parser
+from lib_triage import triage_parser
+from sync_round import review_root as repo_root
 
 
 def save_plan(triage: Path, doc: dict) -> None:

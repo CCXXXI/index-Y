@@ -12,15 +12,10 @@ jobs:
         with:
           submodules: true
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10
-      - run: uv run python scripts/sync/x2y.py
       - name: EPUB == x2y(index-X/EPUB, rules)
         run: |
-          dirty=$(git status --porcelain -- EPUB)
-          if [ -n "$dirty" ]; then
-            echo "::error::EPUB/ 与 x2y(index-X/EPUB, rules) 不一致——重跑 uv run python scripts/sync/x2y.py 并提交后重新打 tag"
-            echo "$dirty"
-            exit 1
-          fi
+          uv run --locked python scripts/sync/x2y.py
+          uv run --locked python scripts/sync/check_y_freshness.py --committed
 
   release:
     needs: check
