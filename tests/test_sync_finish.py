@@ -1,12 +1,18 @@
 """同步收尾事务的真实 Git 黑盒回归。"""
 
-import os
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
-from test_sync_transaction import CHAPTER, advance, aligned_repo, commit, git, repo, run
+from test_sync_transaction import (
+    CHAPTER,
+    advance,
+    aligned_repo,
+    commit,
+    git,
+    repo,
+    run,
+    run_python,
+)
 
 __all__ = ["aligned_repo", "repo"]
 HEADER = "旧\t新\t注释\n"
@@ -256,15 +262,7 @@ def test_hard_exit_before_pure_commit_leaves_rules_index_and_disk_intact(aligned
         "run_all.run = hooked\n"
         "run_all.finish()\n"
     )
-    crashed = subprocess.run(
-        [sys.executable, "-c", wrapper],
-        cwd=repo,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env={**os.environ, "GIT_ALLOW_PROTOCOL": "file", "PYTHONUTF8": "1"},
-    )
+    crashed = run_python(repo, "-c", wrapper, local=True)
     assert crashed.returncode == 71, crashed
     assert common.read_bytes() == common_bytes
     assert git(repo, "ls-files", "-s", "--", "rules") == index_rules_before
@@ -305,18 +303,10 @@ def test_hard_exit_after_pure_commit_retry_is_idempotent(aligned_repo: Path):
         "run_all.run = hooked\n"
         "run_all.finish()\n"
     )
-    crashed = subprocess.run(
-        [sys.executable, "-c", wrapper],
-        cwd=repo,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        env={**os.environ, "GIT_ALLOW_PROTOCOL": "file", "PYTHONUTF8": "1"},
-    )
+    crashed = run_python(repo, "-c", wrapper, local=True)
     assert crashed.returncode == 72, crashed
     head_after_pure = git(repo, "rev-parse", "HEAD")
-    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
+    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target, crashed
     assert common.read_bytes() == common_bytes
     assert git(repo, "ls-files", "-s", "--", "rules") == index_rules
     assert not (repo / ".triage/rules_backup").exists()

@@ -32,9 +32,9 @@ def commit(root: Path) -> str:
     return git(root, "rev-parse", "HEAD").decode().strip()
 
 
-def run(root: Path, script: str, *args: str, local: bool = False):
+def run_python(root: Path, *args: str, local: bool = False):
     return subprocess.run(
-        [sys.executable, str(root / "scripts/sync" / script), *args],
+        [sys.executable, *args],
         cwd=root,
         capture_output=True,
         text=True,
@@ -47,6 +47,10 @@ def run(root: Path, script: str, *args: str, local: bool = False):
             "PYTHONDONTWRITEBYTECODE": "1",
         },
     )
+
+
+def run(root: Path, script: str, *args: str, local: bool = False):
+    return run_python(root, str(root / "scripts/sync" / script), *args, local=local)
 
 
 @pytest.fixture
