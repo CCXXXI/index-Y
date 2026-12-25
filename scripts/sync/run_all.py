@@ -11,6 +11,7 @@
 经临时索引落纯上游提交（不拆卸工作区 rules/，暂存规则原样留在索引，提交窗口内对 rules/ 的
 新写入不被覆盖），报告待提交清单并以非零码退出（轮次保持开放）——规则提交
 （rules/ 与 Y 侧规则效果同 commit，diff 即规则生效形态）落地后本轮才收尾。
+推进 pin 后自动补传已配置的 X 私有备份并回读；备份失败不撤销本地提交。
 
 子脚本失败即中止。非零退出不代表未提交；先核对 HEAD、在途任务和索引状态再恢复；
 遗留 rules_backup(.tmp) 时 --finish/--sync/直接 --commit 均阻断，须先人工核对恢复。
@@ -100,6 +101,7 @@ def update_x(ref: str | None) -> None:
 
 def main() -> None:
     parser = triage_parser(__doc__)
+    parser.allow_abbrev = False
     parser.add_argument(
         "--sync",
         nargs="?",
@@ -110,7 +112,7 @@ def main() -> None:
     parser.add_argument(
         "--finish",
         action="store_true",
-        help="人工审查后收尾：原子同步提交（纯上游形态）；rules/ 在途改动自动延迟为随后的规则提交",
+        help="审查后原子同步，推进 pin 后补传已配置的 X 私有备份；在途规则另行提交",
     )
     args = parser.parse_args()
     ensure_x()

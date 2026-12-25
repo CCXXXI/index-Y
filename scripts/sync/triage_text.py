@@ -17,6 +17,7 @@ diff，天然不进审查；opf 时间戳块机械过滤。可疑块在审查期
 - 挂起清单 .triage/hold.txt 内的 rel 跳过 Y 侧提交（X 侧随 pin 入仓）。
 - 一笔原子提交 {gitlink 推进, 未挂起的纯上游 Y 改动}；
   仍有挂起或在途规则时单列报告并以非零码退出，轮次保持开放。
+- 提交树核验通过且 pin 推进后，向已配置的私有备份仓库补传 X 历史 pin 并回读。
 用法: uv run python scripts/sync/triage_text.py [--commit]
 """
 
@@ -34,6 +35,7 @@ from pathlib import Path
 import regex
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import backup_x
 import sync_round
 from lib_triage import (
     STATE_DIR,
@@ -565,10 +567,11 @@ def finish(staged: str, work: dict[str, str], index: Path, epub: Path | None) ->
 
 def main() -> None:
     parser = triage_parser(__doc__)
+    parser.allow_abbrev = False
     parser.add_argument(
         "--commit",
         action="store_true",
-        help="覆盖核验后一笔原子提交纯上游改动；默认只导出审查材料",
+        help="覆盖核验后原子提交，推进 pin 后补传已配置的 X 私有备份；默认只导出审查材料",
     )
     if parser.parse_args().commit:
         from run_all import guard_rules_backup
@@ -728,12 +731,13 @@ def commit_changes(
     # 原子提交 {gitlink 推进, 全部 Y 侧改动}（跳过挂起清单内 rel 的 Y 侧；
     # X 侧随 pin 全量入仓）。
     commit_rels = sorted((covered | y_auto) - set(hold))
-    need_bump = x_head() != pin_sha()
+    need_bump = git("rev-parse", f"{tree}:{X_REPO}").decode().strip() != pin_sha()
     n_commit_blocks = sum(
         len(blocks.get(rel, []))
         for rel in commit_rels
         if rel not in set(new_files) | set(deleted)
     )
+    backup_status = 0
     if commit_rels or need_bump:
         ref = sync_ref()
         if not commit_rels:
@@ -777,12 +781,17 @@ def commit_changes(
         candidate(*args)
         if git("rev-parse", "HEAD^{tree}").decode().strip() != tree:
             raise SystemExit("提交已发生，但提交树不同于核验树，请检查 HEAD 和 pin")
-        if need_bump:
-            print(
-                "pin 已推进；另行检查私有备份：uv run python scripts/sync/backup_x.py"
-            )
-        # pin 已推进：同步 ref 状态失效（挂起残留同理，下一轮从新 pin 起算）
         clear_sync_ref()
+        # 备份只跟随已核验的 gitlink 提交，失败也要继续报告本地收尾状态。
+        if need_bump:
+            print("pin 已推进", flush=True)
+            backup_status = backup_x.backup(push=True, skip_unconfigured=True)
+            if backup_status:
+                print(
+                    "同步提交已落地，X 备份未确认。排除故障后单独重试："
+                    "uv run python scripts/sync/backup_x.py --push",
+                    file=sys.stderr,
+                )
 
     prune_inactive(keep_keys)
     if hold:
@@ -816,6 +825,8 @@ def commit_changes(
         )
     else:
         print("工作区已清零（无待提交改动）")
+    if backup_status:
+        raise SystemExit(backup_status)
 
 
 if __name__ == "__main__":

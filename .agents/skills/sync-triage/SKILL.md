@@ -32,6 +32,7 @@ uv run python scripts/sync/run_all.py
 
 # ===== 审查后收尾（自动） =====
 uv run python scripts/sync/run_all.py --finish
+# 推进 pin 后自动补传已配置的 X 私有备份。核对输出，异常恢复见「4. 收尾」。
 # 无在途规则和挂起项：有改动时落一笔原子同步提交，工作区清零。
 # 有在途规则：按 HEAD 规则独立渲染纯上游 Y，用临时索引提交，不替换工作区规则与 Y，
 # 报告待提交清单（非零码退出，轮次保持开放）；把 rules/ 改动与 Y 侧规则效果文件
@@ -222,7 +223,9 @@ uv run python scripts/sync/aggregate_verdicts.py  # 校验完整性 + jp 引用�
 
 ## 4. 收尾
 
-只要实际推进了 pin（包括挂起或规则延迟提交导致的非零退出），按 `AGENTS.md`「X 历史备份」另跑 `uv run python scripts/sync/backup_x.py` 核对远端。缺口与同步状态分开报告，把脚本给出的补传命令交维护者手动执行。不能因备份未完成而重复提交同步或覆盖旧引用。
+`--finish` 和 `triage_text.py --commit` 在提交树核验通过且 pin 推进后自动补传 X 私有备份并回读远端，即使随后因挂起或在途规则非零退出。未配置 `indexy.backupRepoId` 时提示跳过，不影响本地收尾；已配置但备份失败时非零退出，已落地的同步提交保留。
+
+同步与备份分开报告。若 pin 已推进但中断或补传失败，核对错误并按 `AGENTS.md`「X 历史备份」由 agent 单独重试补传，确认远端覆盖齐全。不要为补传重跑同步。缺少配置、权限或引用冲突时报告阻塞，不猜目标、不覆盖旧引用。
 
 `--finish` 与直接 `triage_text.py --commit` 共用收尾入口。X 的 EPUB 树须完整，拒绝隐藏跟踪文件或忽略新规则表。遇到遗留的 `.triage/rules_backup` 或 `.tmp` 备份时，收尾及 `--sync` 均阻断，先保全并人工核对恢复。
 

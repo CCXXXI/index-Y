@@ -1,7 +1,8 @@
 """检查私有备份的历史 pin 覆盖度。默认只读，退出码 0 齐全、1 有缺口、2 出错。
 
 在 Y 的本地 Git 配置中指定 indexy.backupRepoId（独立私有 GitHub 仓库的数字 ID）。
-仅维护者手动指定 --push 才会补传缺少的 pins/<完整 SHA>；不同步上游分支或标签。
+同步收尾推进 pin 后自动补传；单独运行须显式指定 --push。只新建缺少的
+pins/<完整 SHA>，不推送 Y、上游分支或标签。
 --bundle 从离线归档准备缺少的 pin；--verify 另从远端取回全部 pin 独立验证。
 """
 
@@ -44,16 +45,16 @@ def gh(path: str) -> dict:
     return json.loads(result.stdout)
 
 
-def destination() -> str:
+def destination() -> str | None:
     number = (
         git("config", "--local", "--default", "", "--get", "indexy.backupRepoId")
         .decode()
         .strip()
     )
+    if not number:
+        return None
     if not re.fullmatch(r"[1-9][0-9]*", number):
-        raise ValueError(
-            "请先配置 git config --local indexy.backupRepoId <私有备份仓库数字 ID>"
-        )
+        raise ValueError("indexy.backupRepoId 必须是私有备份仓库的数字 ID")
     info = gh(f"repositories/{number}")
     name = info["full_name"]
     if (
@@ -125,20 +126,23 @@ def verify_remote(url: str, pins: set[str]) -> None:
     print(f"空仓库独立恢复通过：{len(pins)} 个 pin")
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = triage_parser(__doc__)
-    parser.allow_abbrev = False
-    parser.add_argument("--bundle", type=Path, help="用指定归档代替本地 X 提供缺失对象")
-    parser.add_argument(
-        "--push", action="store_true", help="维护者手动补传，完成后回读远端引用"
-    )
-    parser.add_argument(
-        "--verify", action="store_true", help="从远端完整取回并核验，需下载全部历史"
-    )
-    args = parser.parse_args(argv)
+def backup(
+    *,
+    push: bool,
+    bundle: Path | None = None,
+    verify: bool = False,
+    skip_unconfigured: bool = False,
+) -> int:
     try:
-        pins = historical_pins()
         url = destination()
+        if url is None:
+            if skip_unconfigured:
+                print("未配置 indexy.backupRepoId，跳过 X 私有备份")
+                return 0
+            raise ValueError(
+                "请先配置 git config --local indexy.backupRepoId <私有备份仓库数字 ID>"
+            )
+        pins = historical_pins()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             bare(repo, "init", "--bare", "-q")
@@ -146,29 +150,43 @@ def main(argv: list[str] | None = None) -> int:
             if missing:
                 print("缺少的 pin：", *sorted(missing), sep="\n")
                 objects = None
-                if args.bundle:
-                    restore_bundle(repo, args.bundle.resolve(), missing)
+                if bundle:
+                    restore_bundle(repo, bundle.resolve(), missing)
                     print(f"已从 bundle 独立核验 {len(missing)} 个待补 pin")
                 else:
                     objects = x_objects()
                     register(repo, missing, objects)
-                if not args.push:
+                if not push:
                     cmd = ["uv", "run", "python", "scripts/sync/backup_x.py", "--push"]
-                    if args.bundle:
-                        cmd.extend(["--bundle", args.bundle.as_posix()])
-                    if args.verify:
+                    if bundle:
+                        cmd.extend(["--bundle", bundle.as_posix()])
+                    if verify:
                         cmd.append("--verify")
-                    print("请维护者手动执行：", shlex.join(cmd))
+                    print("补传命令：", shlex.join(cmd))
                     return 1
                 publish(repo, url, missing, objects)
                 if missing_pins(repo, url, pins):
                     raise RuntimeError("推送后仍有引用缺失，请重新检查")
-        if args.verify:
+        if verify:
             verify_remote(url, pins)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         print(f"备份核验失败：{exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = triage_parser(__doc__)
+    parser.allow_abbrev = False
+    parser.add_argument("--bundle", type=Path, help="用指定归档代替本地 X 提供缺失对象")
+    parser.add_argument(
+        "--push", action="store_true", help="只补传缺失的历史 pin，完成后回读远端引用"
+    )
+    parser.add_argument(
+        "--verify", action="store_true", help="从远端完整取回并核验，需下载全部历史"
+    )
+    args = parser.parse_args(argv)
+    return backup(push=args.push, bundle=args.bundle, verify=args.verify)
 
 
 if __name__ == "__main__":

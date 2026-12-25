@@ -63,6 +63,10 @@ def repo(tmp_path: Path):
     scripts.mkdir(parents=True)
     for source in SYNC.glob("*.py"):
         (scripts / source.name).write_bytes(source.read_bytes())
+    # 干净克隆也按 Y 的交付行尾检出，不受宿主 core.autocrlf 影响。
+    (root / ".gitattributes").write_bytes(
+        (SYNC.parents[1] / ".gitattributes").read_bytes()
+    )
     (root / ".gitignore").write_text(".triage/\n", encoding="utf-8")
     (root / ".gitmodules").write_text(
         '[submodule "index-X"]\n path = index-X\n url = unused\n ignore = untracked\n',
@@ -139,7 +143,7 @@ def test_hold_survives_unstaging_and_retry(aligned_repo: Path, rename: bool):
     for attempt in range(2):
         result = run(repo, "triage_text.py", "--commit")
         assert result.returncode == 1 and "挂起" in result.stdout, result
-        assert ("backup_x.py" in result.stdout) == (attempt == 0)
+        assert ("未配置 indexy.backupRepoId" in result.stdout) == (attempt == 0)
         assert not git(repo, "ls-tree", "HEAD", "--", "EPUB/" + rel)
         assert git(repo, "ls-tree", "HEAD", "--", "EPUB/旧卷/old.xhtml")
         assert rel in hold.read_text(encoding="utf-8")
@@ -147,7 +151,7 @@ def test_hold_survives_unstaging_and_retry(aligned_repo: Path, rename: bool):
     hold.write_text("", encoding="utf-8")
     result = run(repo, "triage_text.py", "--commit")
     assert result.returncode == 0, result
-    assert "backup_x.py" not in result.stdout
+    assert "备份" not in result.stdout
     assert git(repo, "show", "HEAD:EPUB/" + rel) == new.read_bytes()
     assert not git(repo, "status", "--porcelain")
 
@@ -155,6 +159,7 @@ def test_hold_survives_unstaging_and_retry(aligned_repo: Path, rename: bool):
 @pytest.mark.parametrize("failure", ["dirty-x", "jp", "jp-with-rules"])
 def test_finish_checks_actual_source_and_alignment(aligned_repo, failure):
     repo = aligned_repo
+    git(repo, "config", "--local", "indexy.backupRepoId", "invalid")
     before = git(repo, "rev-parse", "HEAD")
     advance(repo)
     assert run(repo, "run_all.py").returncode == 0
@@ -174,6 +179,7 @@ def test_finish_checks_actual_source_and_alignment(aligned_repo, failure):
         and ("index-X/EPUB" if failure == "dirty-x" else "JP")
         in result.stdout + result.stderr
     ), result
+    assert "indexy.backupRepoId" not in result.stdout + result.stderr
     assert git(repo, "rev-parse", "HEAD") == before
     assert pending == (rules.read_bytes(), (repo / CHAPTER).read_bytes())
 
@@ -444,6 +450,92 @@ def test_backup_requires_explicit_push(backup):
         app.main(["--p"])
     assert exc.value.code == 2
     assert not git(remote, "for-each-ref")
+
+
+def test_standalone_backup_requires_configuration(repo):
+    result = run(repo, "backup_x.py", "--push")
+    assert result.returncode == 2 and "indexy.backupRepoId" in result.stderr, result
+
+
+@pytest.mark.parametrize(
+    "script,flag", [("run_all.py", "--f"), ("triage_text.py", "--c")]
+)
+def test_backup_capable_finish_requires_full_flag(aligned_repo, script, flag):
+    repo = aligned_repo
+    before = git(repo, "rev-parse", "HEAD")
+    advance(repo)
+    assert run(repo, "run_all.py").returncode == 0
+    result = run(repo, script, flag)
+    assert result.returncode == 2 and flag in result.stderr, result
+    assert git(repo, "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("held", [False, True])
+def test_commit_backs_up_pins_only_on_advance(aligned_repo, held):
+    repo = aligned_repo
+    remote = repo.parent / "local backup.git"
+    git(repo, "init", "--bare", "-q", str(remote))
+    target = advance(repo)
+    exported = run(repo, "run_all.py")
+    assert exported.returncode == 0 and "私有备份" not in exported.stdout, exported
+    if held:
+        (repo / ".triage/hold.txt").write_text(
+            CHAPTER.removeprefix("EPUB/") + "\t待核\n", encoding="utf-8"
+        )
+
+    # 仅替换 GitHub 目标发现；本地裸仓执行真实的查缺、原子推送和回读。
+    wrapper = (
+        "import sys\n"
+        "sys.path.insert(0, 'scripts/sync')\n"
+        "import backup_x, triage_text\n"
+        f"backup_x.destination = lambda: {str(remote)!r}\n"
+        "triage_text.main()\n"
+    )
+    result = run_python(repo, "-c", wrapper, "--commit", local=True)
+    assert result.returncode == int(held), result
+    assert ("挂起" in result.stdout) == held
+    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
+    pins = {
+        git(repo, "rev-parse", f"{rev}:index-X").decode().strip()
+        for rev in git(repo, "rev-list", "HEAD").decode().splitlines()
+    }
+    assert set(
+        git(remote, "for-each-ref", "--format=%(refname) %(objectname)")
+        .decode()
+        .splitlines()
+    ) == {f"refs/heads/pins/{p} {p}" for p in pins}
+    assert f"{len(pins)}/{len(pins)}" in result.stdout
+    assert not git(repo / "index-X", "for-each-ref", "refs/heads/pins/")
+
+    before = git(repo, "rev-parse", "HEAD")
+    again = run_python(repo, "-c", wrapper, "--commit", local=True)
+    assert again.returncode == int(held), again
+    assert "历史 pin 引用覆盖" not in again.stdout
+    assert git(repo, "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_finish_reports_backup_failure_without_losing_sync(aligned_repo, deferred):
+    repo = aligned_repo
+    git(repo, "config", "--local", "indexy.backupRepoId", "invalid")
+    target = advance(repo)
+    assert run(repo, "run_all.py").returncode == 0
+    if deferred:
+        (repo / "rules/_common.tsv").write_text(
+            "旧\t新\t注释\n新词\t修订\t\n", encoding="utf-8"
+        )
+        assert run(repo, "x2y.py").returncode == 0
+    result = run(repo, "run_all.py", "--finish")
+    assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
+    assert git(repo, "show", "HEAD:" + CHAPTER).decode() == "<p>新词</p>\n"
+    assert result.returncode != 0 and "indexy.backupRepoId" in result.stderr, result
+    assert "backup_x.py --push" in result.stderr
+    if deferred:
+        assert "待提交" in result.stderr and "rules/_common.tsv" in result.stderr
+        assert "修订" in (repo / CHAPTER).read_text(encoding="utf-8")
+    else:
+        assert "工作区已清零" in result.stdout
+        assert not git(repo, "status", "--porcelain")
 
 
 def test_backup_bootstrap_increment_and_independent_restore(repo, backup, capsys):
