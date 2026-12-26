@@ -730,3 +730,114 @@ def test_edit_sheet_requires_explicit_complete_choices(repo):
     run(repo, "preview", folder, error="混用")
     assert not (folder / "preview.json").exists()
     assert not git(repo, "status", "--porcelain")
+
+
+def test_collect_and_lookup_can_include_batch_queries(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    words = folder / "words.tsv"
+    write(words, "错字\t共有\n")
+    args = ["--context", "S1_02-01:2", "--around", "0"]
+    log = run(
+        repo,
+        "collect",
+        folder,
+        wave,
+        "--needles",
+        words,
+        "--lookup",
+        "错字",
+        "共有",
+        *args,
+    )
+    [query] = folder.glob("query-*.md")
+    assert query.name in log and "offset:limit" in log
+    body = query.read_text(encoding="utf8")
+    assert "另卷" in body and "共有" in body and "原文页" in body and "开头错字" in body
+    log = run(repo, "lookup", folder, "错字", "共有", *args, "--report")
+    [second] = set(folder.glob("query-*.md")) - {query}
+    assert second.name in log and second.read_bytes() == query.read_bytes()
+    run(
+        repo,
+        "lookup",
+        folder,
+        "错字",
+        "--context",
+        "S1_02-01:99",
+        "--report",
+        error="越界",
+    )
+    assert len(list(folder.glob("query-*.md"))) == 2
+    all_pairs = run(repo, "lookup", folder, "--contrast")
+    assert "同行共现 0" in all_pairs and "共有" in all_pairs
+    assert all_pairs == run(repo, "lookup", folder, "错字", "共有", "--contrast")
+    log = run(repo, "collect", folder, "--needles", words, "--contrast")
+    [auto] = set(folder.glob("query-*.md")) - {query, second}
+    assert auto.name in log and "同行共现 0" in auto.read_text(encoding="utf8")
+    run(repo, "lookup", folder, error="查询词")
+
+
+def test_explicit_punctuation_selection_and_drift(repo):
+    jp = repo.parent / "index-jp"
+    file = Path("EPUB") / VOL / "OEBPS/Text" / FILE
+    for base in (repo / "index-X", repo):
+        write(
+            base / file,
+            text(base, file).replace("<p>共用</p>", "<p>停！再停！</p>\n<p>走！</p>"),
+        )
+        git(base, "add", "-A")
+        git(base, "commit", "-qm", "test exclamations")
+    write(jp / VOL / "text/page.xhtml", "誤字止まれ!!待て!!行け!!")
+    write(
+        jp / ".cache/bw_aligned/S1_01/S1_01-01.xhtml",
+        "\n誤字\n止まれ!!待て!!\n行け!!\n\n",
+    )
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    assert "!S1_01-01:3" in text(folder, "review.md")
+    edits = folder / "edits.tsv"
+    initial = SHEET + "1\t=\t正字\t=\t订正。\n"
+    write(edits, initial)
+    run(repo, "preview", folder)
+    original = json.loads(text(folder, "preview.json"))
+    assert len(original["rules"]) == 1
+    assert "停！！" not in text(folder, "preview.md")
+    choice = initial + "!S1_01-01:4,3\n"
+    write(edits, choice)
+    log = run(repo, "preview", folder)
+    token = sha(text(folder, "preview.json"))
+    doc = json.loads(text(folder, "preview.json"))
+    assert "offset:limit" in log and "主审补正 2" in log
+    assert [r["origin"] for r in doc["rules"]] == [["1"], ["P"], ["P"]]
+    assert [r["new"] for r in doc["rules"][1:]] == [
+        "<p>走！！</p>",
+        "<p>停！！再停！！</p>",
+    ]
+    assert "止まれ!!待て!!" in doc["rules"][-1]["note"]
+    assert "!S1_01-01:3" in text(folder, "preview.md")
+    actual = "".join(
+        "P\t{}\t{}\t{}\t{}\n".format(r["old"], r["new"], *r["note"][3:].split("」；"))
+        for r in doc["rules"][1:]
+    )
+    write(edits, initial + actual)
+    log = run(repo, "preview", folder, "--since", token)
+    assert "delta.md" in log and "新增 0、变动 0、撤销 0" in text(folder, "delta.md")
+    other = json.loads(text(folder, "preview.json"))
+    for k in ("rules", "rows", "hits", "files"):
+        assert doc[k] == other[k]
+    for bad in ("*", "2", "3-4", "3,3", "99", "3,", "03"):
+        write(edits, initial + f"!S1_01-01:{bad}\n")
+        run(repo, "preview", folder, error="edits.tsv:3")
+    write(edits, initial + "!S1_02-01:3\n")
+    run(repo, "preview", folder, error="edits.tsv:3")
+    write(edits, choice)
+    run(repo, "preview", folder)
+    assert token == sha(text(folder, "preview.json"))
+    write(edits, initial)
+    run(repo, "apply", folder, "--approve", token, error="预览")
+    write(edits, choice)
+    run(repo, "apply", folder, "--approve", token)
+    assert "停！！再停！！</p>\n<p>走！！" in text(repo, file)

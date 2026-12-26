@@ -211,6 +211,43 @@ def test_lookup_reads_structured_evidence_and_rejects_unknown(corpus, tmp_path, 
         review.lookup(folder, ["词甲"])
 
 
+def test_contrast_only_folds_unambiguous_literal_cooccurrences(
+    corpus, tmp_path, capsys
+):
+    review, sources, folder = corpus
+    extra = write_needles(
+        tmp_path / "n", "词甲\t誤字\n词甲\t共有\n无中译\t別訳\n无直读\t無\n"
+    )
+    folder.mkdir()
+    sources.raw_lines[REL2][0][1] = "<p>词甲旧译</p>"
+    review.concordance(folder, sources, [], [extra], VOL)
+    capsys.readouterr()
+    words = ["词甲", "誤字", "无中译", "別訳", "无直读", "無"]
+    review.lookup(folder, words, contrast=True)
+    out = capsys.readouterr().out
+    assert "同行共现 1" in out and "evidence.md" in out and LINE1 not in out
+    for text in (
+        "词甲旧译",
+        "词甲在他卷",
+        OTHER_JP_LINE,
+        PLAIN_LINE,
+        "页二独有",
+        "原文页",
+    ):
+        assert text in out
+    # 第一对共现不掩盖另一对的单侧命中；全量视图仍逐行可读。
+    review.lookup(folder, ["词甲", "誤字", "无中译", "別訳"], contrast=False)
+    assert LINE1 in capsys.readouterr().out
+    more = write_needles(tmp_path / "m", "词乙\t別訳\n")
+    review.concordance(folder, sources, [], [extra, more], VOL)
+    review.lookup(folder, ["词甲", "誤字", "词乙", "別訳"], contrast=True)
+    assert LINE1 in capsys.readouterr().out
+    for invalid in (["词甲"], ["词甲", "別訳"]):
+        with pytest.raises(ValueError, match="词对"):
+            review.lookup(folder, invalid, contrast=True)
+        assert capsys.readouterr().out == ""
+
+
 def test_recollect_drops_stale_reverse_hits(corpus, tmp_path):
     review, sources, folder = corpus
     extra = write_needles(tmp_path / "n", "无中译\t別訳\n")
@@ -291,3 +328,54 @@ def test_collect_review_md_drops_normal_flags_but_keeps_evidence(
     assert not (folder / "matches.md").exists() and not (folder / "anchors.md").exists()
     log = capsys.readouterr().out
     assert "evidence.md" in log and "matches.md" not in log
+    assert "offset:limit" in log and f"1:{len(review_md.splitlines())}" in log
+
+
+def test_read_windows_cover_whole_report_without_splitting_lines(corpus):
+    review, _, _ = corpus
+    lines = ["头", "", "非常长" * 8, "末段", "尾", "又一行", "完"]
+    windows = list(review.windows("\n".join(lines), chars=16, rows=2))
+    assert windows == [(1, 2), (3, 1), (4, 2), (6, 2)]
+    assert [s for a, b in windows for s in lines[a - 1 : a - 1 + b]] == lines
+
+
+def test_collect_shares_signal_context_and_only_offers_safe_drafts(corpus, monkeypatch):
+    review, sources, folder = corpus
+    folder.mkdir()
+    xs = ["<p>同意！</p>", "<p>等一等！</p>", "<p>停！</p>", "<p>出发！</p>"]
+    ys = [*xs[:2], "<p>停下！</p>", xs[3]]
+    jp = ["いいぞ!!", "待て!!", "止まれ!!", "行け!!"]
+    sources.raw_lines[REL1] = xs, ys, jp
+    for root, rows in [(review.X, xs), (review.Y, ys)]:
+        (root / REL1).write_text("\n".join(rows), encoding="utf8")
+        with (root / REL2).open("a", encoding="utf8") as f:
+            f.write(xs[1] + "\n")
+    sources.pages = {"a": "いいぞ!!待て!!止まれ!!行け!!"}
+    findings = [
+        {
+            "file": FILE,
+            "line": 1,
+            "quote": "同意",
+            "confidence": "中",
+            "category": "误译存疑",
+            "issue": "核对",
+        }
+    ]
+    monkeypatch.setattr(review, "merge", lambda *a: (findings, []))
+    monkeypatch.setattr(review.vf, "verify", lambda *a: None)
+    monkeypatch.setattr(review, "Sources", lambda: sources)
+    monkeypatch.setattr(review, "trace", lambda *a: {3: ["旧规则出处"]})
+    monkeypatch.setattr(review.x2y, "load_rule_records", list)
+    plan = {"vol": VOL, "paired": True, "scopes": [[[FILE, 1, 4]]]}
+    review.collect(folder, plan, [], [])
+    report = (folder / "review.md").read_text(encoding="utf8")
+    assert "问叹数量不同 4 行" in report and "旧规则出处" in report
+    for i in (1, 4):
+        assert report.count(f"!S1_01-01:{i}") == 1
+    assert "!S1_01-01:2" not in report and "多处" in report
+    assert "!S1_01-01:3" not in report and xs[2] in report
+    for row in ys:
+        assert report.count(row) == 1
+    assert all(s in report for s in jp)
+    assert not (folder / "edits.tsv").exists()
+    assert json.loads((folder / "decisions.json").read_bytes())["accept"] == []

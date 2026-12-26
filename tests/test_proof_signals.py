@@ -284,3 +284,32 @@ def test_generate_partial_scope_and_jp_length_mismatch(tmp_path):
     assert "S9_99-01_A.xhtml:1" not in text
     assert "S9_99-01_A.xhtml:2" in text and "S9_99-01_A.xhtml:3" in text
     assert "L1-L2" in text
+
+
+def test_draft_only_doubles_matched_exclamations():
+    x = "<p>「还好吗？跑！快跑！停！！」</p>"
+    jp = "「大丈夫？走れ!!急げ！！止まれ!!」"
+    assert signals.propose(x, x, jp) == (
+        x,
+        "<p>「还好吗？跑！！快跑！！停！！」</p>",
+        "走れ!!急げ！！",
+    )
+    # 同一拟声词可在别卷长串末尾重现。按位置预填不能顺带改掉它。
+    draft = signals.propose("<p>铿！</p>", "<p>铿！</p>", "ガン!!")
+    assert draft is not None and draft[0] not in "<p>铿铿！</p>"
+    assert signals.propose(x, x.replace("跑", "走"), jp) is None
+    for cn, ja in [
+        ("好！", "いい？"),
+        ("好！", "いい!!待て!!"),
+        ("好！", "いい!!!"),
+        ("好？！", "いい?!!"),
+        ("好！", "いい！"),
+        ("好！", "!!"),
+        ("<ruby>跑<rt>跑！</rt></ruby>", "走れ!!"),
+        ("第.一！", "一番!!"),
+        ("好！", ""),
+        ("好！", None),
+        ("甲？乙！", "甲!!乙?"),
+    ]:
+        raw = f"<p>{cn}</p>"
+        assert signals.propose(raw, raw, ja) is None

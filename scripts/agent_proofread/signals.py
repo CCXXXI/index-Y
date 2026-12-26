@@ -6,10 +6,11 @@
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import jp_align
+from agent_proofread import apply_rules as ar
 
 # 仅收与中文量词有稳定对应关系的单位；泛用「つ」一对多噪声大，不收。
 UNIT_MAP = {
@@ -133,17 +134,76 @@ def line_signals(y: str, jp: str | None) -> list[Hit]:
     return sorted(unique.values(), key=lambda h: (h.start, h.end, h.kind))
 
 
-def generate(folder: Path, plan: dict, sources) -> Path:
+REASON = "按原文对应语气组补足双叹号。"
+_GROUP = re.compile(r"[！？!?]+")
+
+
+def propose(x: str, y: str, jp: str | None) -> tuple[str, str, str] | None:
+    """只预填同序、等组、唯一差异为单叹→双叹的纯文本段。原句和引用均取原串。"""
+    if not jp or x != y or "！" not in y or not re.fullmatch(r"<p>[^<>\t]+</p>", x):
+        return None
+    # 保留段落边界；短拟声词作为另一长串的后缀时不是同一落点。
+    old = x
+    if not ar.is_literal(old):
+        return None
+    cn = list(_GROUP.finditer(old))
+    ja = list(_GROUP.finditer(jp))
+    if len(cn) != len(ja):
+        return None
+    changed = []
+    for i, (left, right) in enumerate(zip(cn, ja, strict=True)):
+        if left[0].translate(_MARKS) == right[0].translate(_MARKS):
+            continue
+        if left[0] != "！" or right[0] not in ("!!", "！！"):
+            return None
+        changed.append(i)
+    if not changed:
+        return None
+    first = changed[0]
+    start = ja[first - 1].end() if first else 0
+    cite = jp[start : ja[changed[-1]].end()].lstrip("「")
+    if not re.fullmatch(r"[^「」；\t]+", cite) or not any(c.isalnum() for c in cite):
+        return None
+    new = old
+    for i in reversed(changed):
+        pos = cn[i].end()
+        new = new[:pos] + "！" + new[pos:]
+    return old, new, cite
+
+
+@dataclass
+class Screen:
+    summary: list[str] = field(default_factory=list)
+    hints: dict[tuple[str, int], str] = field(default_factory=dict)
+    drafts: dict[str, tuple[str, int, str, str, str]] = field(default_factory=dict)
+    index: list[str] = field(default_factory=list)
+
+    def restrict(self, counts):
+        """只展示 X 全库唯一的预填键。实审仍须复验每处管道命中。"""
+        for key, (rel, n, old, _, cite) in list(self.drafts.items()):
+            if counts[old] != {rel: 1}:
+                del self.drafts[key]
+                self.hints[rel, n] += "（X 多处或未命中，须手审）"
+            else:
+                self.hints[rel, n] += f" {key} 引「{cite}」"
+
+
+def scan(plan, sources) -> Screen:
     """只扫已冻结的正文主区间。正文不重复，问叹数量差集中列位置而不生成裁决。"""
     by_file = defaultdict(list)
     for scope in plan["scopes"]:
         for name, lo, hi in scope:
             by_file[name].append((lo, hi))
+    screen = Screen()
+    code = jp_align.vol_code(plan["vol"])
+    units = Counter(jp_align.unit_code(name) for name in by_file)
     counts = Counter()
     scanned = skipped = marked_lines = 0
     details, skipped_ranges, punctuation = [], [], []
     for name, ranges in by_file.items():
-        _, ys, jp = sources.lines(f"{plan['vol']}/OEBPS/Text/{name}")
+        rel = f"{plan['vol']}/OEBPS/Text/{name}"
+        unit = jp_align.unit_code(name)
+        xs, ys, jp = sources.lines(rel)
         size = sum(hi - lo + 1 for lo, hi in ranges)
         if not plan["paired"] or jp is None or len(jp) != len(ys):
             skipped += size
@@ -158,10 +218,11 @@ def generate(folder: Path, plan: dict, sources) -> Path:
                 y = jp_align.strip_line(ys[n - 1])
                 original = jp[n - 1]
                 hits = line_signals(y, original)
+                hints = [h.detail for h in hits]
                 if hits:
                     details.extend(
                         [
-                            f"{name}:{n} " + "；".join(h.detail for h in hits),
+                            f"{name}:{n} " + "；".join(hints),
                             f"Y {y}",
                             f"JP {original}",
                         ]
@@ -170,26 +231,42 @@ def generate(folder: Path, plan: dict, sources) -> Path:
                 cn, ja = y.translate(_MARKS), original.translate(_MARKS)
                 if cn and ja and any(cn.count(mark) != ja.count(mark) for mark in "!?"):
                     markers.append(str(n))
+                    draft = propose(xs[n - 1], ys[n - 1], original)
+                    if (
+                        draft
+                        and unit
+                        and units[unit] == 1
+                        and sources.contains(code, draft[2])
+                    ):
+                        key = f"!{unit}:{n}"
+                        screen.drafts[key] = (rel, n, *draft)
+                    hints.append("问叹差")
+                if hints:
+                    screen.hints[rel, n] = "；".join(hints)
         if markers:
             marked_lines += len(markers)
             punctuation.append(
                 f"{jp_align.unit_code(name) or name}:{','.join(markers)}"
             )
-    lines = [
+    screen.summary = [
         "# 机械线索（不作裁决，须核对原文及邻文）",
         f"主区间共 {scanned + skipped} 行；可直读扫描 {scanned} 行，未对齐/无直读 {skipped} 行（{len(skipped_ranges)} 个文件）。",
         "、".join(f"{label} {counts[k]} 处" for k, label in _LABELS.items()),
-        *details,
+        f"问叹数量不同 {marked_lines} 行。",
     ]
-    if punctuation:
-        lines += [
-            f"## 问叹数量不同 {marked_lines} 行（整行计数，含上列线索；核对断句及对应台词，用 context 批量回读）",
-            *punctuation,
-        ]
-    elif not details:
-        lines.append("本轮无可报告机械提示。")
+    if not screen.hints:
+        screen.summary.append("本轮无可报告机械提示。")
+    screen.index = [*screen.summary, *details, *punctuation]
     if skipped_ranges:
-        lines += ["## 未纳入机械扫描的范围（无行号直读）", *skipped_ranges]
+        skipped_info = ["## 未纳入机械扫描的范围（无行号直读）", *skipped_ranges]
+        screen.summary.extend(skipped_info)
+        screen.index.extend(skipped_info)
+    return screen
+
+
+def generate(folder: Path, plan: dict, sources, *, screen=None) -> Path:
+    if screen is None:
+        screen = scan(plan, sources)
     out = folder / "signals.md"
-    out.write_text("\n".join(lines) + "\n", encoding="utf8", newline="\n")
+    out.write_text("\n".join(screen.index) + "\n", encoding="utf8", newline="\n")
     return out

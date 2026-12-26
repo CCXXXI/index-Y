@@ -19,6 +19,7 @@ from agent_proofread.review import (
     X,
     Y,
     encode,
+    guide,
     merge,
     save,
     sha,
@@ -27,14 +28,14 @@ from agent_proofread.review import (
 from sync import x2y
 
 
-def decisions(folder, plan):
+def decisions(folder, plan, sources=None):
     findings, records = merge(folder, plan, [])
     if json.loads((folder / "findings.json").read_bytes()) != findings:
         raise ValueError("发现清单与验收结果不符，请重新 collect")
     doc = json.loads((folder / "decisions.json").read_bytes())
     if doc.keys() - {"accept", "reject", "replace", "correct", "bounds", "locate"}:
         raise ValueError("未知裁决字段")
-    tables, refs = sheet.read(folder, plan, doc, findings)
+    tables, refs = sheet.read(folder, plan, doc, findings, sources=sources or Sources())
     yes, no = doc["accept"], doc["reject"]
     if (
         not isinstance(yes, list)
@@ -143,7 +144,52 @@ def check_note(code, note, jp, sources, location, page):
     return cites
 
 
-def preflight(groups, bounds, keys, sources, locate):
+def check_local(plan, findings, doc, tables, refs, sources):
+    """先合报已知撞键和整条保留原引文的误采。复杂映射仍以实际命中逐处投射为准。"""
+    problems = []
+    linked = defaultdict(list)
+    main = jp_align.vol_code(plan["vol"])
+    for name, (rows, origins) in tables.items():
+        section = "_common" if name == "_common" else ar.resolve_vol(name)
+        path = ROOT / "rules" / f"{section}.tsv"
+        old_keys = {r[0] for r in ar.parse_tsv(path)} if path.exists() else set()
+        old_keys.difference_update(doc.get("replace", {}).get(name, []))
+        for old, new, _ in rows:
+            where = refs[name, old]
+            if old in old_keys:
+                problems.append(f"{where} 与既有规则撞 old：{old}；核对旧 Y 和 replace")
+            if name in (main, "_common"):
+                for tag in origins.get(old, "").split(","):
+                    linked[tag].append((old, new, where))
+    if not linked[""]:  # 无来源的三列表仍须由最终逐处归属判断。
+        for i in doc["accept"]:
+            f = findings[i - 1]
+            choices = linked[str(i)]
+            if not choices or not f["quote_ok"] or f["found_at"] != f["found_end"]:
+                continue
+            quote = f["quote"]
+            if not all(
+                old == quote and quote in new and not re.search(r"[<>&]", new)
+                for old, new, _ in choices
+            ):
+                continue
+            rel = f"{plan['vol']}/OEBPS/Text/{f['file']}"
+            xs, ys, _ = sources.lines(rel)
+            n = f["found_at"] - 1
+            if (
+                xs[n] == ys[n]
+                and ys[n].count(quote) == 1
+                and vf.strip_cn(ys[n]).count(vf.strip_cn(quote)) == 1
+            ):
+                places = "、".join(where for _, _, where in choices)
+                problems.append(
+                    f"{places} 发现 {i} 对应引文未改：新串仍含完整旧引文，核对候选和编号"
+                )
+    if problems:
+        raise ValueError("本地核验失败（全语料扫描前）：\n" + "\n".join(problems))
+
+
+def preflight(groups, bounds, keys, sources, locate, targets):
     """每条候选逐行验页，汇总全部失败；回放只使用已核实的引文，不能从理由中另取。"""
     items, problems = ar.scan_corpus(groups, bounds)
     fallback = defaultdict(dict)
@@ -155,6 +201,11 @@ def preflight(groups, bounds, keys, sources, locate):
         _, _, jp = sources.lines(rel)
         for key, positions in spots.items():
             note = keys[key][2]
+            if key in targets and (
+                len(positions) != 1
+                or (rel, raw.count("\n", 0, positions[0][0]) + 1) != targets[key]
+            ):
+                problems.append(f"预填候选存在未确认落点：{rel} {key[1]}，请显式定界")
             for n in sorted({raw.count("\n", 0, a) + 1 for a, _ in positions}):
                 page = locate.get(f"{path.name}:{n}")
                 try:
@@ -281,7 +332,9 @@ def simulate(folder, doc, sources, tables):
                 )
             return seqs[vol]
 
-        items, fallback = preflight(groups, bounds, keys, sources, locate)
+        items, fallback = preflight(
+            groups, bounds, keys, sources, locate, doc.get("targets", {})
+        )
         for vol, path, raw, spots in items:
             if vol not in groups and "*" not in groups:
                 continue
@@ -376,8 +429,9 @@ def preview(folder, plan, since=None):
     inputs = input_id(folder)
     identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
     previous = reports.snapshot(folder, since, identity) if since is not None else None
-    findings, doc, models, tables, refs = decisions(folder, plan)
     sources = Sources()
+    findings, doc, models, tables, refs = decisions(folder, plan, sources)
+    check_local(plan, findings, doc, tables, refs, sources)
     code = jp_align.vol_code(plan["vol"])
     result = simulate(folder, doc, sources, tables)
     result.update(
@@ -414,7 +468,8 @@ def preview(folder, plan, since=None):
     save(folder / "previews" / f"{token}.json", raw)
     save(folder / "preview.json", raw)
     print(header)
-    print("连读 preview.md 及其中邻文" if since is None else "对照已审版复核 delta.md")
+    report = "preview.md" if since is None else "delta.md"
+    guide(folder / report, materials[report].decode())
     print(f"修改后 preview {folder} --since {token}")
     print(f"确认后 apply {folder} --approve {token}")
 

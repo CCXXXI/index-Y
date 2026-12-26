@@ -418,6 +418,46 @@ def test_simulate_success_double_simulation_and_files(env):
     assert (root / "index-X/EPUB" / REL1).read_text(encoding="utf-8") == DEFAULT_X1
 
 
+def test_local_problems_collected_before_corpus_scan(env, monkeypatch):
+    _, folder, make_sources = env
+    bad = folder / "candidates/S1_01.tsv"
+    bad.write_text(
+        HEADER.rstrip()
+        + "\t来源\n前\t前缀\t原文「前」；改。\tP\n共用\t共用左右\t原文「共有」；改。\t1\n",
+        encoding="utf8",
+    )
+    f = {
+        "file": F1,
+        "line": 3,
+        "quote": "共用",
+        "quote_ok": True,
+        "found_at": 3,
+        "found_end": 3,
+    }
+    doc = base_doc()
+    tables, refs = batch.sheet.read(folder, {"vol": VOL1}, doc, [f])
+    (folder / "accepted.json").write_text("[]", encoding="utf8")
+    monkeypatch.setattr(batch, "input_id", lambda *args: "identity")
+    monkeypatch.setattr(batch, "decisions", lambda *args: ([f], doc, [], tables, refs))
+    monkeypatch.setattr(batch, "Sources", make_sources)
+    monkeypatch.setattr(
+        ar, "scan_corpus", lambda *args: pytest.fail("本地已能查出的错误不应整批扫描")
+    )
+    with pytest.raises(ValueError) as exc:
+        batch.preview(folder, {"vol": VOL1, "base": "base"})
+    assert "撞 old" in str(exc.value) and "发现 1" in str(exc.value)
+    assert "S1_01.tsv:3" in str(exc.value)
+    assert not (folder / "preview.json").exists()
+
+
+def test_selected_draft_cannot_hit_another_location(env):
+    _, folder, make_sources = env
+    write_candidates(folder, "S1_01", [("同文", "异文", "原文「いる」；改。")])
+    doc = base_doc(targets={(VOL1, "同文"): (REL1, 4)})
+    with pytest.raises(ValueError, match="预填.*落点"):
+        simulate(folder, doc, make_sources())
+
+
 def test_simulate_precompiles_patterns_once(env, monkeypatch):
     root, folder, make_sources = env
     for i in range(3, 8):

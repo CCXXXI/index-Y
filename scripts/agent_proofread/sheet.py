@@ -5,11 +5,12 @@ from pathlib import Path
 
 import jp_align
 from agent_proofread import apply_rules as ar
+from agent_proofread import signals
 
 HEADER = "来源\t旧\t新\t引文\t理由"
 
 
-def read(folder, plan, choices, findings):
+def read(folder, plan, choices, findings, *, sources=None):
     """短表以显式来源报采纳，不从建议或未拒绝编号推断。绝不回写另一种输入。"""
     sheet = folder / "edits.tsv"
     paths = sorted((folder / "candidates").glob("*.tsv"))
@@ -33,9 +34,30 @@ def read(folder, plan, choices, findings):
     code = jp_align.vol_code(plan["vol"])
     if not code:
         raise ValueError("无法解析编辑表主卷码")
+    drafts = None
     for n, line in enumerate(lines[1:], 2):
         where = f"edits.tsv:{n}"
         key, *fields = line.split("\t")
+        if key.startswith("!") and not fields:
+            if drafts is None:
+                drafts = signals.scan(plan, sources).drafts
+            unit, _, numbers = key.partition(":")
+            for number in numbers.split(","):
+                anchor = f"{unit}:{number}"
+                if anchor not in drafts:
+                    raise ValueError(f"{where} 无此预填位置或重复选取：{anchor}")
+                rel, lineno, old, new, cite = drafts.pop(anchor)
+                if f"{Path(rel).name}:{lineno}" in choices.get(
+                    "locate", {}
+                ) or old in choices.get("bounds", {}):
+                    raise ValueError(f"{where} 错位或定界须改用显式候选：{anchor}")
+                rows, origins = tables.setdefault(code, ([], {}))
+                note = f"原文「{cite}」；{signals.REASON}"
+                rows.append((old, new, note))
+                origins[old] = "P"
+                refs[code, old] = f"{where} {anchor} {note}"
+                choices.setdefault("targets", {})[plan["vol"], old] = (rel, lineno)
+            continue
         if re.fullmatch(r"-[1-9][0-9]*", key) and len(fields) == 1:
             if key[1:] in choices["reject"]:
                 raise ValueError(f"{where} 重复不采：{key}")

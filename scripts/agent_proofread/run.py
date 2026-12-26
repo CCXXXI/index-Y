@@ -381,8 +381,34 @@ def main():
     for stage in ("collect", "lookup", "context", "preview", "apply", "finish"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
+        if stage in ("collect", "lookup", "context"):
+            cmd.set_defaults(words=None, report=stage == "collect", contrast=False)
+            cmd.add_argument(
+                "--around", type=int, default=2, help="基线前后各补几行，默认 2"
+            )
+            if stage != "context":
+                cmd.add_argument(
+                    "--context", dest="positions", nargs="+", help="同时回读指定位置"
+                )
+                cmd.add_argument(
+                    "--contrast",
+                    action="store_true",
+                    help="按中日词对查异文，不指定词时用全部已登记词对",
+                )
+            if stage != "collect":
+                cmd.add_argument(
+                    "--report",
+                    action="store_true",
+                    help="长输出写入本轮独立查询报告并列出并读范围",
+                )
         if stage == "collect":
             cmd.add_argument("receipts", type=Path, nargs="*")
+            cmd.add_argument(
+                "--lookup",
+                dest="words",
+                nargs="+",
+                help="收齐后把指定词的证据写入独立查询报告",
+            )
             cmd.add_argument(
                 "--needles",
                 type=Path,
@@ -392,16 +418,13 @@ def main():
             )
         elif stage == "lookup":
             cmd.add_argument(
-                "words", nargs="+", help="本轮已索引的中文引文、词或日文锚点"
+                "words", nargs="*", help="本轮已索引的中文引文、词或日文锚点"
             )
         elif stage == "context":
             cmd.add_argument(
                 "positions",
                 nargs="+",
                 help="单元码或文件名:行号（可用起行-末行、逗号并列）",
-            )
-            cmd.add_argument(
-                "--around", type=int, default=2, help="基线前后各补几行，默认 2"
             )
         elif stage == "preview":
             cmd.add_argument("--since", help="与本轮已审预览指纹对比，另生成 delta.md")
@@ -427,14 +450,15 @@ def main():
     folder = args.folder.resolve(strict=True)
     if folder.parent != ROUNDS:
         raise ValueError("不属于本仓库的校对轮次目录")
-    if args.stage == "collect":
-        return review.collect(folder, frozen(folder), args.receipts, args.needles)
-    if args.stage == "lookup":
-        frozen(folder)
-        return review.lookup(folder, args.words)
-    if args.stage == "context":
-        frozen(folder)
-        return review.context(args.positions, args.around)
+    if args.stage in ("collect", "lookup", "context"):
+        if args.stage == "lookup" and not args.words and not args.contrast:
+            p.error("lookup 需要查询词或 --contrast")
+        plan = frozen(folder)
+        if args.stage == "collect":
+            review.collect(folder, plan, args.receipts, args.needles)
+        return review.query(
+            folder, args.words, args.positions, args.around, args.report, args.contrast
+        )
     if args.stage == "preview":
         return batch.preview(folder, frozen(folder), args.since)
     if args.stage == "apply":
