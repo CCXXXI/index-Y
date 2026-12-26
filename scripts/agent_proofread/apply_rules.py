@@ -40,15 +40,20 @@ RULES_DIR = ROOT / "rules"
 HEADER = "旧\t新\t注释"
 
 
-def parse_tsv(path: Path) -> list[tuple[str, str, str]]:
+def parse_tsv(path: Path, *, origins=None) -> list[tuple[str, str, str]]:
     lines = path.read_text(encoding="utf-8-sig").splitlines()
-    if not lines or lines[0] != HEADER:
+    # 仅整轮候选可带第四列；不改变生产规则和单卷命令的严格三列契约。
+    tagged = origins is not None and lines and lines[0] == HEADER + "\t来源"
+    if not tagged and (not lines or lines[0] != HEADER):
         sys.exit(f"{path}: 首行须为表头「{HEADER}」")
+    width = 4 if tagged else 3
     out = []
     for lineno, raw in enumerate(lines[1:], 2):
         fields = raw.split("\t")
-        if len(fields) != 3:
-            sys.exit(f"{path}:{lineno}: 字段数 {len(fields)} ≠ 3")
+        if len(fields) != width:
+            sys.exit(f"{path}:{lineno}: 字段数 {len(fields)} ≠ {width}")
+        if tagged:
+            origins[fields[0]] = fields[3]
         out.append((fields[0], fields[1], fields[2]))
     return out
 

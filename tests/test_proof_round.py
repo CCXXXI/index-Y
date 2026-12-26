@@ -309,7 +309,8 @@ def test_misalignment_requires_current_original_page(repo):
     decisions["locate"] = {f"{FILE}:2": "text/page.xhtml"}
     dump(folder / "decisions.json", decisions)
     run(repo, "preview", folder)
-    assert "text/page.xhtml" in (folder / "preview.md").read_text(encoding="utf8")
+    report = (folder / "preview.md").read_text(encoding="utf8")
+    assert "text/page.xhtml" in report and "誤字" in report and "ずれ" not in report
 
 
 def test_unpaired_zero_findings_and_no_fake_fix(repo):
@@ -395,3 +396,239 @@ def test_explicit_bounds_replacement_and_interrupted_commit(repo):
     run(repo, *command)
     assert git(repo, "rev-parse", "HEAD~2") == before
     assert "#说明\t\t" in (repo / "rules" / f"{VOL}.tsv").read_text(encoding="utf8")
+
+
+def collect_wave(repo, *, more=(), needles=()):
+    folder = prepare(repo)
+    a, b = receipts(folder)
+    findings = a["result"]["findings"]
+    findings.extend({**findings[0], **fields} for fields in more)
+    path = folder / "wave.json"
+    dump(path, [a, b])
+    args = []
+    for i, data in enumerate(needles):
+        file = folder / f"needles-{i}.txt"
+        write(file, data)
+        args.extend(["--needles", file])
+    run(repo, "collect", folder, path, *args)
+    candidates(folder)
+    return folder
+
+
+def text(folder, name):
+    return (folder / name).read_text(encoding="utf8")
+
+
+def test_indexed_evidence_keeps_reverse_only_hits_and_all_anchors(repo):
+    folder = collect_wave(
+        repo,
+        more=[{"quote": "旧词"}, {"quote": "旧词</p>\n<p>共用"}],
+        needles=["错字\t誤字\n错字错字\n", "错字\t共有\n旧字\n"],
+    )
+    review = text(folder, "review.md")
+    assert review.count("<p>开头错字错字旧词</p>") == 1
+    assert "块 1：已读" in review and "块 2：已读" in review
+    matches = text(folder, "matches.md")
+    assert "错字：X 2 / Y 2" in matches and "旧字：X 1 / Y 0" in matches
+    assert matches.count("<p>前错字错字旧字</p>") == 1
+    assert matches.count("<p>开头错字错字旧词</p>") == 1
+    lines = matches.splitlines()
+    ref = next(s for s in lines if s.startswith(r"旧词</p>\n<p>共用：X 0 / Y 1 → "))
+    assert [lines[int(n) - 1].split()[0] for n in ref.split(" → ")[1].split(",")] == [
+        "S1_01-01:2",
+        "S1_01-01:3",
+    ]
+    anchors = text(folder, "anchors.md")
+    assert "誤字" in anchors and "共有" in anchors and "text/page.xhtml" in anchors
+    assert "S1_02-01_Test.xhtml" in anchors and "<p>另卷</p>" in anchors
+    assert "<p>共用</p>" in anchors and "对齐" in anchors
+    # 日文单元中出现、中文没有任何关键词的行也须被找回。
+    assert "另卷" not in matches
+    run(repo, "collect", folder)
+    assert "另卷" not in text(folder, "anchors.md")
+
+
+def test_batch_context_is_read_only_and_merges_windows(repo):
+    folder = collect_wave(repo)
+    original = {f: f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+    output = run(
+        repo,
+        "context",
+        folder,
+        "S1_02-01:2",
+        "S1_01-01:2-3",
+        f"{FILE}:2",
+        "--around",
+        "0",
+    )
+    assert output.count("开头错字错字旧词") == 1 and "前错字错字旧字" in output
+    assert "S1_02-01:2 Y <p>另卷</p>" in output and output.count("JP 誤字") == 2
+    assert output.count("JP 共有") == 1 and "</body>" not in output
+    assert "JP 共有" in run(repo, "context", folder, "S1_02-01:2")
+    for ref in ("S1_01-01:3-1", "S1_01-01:5", "S1_02-01:0", "S1_99-01:1", "../x:1"):
+        run(repo, "context", folder, ref, error="位置")
+    assert original == {f: f.read_bytes() for f in folder.rglob("*") if f.is_file()}
+    assert not git(repo, "status", "--porcelain")
+
+
+SOURCED = HEADER.rstrip("\n") + "\t来源\n"
+
+
+def test_source_links_follow_changed_quotes_not_whole_line(repo):
+    folder = collect_wave(repo, more=[{"quote": "开头错字"}])
+    dump(folder / "decisions.json", {"accept": [1, 2], "reject": {}})
+    main = folder / "candidates/S1_01.tsv"
+    common = folder / "candidates/_common.tsv"
+    write(
+        main,
+        SOURCED
+        + "错字\t正字\t原文「誤字」；改。\t1,2\n旧字\t新字\t原文「誤字」；另改。\tP\n",
+    )
+    write(common, SOURCED + "共用\t共通\t原文「共有」；同题。\t2\n")
+    log = run(repo, "preview", folder)
+    doc = json.loads(text(folder, "preview.json"))
+    same = sorted((h["offset"], h["reported"]) for h in doc["hits"] if h["line"] == 2)
+    assert same == [(4, [1, 2]), (6, [1]), (8, [])]
+    assert "上报原位 2、同题扩查 1、主审补正 1" in log
+    assert "上报原位 0、同题扩查 1、主审补正 0" in log
+    assert "上报 2 项，采纳 2 项；3 条规则，5 次命中，变更 3 行" in log
+    preview = text(folder, "preview.md")
+    assert "前错字错字旧字" in preview and "开头正字正字新字" in preview
+    assert preview.count("S1_01.tsv:2 ") == 2 and "S1_01.tsv:3 " in preview
+    assert preview.count("_common.tsv:2 ") == 2
+    assert "<p>另卷</p>" in text(folder, "context.md")
+    # 第一处只关联 1；同行另一处虽标了 2，却未触及引文。
+    valid = text(folder, "candidates/S1_01.tsv")
+    write(main, valid.replace("1,2", "1").replace("\tP\n", "\t2\n"))
+    run(repo, "preview", folder, error="发现 2")
+    for tag in ("1,1", "0", "1,3", "", "主审"):
+        write(main, valid.replace("1,2", tag))
+        run(repo, "preview", folder, error="来源")
+    write(main, valid)
+    run(repo, "apply", folder, "--approve", sha(text(folder, "preview.json")))
+    assert text(repo, f"rules/{VOL}.tsv").endswith(
+        "错字\t正字\t原文「誤字」；改。\n旧字\t新字\t原文「誤字」；另改。\n"
+    )
+
+
+def test_three_columns_leave_unexplained_hits_unassigned(repo):
+    # 附带卷无直读，不能丢掉核实过的实际原文页。
+    dump(
+        repo.parent / "index-jp/.cache/bw_aligned/manifest.json",
+        {CODE: {"status": "pass", "units": 1}},
+    )
+    folder = collect_wave(repo)
+    log = run(repo, "preview", folder)
+    assert "未标来源 1" in log
+    assert "主审补正 0" in log
+    assert "回查原文页 text/page.xhtml：誤字共有" in text(folder, "preview.md")
+
+
+def test_preview_flags_markup_changes_for_editor(repo):
+    folder = collect_wave(repo)
+    run(repo, "preview", folder)
+    token = sha(text(folder, "preview.json"))
+    write(
+        folder / "candidates/S1_01.tsv",
+        HEADER + "错字\t<ruby>正字<rt>读音</rt></ruby>\t原文「誤字」；修订注音。\n",
+    )
+    log = run(repo, "preview", folder, "--since", token)
+    for output in (log, text(folder, "preview.md"), text(folder, "delta.md")):
+        assert f"标记或 ruby 变化：{FILE}:2" in output
+
+
+def test_preview_since_compares_by_location_and_binds_review(repo):
+    folder = collect_wave(repo)
+    main = folder / "candidates/S1_01.tsv"
+    common = folder / "candidates/_common.tsv"
+    old = common.read_bytes()
+    run(repo, "preview", folder)
+    first = sha(text(folder, "preview.json"))
+    common.unlink()  # 余下规则重编号，不算改写；已撤销的邻行仍影响连读。
+    run(repo, "preview", folder, "--since", first)
+    delta = text(folder, "delta.md")
+    assert first in delta and "新增 0、变动 0、撤销 2" in delta
+    assert "<p>共通</p>" in delta and "<p>共用</p>" in delta
+    assert "<p>开头正字正字旧词</p>" in delta
+    second = sha(text(folder, "preview.json"))
+    common.write_bytes(old)
+    write(main, HEADER + "错字\t正字\t原文「誤字」；补充理由。\n")
+    run(repo, "preview", folder, "--since", second)
+    delta = text(folder, "delta.md")
+    assert "新增 2、变动 1、撤销 0" in delta and "补充理由" in delta
+    run(repo, "preview", folder, "--since", first)
+    assert "新增 0、变动 1、撤销 0" in text(folder, "delta.md")
+    # 只改来源也要交复核；候选文件行号不参与差异认定。
+    write(common, SOURCED + "共用\t共通\t原文「共有」；术语。\tP\n")
+    run(repo, "preview", folder, "--since", sha(text(folder, "preview.json")))
+    delta = text(folder, "delta.md")
+    assert "新增 0、变动 2、撤销 0" in delta and "来源=P" in delta
+    token = sha(text(folder, "preview.json"))
+    run(repo, "preview", folder, "--since", "0" * 64, error="对比基准")
+    assert token == sha(text(folder, "preview.json"))
+    run(repo, "apply", folder, "--approve", first, error="指纹")
+    for report in ("context.md", "delta.md"):
+        data = (folder / report).read_bytes()
+        write(folder / report, "变动")
+        run(repo, "apply", folder, "--approve", token, error="报告")
+        (folder / report).write_bytes(data)
+    assert not git(repo, "status", "--porcelain")
+    run(repo, "apply", folder, "--approve", token)
+
+
+@pytest.mark.parametrize("side", ["before", "after", "line", "rules"])
+def test_actual_git_lines_fail_closed_even_when_counts_and_hashes_match(repo, side):
+    folder = collect_wave(repo)
+    run(repo, "preview", folder)
+    data = json.loads(text(folder, "preview.json"))
+    if side == "rules":
+        data["rules"][0]["note"] += "错误"
+    elif side == "line":
+        data["rows"][0]["line"] += 10
+    else:
+        data["rows"][0][side] += " "
+    # 保持文件摘要、行数和候选不变，只替换预览账目，真实发布必须拒绝并回滚。
+    dump(folder / "preview.json", data)
+    token = sha(text(folder, "preview.json"))
+    run(repo, "apply", folder, "--approve", token, error="Git 逐行")
+    assert not git(repo, "status", "--porcelain")
+    assert not (folder / "applied.json").exists()
+
+
+def test_mixed_origin_cross_line_and_new_rule_table(repo):
+    folder = collect_wave(repo, more=[{"quote": "旧词共用", "jp_evidence": "共有"}])
+    dump(folder / "decisions.json", {"accept": [1, 2], "reject": {}})
+    common = folder / "candidates/_common.tsv"
+    common.unlink()
+    run(repo, "preview", folder, error="发现 2")
+    write(common, SOURCED + "共用\t共通\t原文「共有」；另有补正。\t2,P\n")
+    write(
+        folder / "candidates/S1_02.tsv",
+        SOURCED + "另卷\t他卷\t原文「誤字」；补正。\tP\n",
+    )
+    log = run(repo, "preview", folder)
+    assert "合并修订 1" in log and "其他分卷 1" in log
+    token = sha(text(folder, "preview.json"))
+    run(repo, "apply", folder, "--approve", token)
+    run(repo, "finish", folder, "--model", "editor", "--commit")
+    assert (
+        text(repo, "rules/【S1_02】测试.tsv")
+        == HEADER + "另卷\t他卷\t原文「誤字」；补正。\n"
+    )
+
+
+def test_since_rejects_invalid_baseline_and_changed_collateral_original(repo):
+    folder = collect_wave(repo)
+    run(repo, "preview", folder)
+    token = sha(text(folder, "preview.json"))
+    archive = folder / "previews" / f"{token}.json"
+    raw = archive.read_bytes()
+    archive.write_bytes(raw + b" ")
+    run(repo, "preview", folder, "--since", token, error="对比基准")
+    archive.write_bytes(raw)
+    write(repo.parent / "index-jp/【S1_02】测试/text/page.xhtml", "同页新语境。共有")
+    run(repo, "preview", folder, "--since", token, error="对比基准")
+    assert sha(text(folder, "preview.json")) == token
+    run(repo, "preview", folder)
+    assert sha(text(folder, "preview.json")) != token
+    assert not (folder / "delta.md").exists()

@@ -10,6 +10,7 @@ from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
+from agent_proofread import reports
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -80,13 +81,15 @@ def candidates(folder, doc, stage):
     changed = {}
     replace = doc.get("replace", {})
     anchored = doc.get("bounds", {})
+    allowed = {str(i) for i in doc["accept"]} | {"P"}
     shutil.copytree(ROOT / "rules", stage)
     for path in sorted((folder / "candidates").glob("*.tsv")):
         name = path.stem
         section = "*" if name == "_common" else ar.resolve_vol(name)
         if section in groups or (section != "*" and name != jp_align.vol_code(section)):
             raise ValueError(f"按卷码或 _common 命名候选：{name}")
-        rows = ar.parse_tsv(path)
+        origins = {}
+        rows = ar.parse_tsv(path, origins=origins)
         ar.validate(rows)
         groups[section] = rows
         target = stage / (("_common" if section == "*" else section) + ".tsv")
@@ -102,7 +105,18 @@ def candidates(folder, doc, stage):
                 if not isinstance(literal, str) or not literal or "\n" in literal:
                     raise ValueError("定界片段须为单行非空字面值")
                 bounds[section, old] = literal
-            rules.append({"section": name, "old": old, "new": new, "note": note})
+            tags = origins[old].split(",") if old in origins else []
+            if set(tags) - allowed or len(set(tags)) != len(tags):
+                raise ValueError(f"{name} 来源须为不重复的采纳编号或 P：{old}")
+            rules.append(
+                {
+                    "section": name,
+                    "old": old,
+                    "new": new,
+                    "note": note,
+                    "origin": sorted(tags),
+                }
+            )
     if set(replace) - {r["section"] for r in rules} or set(anchored) - {
         o for _, o in bounds
     }:
@@ -114,7 +128,7 @@ def check_note(code, note, jp, sources, location, page):
     if code in sources.exempt and code not in sources.pages:
         if not note.strip():
             raise ValueError(f"{location} 缺少豁免卷修订理由")
-        return
+        return []
     prefix, _, reason = note.partition("；")
     cites = re.findall("「([^」]+)」", prefix)
     if not cites or not reason.strip():
@@ -124,6 +138,7 @@ def check_note(code, note, jp, sources, location, page):
             page is None and jp is not None and cite not in jp
         ):
             raise ValueError(f"{location} 日文依据未在原文页和对应行核实：{cite}")
+    return cites
 
 
 def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, locate):
@@ -150,6 +165,7 @@ def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, lo
     hits = []
     edits = []
     affected = set()
+    fallback = defaultdict(dict)
     for key, positions in spots.items():
         idx, new, note = keys[key]
         for (a, b), (start, end), (lo, hi) in zip(
@@ -165,13 +181,22 @@ def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, lo
             ):
                 raise ValueError(f"{place} 候选无独立修订或终态不符：{key[1]}")
             page = locate.get(f"{path.name}:{line}")
-            check_note(code, note, jp[line - 1] if jp else None, sources, place, page)
+            cites = check_note(
+                code, note, jp[line - 1] if jp else None, sources, place, page
+            )
+            if page is not None or jp is None:
+                for cite in cites:
+                    for name, excerpt in sources.contexts(code, cite, page):
+                        fallback[line][f"回查原文页 {name}：{excerpt}"] = None
+            y_start = start - before.rfind("\n", 0, start) - 1
             hits.append(
                 {
                     "rule": idx,
                     "path": rel,
                     "line": line,
                     "offset": a - raw.rfind("\n", 0, a) - 1,
+                    "y_span": [y_start, y_start + end - start],
+                    "reported": [],
                 }
             )
             affected.add(line)
@@ -196,6 +221,10 @@ def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, lo
         }
         for n in sorted(affected)
     ]
+    for row in rows:
+        n = row["line"]
+        if jp is None or f"{path.name}:{n}" in locate:
+            row["fallback"] = "\n".join(fallback[n]) or "无原文豁免"
     return hits, rows, sha(after.encode())
 
 
@@ -245,17 +274,16 @@ def simulate(folder, doc, sources):
     return {"files": files, "hits": hits, "rows": rows, "rules": rules}
 
 
-def preview(folder, plan):
-    inputs = input_id(folder)
-    findings, doc, models = decisions(folder, plan)
-    sources = Sources()
-    code = jp_align.vol_code(plan["vol"])
-    result = simulate(folder, doc, sources)
+def attribute(result, findings, doc, plan, sources):
+    """单独代入每处真实 Y 区间，确认采纳引文确被该处改动，不以同行变化归因。"""
+    by_line = defaultdict(list)
+    for hit in result["hits"]:
+        by_line[hit["path"], hit["line"]].append(hit)
     rows = {(r["path"], r["line"]): r for r in result["rows"]}
     locate = doc.get("locate", {})
     if set(locate) - {f"{Path(path).name}:{line}" for path, line in rows}:
         raise ValueError("回查原文页没有相应修订位置")
-    for i in doc["accept"]:
+    for i in sorted(doc["accept"]):
         f = findings[i - 1]
         evidence = f.get("jp_evidence")
         page = locate.get(f"{f['file']}:{f['line']}")
@@ -268,29 +296,56 @@ def preview(folder, plan):
                     not f["jp_ok"]
                     or f.get("jp_flex")
                     or (page is None and f["jp_on_line"] is False)
-                    or not sources.contains(code, vf.norm_jp(evidence), page)
+                    or not sources.contains(result["code"], vf.norm_jp(evidence), page)
                 )
             )
         ):
             raise ValueError(f"发现 {i} 引文未核实或错行，先校正或不采")
         rel = f"{plan['vol']}/OEBPS/Text/{f['file']}"
-        related = [
-            rows[rel, n]
-            for n in range(f["line"], f["found_end"] + 1)
-            if (rel, n) in rows
-        ]
-        if not related or (
-            f["found_at"] == f["found_end"]
-            and all(
-                vf.strip_cn(r["before"]).count(vf.strip_cn(f["quote"]))
-                <= vf.strip_cn(r["after"]).count(vf.strip_cn(f["quote"]))
-                for r in related
-            )
-        ):
-            raise ValueError(f"发现 {i} 对应引文未改，核对候选或补足引文")
+        _, ys, _ = sources.lines(rel)
+        start = f["line"]
+        before = ys[start - 1 : f["found_end"]]
+        after = before.copy()
+        needle = vf.strip_cn(f["quote"])
+
+        def occurrences(lines, needle=needle):
+            return vf.strip_cn("\n".join(lines)).count(needle)
+
+        original = occurrences(before)
+        linked = False
+        for k, line in enumerate(before):
+            key = (rel, start + k)
+            if key not in rows:
+                continue
+            after[k] = rows[key]["after"]
+            for hit in by_line[key]:
+                rule = result["rules"][hit["rule"] - 1]
+                if rule["origin"] and str(i) not in rule["origin"]:
+                    continue
+                a, b = hit["y_span"]
+                single = before.copy()
+                single[k] = line[:a] + rule["new"] + line[b:]
+                if occurrences(single) < original:
+                    hit["reported"].append(i)
+                    linked = True
+        if not needle or not linked or occurrences(after) >= original:
+            raise ValueError(f"发现 {i} 对应引文未改或来源不符，核对候选和编号")
+
+
+def preview(folder, plan, since=None):
+    inputs = input_id(folder)
+    identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
+    previous = reports.snapshot(folder, since, identity) if since is not None else None
+    findings, doc, models = decisions(folder, plan)
+    sources = Sources()
+    code = jp_align.vol_code(plan["vol"])
+    result = simulate(folder, doc, sources)
     result.update(
+        identity=identity,
         code=code,
         base=plan["base"],
+        locate=doc.get("locate", {}),
+        correct=doc.get("correct", {}),
         models=models,
         accepted=len(doc["accept"]),
         rejected={
@@ -299,35 +354,31 @@ def preview(folder, plan):
         },
         replace=doc.get("replace", {}),
     )
+    attribute(result, findings, doc, plan, sources)
     result["sources"] = source_id(
         {code} | {jp_align.vol_code(h["path"]) for h in result["hits"]}
     )
+    header = summary(result, details=False)
+    materials = reports.render(result, sources, header, since, previous)
     if inputs != input_id(folder) or source_id([code]) != plan["original"]:
         raise ValueError("预览期间材料或原文漂移")
     result["inputs"] = inputs
-    lines = [summary(result)]
-    for r in result["rows"]:
-        page = locate.get(f"{Path(r['path']).name}:{r['line']}")
-        lines.extend(
-            [
-                "",
-                f"{r['path']}:{r['line']}",
-                f"X {r['x']}",
-                f"- {r['before']}",
-                f"+ {r['after']}",
-                f"JP 回查原文页 {page}"
-                if page
-                else f"JP {r['jp'] if r['jp'] is not None else '无直读，逐处检索或核实豁免'}",
-            ]
-        )
-    data = "\n".join(lines).encode()
-    result["report"] = sha(data)
-    save(folder / "preview.md", data)
-    save(folder / "preview.json", encode(result))
-    print(lines[0])
+    result["reports"] = {name: sha(data) for name, data in materials.items()}
+    raw = encode(result)
+    token = sha(raw)
+    (folder / "previews").mkdir(exist_ok=True)
+    for name, data in materials.items():
+        save(folder / name, data)
+    if since is None:
+        (folder / "delta.md").unlink(missing_ok=True)
+    save(folder / "previews" / f"{token}.json", raw)
+    save(folder / "preview.json", raw)
+    print(header)
     print(
-        f"审阅 preview.md、候选及不采理由，确认后 apply {folder} --approve {sha(encode(result))}"
+        "审阅 preview.md 和 context.md" if since is None else "对照已审版复核 delta.md"
     )
+    print(f"修改后 preview {folder} --since {token}")
+    print(f"确认后 apply {folder} --approve {token}")
 
 
 def input_id(folder):
@@ -341,7 +392,7 @@ def input_id(folder):
     return sha(encode({k: sha((folder / k).read_bytes()) for k in files}))
 
 
-def summary(doc):
+def summary(doc, *, details=True):
     hits, rows = doc["hits"], doc["rows"]
     vols = {jp_align.vol_code(h["path"]) for h in hits} - {doc["code"]}
     count = doc["accepted"]
@@ -349,15 +400,39 @@ def summary(doc):
     result = [
         f"上报 {count + len(rejected)} 项，采纳 {count} 项；{len(doc['rules'])} 条规则，{len(hits)} 次命中，变更 {len(rows)} 行。"
     ]
+    sections = Counter(r["section"] for r in doc["rules"])
+    common, local = sections["_common"], sections[doc["code"]]
+    result.append(
+        f"规则：本卷 {local}、其他分卷 {sections.total() - common - local}、通用 {common}。"
+    )
     for main, label in [(True, doc["code"]), (False, f"附带 {len(vols)} 卷")]:
         n, l = (
             sum((jp_align.vol_code(r["path"]) == doc["code"]) == main for r in group)
             for group in (hits, rows)
         )
-        result.append(f"{label}：{n} 处、{l} 行。")
+        origins = Counter(
+            reports.source(h["reported"], doc["rules"][h["rule"] - 1])
+            for h in hits
+            if (jp_align.vol_code(h["path"]) == doc["code"]) == main
+        )
+        split = "、".join(
+            f"{k} {origins[k]}"
+            for k in reports.ORIGINS
+            if origins[k] or k in reports.ORIGINS[:3]
+        )
+        result.append(f"{label}：{n} 处、{l} 行。{split}。")
     result.extend(f"不采第 {i} 项：{text}" for i, text in rejected.items())
     for sec, olds in doc["replace"].items():
         result.extend(f"{sec} 取代旧规则：{o}" for o in olds)
+    if not details:
+        # 只提示编辑复核；修订注音本身可以是校对目标，XML 合法性另由整文件解析保证。
+        markup = re.compile(r"<ruby\b[^>]*>.*?</ruby>|<[^>]+>")
+        for row in rows:
+            if markup.findall(row["before"]) != markup.findall(row["after"]):
+                result.append(
+                    f"标记或 ruby 变化：{Path(row['path']).name}:{row['line']}"
+                )
+        return "\n".join(result)
     by_rule = defaultdict(Counter)
     for hit in hits:
         by_rule[hit["rule"]][f"{Path(hit['path']).name}:L{hit['line']}"] += 1

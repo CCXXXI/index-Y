@@ -6,7 +6,7 @@ import os
 import re
 import sys
 import tempfile
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
 
@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
 from agent_proofread import batch, plan_chunks, review
+from agent_proofread.apply_rules import HEADER
 from agent_proofread.review import encode, save, sha, source_id
 from sync import lib_triage as lib
 from sync import x2y
@@ -97,8 +98,13 @@ def approved(folder, token):
         raise ValueError("预览指纹不匹配")
     doc = json.loads(raw)
     if (
-        batch.input_id(folder) != doc["inputs"]
-        or sha((folder / "preview.md").read_bytes()) != doc["report"]
+        set(doc["reports"])
+        not in ({"preview.md", "context.md"}, {"preview.md", "context.md", "delta.md"})
+        or batch.input_id(folder) != doc["inputs"]
+        or any(
+            sha((folder / name).read_bytes()) != digest
+            for name, digest in doc["reports"].items()
+        )
     ):
         raise ValueError("预览后输入或报告变化，请重新预览")
     if (
@@ -109,14 +115,63 @@ def approved(folder, token):
     return doc
 
 
+def verify_lines(doc, originals):
+    """按 Git diff 的旧 blob 与工作树逐行对拍，不依赖补丁分块或路径转义。"""
+    rows = defaultdict(dict)
+    for r in doc["rows"]:
+        by_line = rows["EPUB/" + r["path"]]
+        if r["line"] in by_line:
+            raise ValueError(f"Git 逐行核验：重复预览行 {r['path']}:{r['line']}")
+        by_line[r["line"]] = (r["before"], r["after"])
+    additions = defaultdict(list)
+    for r in doc["rules"]:
+        additions[r["section"]].append("\t".join((r["old"], r["new"], r["note"])))
+    with closing(lib.CatFile()) as blobs:
+        for name, digest in doc["files"].items():
+            old = blobs.read(originals[name]) if name in originals else b""
+            new = (ROOT / name).read_bytes()
+            if sha(new) != digest:
+                raise ValueError(f"{name} 与终审不符")
+            if name.startswith("EPUB/"):
+                left, right = old.decode().split("\n"), new.decode().split("\n")
+                expected = rows.pop(name, {})
+                if len(left) != len(right):
+                    raise ValueError(f"Git 逐行核验：{name} 行结构改变")
+                for n, pair in enumerate(zip(left, right, strict=True), 1):
+                    if expected.get(n) != (pair if pair[0] != pair[1] else None):
+                        raise ValueError(f"Git 逐行核验：{name}:{n} 与预览不符")
+                continue
+            stem = Path(name).stem
+            section = stem if stem == "_common" else jp_align.vol_code(stem)
+            removed = set(doc["replace"].get(section, []))
+            original = old.decode("utf-8-sig").splitlines()[1:]
+            kept = [s for s in original if s.partition("\t")[0] not in removed]
+            extra = additions.pop(section, [])
+            target = "\n".join([HEADER, *kept, *extra]) + "\n"
+            if (
+                not extra
+                or len(original) - len(kept) != len(removed)
+                or new != target.encode()
+            ):
+                raise ValueError(f"Git 逐行核验：{name} 规则增删或顺序与预览不符")
+    if rows or additions:
+        raise ValueError("Git 逐行核验：存在未交付的预览文件")
+
+
 def verify_files(doc):
-    """实际交付文件、字节、EPUB 变更行数和未提交范围须与所审预览完全一致。"""
+    """校验所有实际变更，含新建分卷表及中断后暂存的变更。"""
     expected = doc["files"]
-    actual = set(
-        git("diff", "--no-renames", "--name-only", "-z", doc["base"])
-        .decode()
-        .split("\0")[:-1]
-    )
+    diff = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "-z")
+    raw = git(*diff, "--raw", "--no-abbrev", doc["base"]).decode().split("\0")[:-1]
+    originals = {}
+    actual = set()
+    for meta, name in zip(raw[::2], raw[1::2], strict=True):
+        before, after, oid, _, status = meta.split()
+        if status == "M" and before == ":" + after:
+            originals[name] = oid
+        elif status != "A" or not name.startswith("rules/") or after != "100644":
+            raise ValueError(f"意外的文件状态或模式：{name}")
+        actual.add(name)
     actual.update(
         git("ls-files", "--others", "--exclude-standard", "-z")
         .decode()
@@ -124,15 +179,9 @@ def verify_files(doc):
     )
     if actual != expected.keys():
         raise ValueError(f"工作区有意外增减：{actual ^ expected.keys()}")
-    for name, digest in expected.items():
-        if sha((ROOT / name).read_bytes()) != digest:
-            raise ValueError(f"{name} 与终审不符")
+    verify_lines(doc, originals)
     counts = Counter("EPUB/" + r["path"] for r in doc["rows"])
-    nums = (
-        git("diff", "--numstat", "-z", doc["base"], "--", "EPUB")
-        .decode()
-        .split("\0")[:-1]
-    )
+    nums = git(*diff, "--numstat", doc["base"], "--", "EPUB").decode().split("\0")[:-1]
     if {s.split("\t", 2)[2]: s.split("\t")[:2] for s in nums} != {
         p: [str(n), str(n)] for p, n in counts.items()
     }:
@@ -191,7 +240,8 @@ def apply(folder, token):
         publish(stage, doc)
     save(folder / "applied.json", encode({"approval": token}))
     print(
-        "全树和逐处终验通过；检查 git diff 后用 finish --model 主模型 --commit 提交。"
+        f"全树和 Git 逐行核验通过：{len(doc['rows'])} 行、{len(doc['rules'])} 条规则。"
+        f"用 finish {folder} --model 主模型 审核提交摘要。"
     )
 
 
@@ -329,12 +379,27 @@ def main():
     prep.add_argument("volume")
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
-    for stage in ("collect", "preview", "apply", "finish"):
+    for stage in ("collect", "context", "preview", "apply", "finish"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
         if stage == "collect":
             cmd.add_argument("receipts", type=Path, nargs="*")
-            cmd.add_argument("--needles", type=Path)
+            cmd.add_argument(
+                "--needles",
+                type=Path,
+                action="append",
+                default=[],
+                help="可重复，合并本次清单",
+            )
+        elif stage == "context":
+            cmd.add_argument(
+                "positions", nargs="+", help="单元码或文件名:行号（可为起行-末行）"
+            )
+            cmd.add_argument(
+                "--around", type=int, default=2, help="基线前后各补几行，默认 2"
+            )
+        elif stage == "preview":
+            cmd.add_argument("--since", help="与本轮已审预览指纹对比，另生成 delta.md")
         elif stage == "apply":
             cmd.add_argument(
                 "--approve", required=True, help="已审 preview.json 的 SHA-256"
@@ -359,8 +424,11 @@ def main():
         raise ValueError("不属于本仓库的校对轮次目录")
     if args.stage == "collect":
         return review.collect(folder, frozen(folder), args.receipts, args.needles)
+    if args.stage == "context":
+        frozen(folder)
+        return review.context(args.positions, args.around)
     if args.stage == "preview":
-        return batch.preview(folder, frozen(folder))
+        return batch.preview(folder, frozen(folder), args.since)
     if args.stage == "apply":
         return apply(folder, args.approve)
     return finish(folder, args.model, args.commit)
