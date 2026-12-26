@@ -458,6 +458,53 @@ def test_selected_draft_cannot_hit_another_location(env):
         simulate(folder, doc, make_sources())
 
 
+def test_local_check_detects_same_position_overlap_before_scan(env, monkeypatch):
+    _, folder, make_sources = env
+    monkeypatch.setattr(ar, "scan_corpus", lambda *a: pytest.fail("局检不得扫描全库"))
+    plan = {"vol": VOL1, "paired": True, "scopes": [[[F1, 1, 6]]]}
+    sources = make_sources(jp1=["", "前誤字", "共有", "いる", "いる", ""])
+    doc = base_doc(accept=[])
+    edits = folder / "edits.tsv"
+    edits.write_text(
+        batch.sheet.HEADER + "\nP@01:4\t=\t正文\t=\t订正。\nP\t同\t别\tいる\t另改。\n",
+        encoding="utf8",
+    )
+    tables, refs = batch.sheet.read(folder, plan, doc, [], sources=sources)
+    monkeypatch.setattr(batch, "Sources", make_sources)
+    monkeypatch.setattr(
+        batch, "decisions", lambda *a, **kw: ([], doc, [], tables, refs)
+    )
+    with pytest.raises(ValueError, match="交叠") as exc:
+        batch.check(folder, plan)
+    assert all(f"edits.tsv:{n}" in str(exc.value) for n in (2, 3))
+
+
+def test_position_guards_and_unchanged_baseline(env):
+    root, folder, make_sources = env
+    plan = {"vol": VOL1, "paired": True, "scopes": [[[F1, 2, 4]], [[F1, 5, 6]]]}
+    sources = make_sources(jp1=["", "前誤字", "共有", "いる", "いる", ""])
+    edits = folder / "edits.tsv"
+    edits.write_text(
+        batch.sheet.HEADER + "\nP@01:4\t=\t正文\t=\t订正。\n", encoding="utf8"
+    )
+    for change, extra in (
+        ({"paired": False}, {}),
+        ({"scopes": [[[F1, 2, 3]]]}, {}),
+        ({"scopes": [[[F1, 1, 6], ["S1_01-01_X.xhtml", 1, 2]]]}, {}),
+        ({}, {"bounds": {"同文": "同文"}}),
+        ({}, {"locate": {f"{F1}:4": "text/page.xhtml"}}),
+    ):
+        with pytest.raises(ValueError, match="edits.tsv:2"):
+            batch.sheet.read(
+                folder, plan | change, base_doc(accept=[], **extra), [], sources=sources
+            )
+    doc = base_doc(accept=[])
+    tables, _ = batch.sheet.read(folder, plan, doc, [], sources=sources)
+    with pytest.raises(ValueError, match="未确认落点"):
+        batch.simulate(folder, doc, sources, tables)
+    assert (root / "index-X/EPUB" / REL1).read_text(encoding="utf8") == DEFAULT_X1
+
+
 def test_simulate_precompiles_patterns_once(env, monkeypatch):
     root, folder, make_sources = env
     for i in range(3, 8):

@@ -277,7 +277,12 @@ def reference(rel, n):
     return f"{jp_align.unit_code(rel) or rel}:{n}"
 
 
-def context(positions, around, *, stream=None):
+def evidence_key(rel, n, text):
+    """不依赖查询序号、词表或卷内重名的单元码；仅同一位置同一读件可复用。"""
+    return sha(encode([rel, n, text]))
+
+
+def context(positions, around, *, stream=None, shown=None, seen=None):
     """批量回读基线的指定位置；只在实际语料中解析标识，不自行拼装路径。"""
     if around < 0:
         raise ValueError("上下文行数不能为负")
@@ -312,11 +317,16 @@ def context(positions, around, *, stream=None):
         xs, ys, jp = sources.lines(rel)
         for n in sorted(lines):
             i = n - 1
-            print(
-                reference(rel, n),
-                parallel_text(xs[i], ys[i], jp[i] if jp else None),
-                file=stream,
-            )
+            text = parallel_text(xs[i], ys[i], jp[i] if jp else None)
+            key, ref = evidence_key(rel, n, text), reference(rel, n)
+            if seen and key in seen:
+                print(ref, "已审（--full 展开）", file=stream)
+            elif shown and key in shown:
+                print(ref, "见本次词查", file=stream)
+            else:
+                print(ref, text, file=stream)
+                if shown is not None:
+                    shown[key] = ref
 
 
 def _esc(text: str) -> str:
@@ -381,6 +391,7 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
                 files.setdefault(rel, [])
     body = []
     positions = []
+    labels = []
     cn_refs, jp_refs, page_refs = (
         defaultdict(list),
         defaultdict(list),
@@ -389,7 +400,7 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
     local, other, pages = Counter(), Counter(), Counter()
     paired = {jp: {cn: [] for cn in names} for jp, names in anchors.items()}
 
-    def append(label, evidence, cn, jp, page=None):
+    def append(label, evidence, cn, jp, *, rel, number, page=None):
         i = len(positions)
         for w in cn:
             cn_refs[w].append(i)
@@ -400,6 +411,12 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
         start = len(body)
         body.extend(f"{label} {evidence}".split("\n"))
         positions.append((start, len(body)))
+        labels.append(
+            (
+                evidence_key(rel, number, evidence),
+                label if page else reference(rel, number),
+            )
+        )
 
     for rel, terms in sorted(files.items()):
         xs, ys, jp = sources.lines(rel)
@@ -439,7 +456,12 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
             if matches:
                 origin += "直读本卷" if here else "直读他卷"
             append(
-                f"{reference(rel, n)} {origin}", parallel_text(x, y, line), cn, matches
+                f"{reference(rel, n)} {origin}",
+                parallel_text(x, y, line),
+                cn,
+                matches,
+                rel=rel,
+                number=n,
             )
 
     if anchors:
@@ -453,7 +475,9 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
                     excerpt,
                     [],
                     [w for w in numbers if w in excerpt],
-                    name,
+                    rel=name,
+                    number=lo,
+                    page=name,
                 )
 
     # 三个索引都指向同一组物理行。只记录偏移，不从译文或 Markdown 反解边界。
@@ -485,12 +509,20 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
     save(folder / "evidence.md", raw)
     save(
         folder / "evidence.json",
-        encode({"sha": sha(raw), "index": index, "spans": spans, "paired": paired}),
+        encode(
+            {
+                "sha": sha(raw),
+                "index": index,
+                "spans": spans,
+                "paired": paired,
+                "labels": labels,
+            }
+        ),
     )
     return counts
 
 
-def lookup(folder, words, *, contrast=False, stream=None):
+def lookup(folder, words, *, contrast=False, stream=None, seen=None, shown=None):
     """一次读取多个词的全部证据，按位置去重。"""
     doc = json.loads((folder / "evidence.json").read_bytes())
     raw = (folder / "evidence.md").read_bytes()
@@ -541,18 +573,32 @@ def lookup(folder, words, *, contrast=False, stream=None):
             f"# 仅折叠同行共现 {len(folded)} 处（非同译结论）；evidence.md 行：{refs}",
             file=stream,
         )
+    reused = []
     for i in sorted(ids - folded):
         start, stop = doc["spans"][i]
+        key, ref = doc["labels"][i]
+        if seen and key in seen:
+            reused.append(f"{ref}→{start + 1}")
+            continue
+        if shown is not None:
+            shown[key] = ref
         print("\n".join(lines[start:stop]), file=stream)
+    if reused:
+        print(
+            f"# 已审同位置同内容 {len(reused)} 处（位置→evidence.md 行，--full 展开）："
+            + "、".join(reused),
+            file=stream,
+        )
 
 
-def query(folder, words, positions, around, report, contrast):
+def query(folder, words, positions, around, report, contrast, *, seen=None):
     """一次冻结、一次合并查询。只有完整成功的长查询才落独立读件。"""
     buffer = io.StringIO()
+    shown = {}
     if words or contrast:
-        lookup(folder, words, contrast=contrast, stream=buffer)
+        lookup(folder, words, contrast=contrast, stream=buffer, seen=seen, shown=shown)
     if positions:
-        context(positions, around, stream=buffer)
+        context(positions, around, stream=buffer, shown=shown, seen=seen)
     text = buffer.getvalue()
     if not report:
         print(text, end="")
@@ -561,7 +607,19 @@ def query(folder, words, positions, around, report, contrast):
             dir=folder, prefix="query-", suffix=".md", delete=False
         ) as f:
             f.write(text.encode())
-        guide(Path(f.name), text)
+        path = Path(f.name)
+        if (folder / "review.json").is_file():
+            save(
+                path.with_suffix(".json"),
+                encode(
+                    {
+                        "review": sha((folder / "review.json").read_bytes()),
+                        "sha": sha(text.encode()),
+                        "shown": shown,
+                    }
+                ),
+            )
+        guide(path, text)
 
 
 def review_flags(f):
@@ -576,8 +634,19 @@ def review_flags(f):
     return [f"{k}={f[k]}" for k, v in normal.items() if k in f and f[k] != v]
 
 
+def guide_batches(folder, batches, done=()):
+    print(
+        f"{(folder / 'review.md').as_posix()}（未审批次 {len(batches) - len(done)}；批内并读 offset:limit）"
+    )
+    for i, part in enumerate(batches, 1):
+        if i not in done:
+            ranges = " ".join(f"{start}:{count}" for start, count in part["pages"])
+            print(f"批 {i} {part['file']} {ranges}")
+
+
 def collect(folder, plan, receipts, extra):
     findings, records = merge(folder, plan, receipts)
+    identity = sha(encode(plan) + encode(records))
     save(folder / "findings.json", encode(findings))
     vol = plan["vol"]
     code = jp_align.vol_code(vol)
@@ -597,9 +666,12 @@ def collect(folder, plan, receipts, extra):
             f"!单元码:行号 可选预填 {len(screen.drafts)} 行（整段含 p，来源 P）：！→！！，{signals.REASON} 只选逐处核准的位置。"
         )
     hints = screen.hints
+    visible = {}
 
     def show_line(rel, n):
         xs, ys, jp = sources.lines(rel)
+        text = parallel_text(xs[n - 1], ys[n - 1], jp[n - 1] if jp else None)
+        visible[evidence_key(rel, n, text)] = reference(rel, n)
         if rel not in traces:
             traces[rel] = trace(rel, rules)
         if hint := hints.get((rel, n)):
@@ -615,7 +687,8 @@ def collect(folder, plan, receipts, extra):
     for i, r in enumerate(records, 1):
         if note := r["result"]["stats"]["note"]:
             lines.append(f"块 {i}：{note}")
-    for i, f in enumerate(findings, 1):
+
+    def show_finding(i, f):
         rel = f"{vol}/OEBPS/Text/{f['file']}"
         _, ys, _ = sources.lines(rel)
         start = f.get("found_at") or f["line"]
@@ -647,14 +720,57 @@ def collect(folder, plan, receipts, extra):
             for n in window:
                 shown[rel, n] = i
                 show_line(rel, n)
-    remaining = (key for key in hints if key not in shown)
-    for rel, positions in groupby(remaining, key=lambda k: k[0]):
-        lines.append(f"\n## 补查 {Path(rel).name}")
-        for _, n in positions:
-            show_line(rel, n)
+        return [reference(rel, n) for n in sorted({f["line"], *range(start, end + 1)})]
+
+    # 保持发现编号不变；每章的所有补查和共享邻文必须在同一审读批内。
+    chapters = dict.fromkeys(name for scope in plan["scopes"] for name, _, _ in scope)
+    by_file = defaultdict(list)
+    for i, f in enumerate(findings, 1):
+        by_file[f["file"]].append(i)
+    supplemental = defaultdict(list)
+    for rel, n in hints:
+        supplemental[rel].append(n)
+    batches, parts = [], []
+    offset = 0
+    for name in chapters:
+        rel = f"{vol}/OEBPS/Text/{name}"
+        ids = by_file[name]
+        if not ids and not supplemental[rel]:
+            continue
+        # 引文、问题和块注可能含换行。按实际输出计数，未决项可单独续读。
+        cursor = offset + sum(1 + s.count("\n") for s in lines)
+        entries = {}
+        for i in ids:
+            first = len(lines)
+            locations = show_finding(i, findings[i - 1])
+            size = sum(1 + s.count("\n") for s in lines[first:])
+            entries[str(i)] = {"span": f"{cursor + 2}:{size - 1}", "refs": locations}
+            cursor += size
+        remaining = [n for n in supplemental[rel] if (rel, n) not in shown]
+        if remaining:
+            lines.append(f"\n## 补查 {name}")
+            for n in remaining:
+                show_line(rel, n)
+        part = "\n".join(lines)
+        pages = [(offset + a, b) for a, b in windows(part)]
+        batches.append(
+            {"file": name, "items": entries, "pages": pages, "shown": visible}
+        )
+        offset += len(part.splitlines())
+        parts.append(part)
+        lines, visible = [], {}
+    if not batches:
+        parts.append("\n".join(lines))
+        batches.append(
+            {"file": "总览", "items": {}, "pages": list(windows(parts[0])), "shown": {}}
+        )
     save(folder / "findings.verified.json", encode(findings))
-    report = "\n".join(lines)
-    save(folder / "review.md", report.encode())
+    report = "\n".join(parts).encode()
+    save(folder / "review.md", report)
+    save(
+        folder / "review.json",
+        encode({"identity": identity, "sha": sha(report), "batches": batches}),
+    )
     if not (folder / "decisions.json").exists():
         save(
             folder / "decisions.json",
@@ -663,7 +779,10 @@ def collect(folder, plan, receipts, extra):
     print(
         f"验收 {len(records)} 块，去重后 {len(findings)} 项；已并入机械线索 {len(hints)} 行。"
     )
-    guide(folder / "review.md", report)
+    if not (folder / "progress.json").exists():
+        guide_batches(folder, batches)
     print(
-        f"证据 evidence.md：lookup D 词 日文 … [--context 单元码:行号 …] [--report]。\nedits.tsv 表头：{sheet.HEADER}"
+        f"证据 evidence.md：lookup D 词 日文 … [--context 单元码:行号 …] [--report]。\nedits.tsv 表头：{sheet.HEADER}\n"
+        "本卷位置写 来源@单元尾号:行号，旧与引文可用 = 或 =首锚|尾锚，新可用 ~原片段|新片段。\n"
+        "每批写表后 check D --done 批号或查询报告名 …；带 ?单元尾号:行号 和说明的待查项须在 preview 前解决。"
     )

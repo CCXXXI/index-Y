@@ -10,6 +10,83 @@ from agent_proofread import signals
 HEADER = "来源\t旧\t新\t引文\t理由"
 
 
+def position(plan, address, where):
+    """只接受本卷实际主区间内的单个位置，保留单元号的前导零。"""
+    unit, _, number = address.partition(":")
+    code = jp_align.vol_code(plan["vol"])
+    names = {
+        name
+        for scope in plan["scopes"]
+        for name, _, _ in scope
+        if jp_align.unit_code(name) == f"{code}-{unit}"
+    }
+    if len(names) != 1 or not re.fullmatch(r"[1-9][0-9]*", number):
+        raise ValueError(f"{where} 本卷位置无效或不唯一：{address}")
+    [name] = names
+    n = int(number)
+    if not any(
+        f == name and lo <= n <= hi for scope in plan["scopes"] for f, lo, hi in scope
+    ):
+        raise ValueError(f"{where} 超出主区间：{address}")
+    return f"{plan['vol']}/OEBPS/Text/{name}", n
+
+
+def unique(text, part, where):
+    start = text.find(part)
+    if not part or start < 0 or start != text.rfind(part):
+        raise ValueError(f"{where} 片段为空、缺失或不唯一：{part}")
+    return start
+
+
+def excerpt(text, field, where):
+    if not field.startswith("="):
+        return field
+    if field == "=":
+        return text
+    left, sep, right = field[1:].partition("|")
+    if not sep or "|" in right or not (left or right):
+        raise ValueError(f"{where} 片段须为 =首锚|尾锚")
+    start = unique(text, left, where) if left else 0
+    stop = unique(text, right, where) if right else len(text)
+    if start + len(left) > stop:
+        raise ValueError(f"{where} 两锚倒置或交叠")
+    return text[start : stop + len(right)]
+
+
+def expand(plan, choices, sources, address, fields, where):
+    rel, n = position(plan, address, where)
+    xs, ys, jp = sources.lines(rel)
+    para = re.fullmatch(r"<p>([^<>\t]+)</p>", xs[n - 1])
+    if (
+        not plan["paired"]
+        or not jp
+        or not jp[n - 1]
+        or not para
+        or xs[n - 1] != ys[n - 1]
+        or f"{Path(rel).name}:{n}" in choices.get("locate", {})
+    ):
+        raise ValueError(f"{where} 须为 X=Y、有同行直读的纯文本段，其他情况用显式候选")
+    original = jp[n - 1]
+    if original.startswith("「") and original.endswith("」"):
+        original = original[1:-1]
+    old, new, cite, reason = fields
+    old = excerpt(para[1], old, where)
+    unique(para[1], old, where)
+    if not ar.is_literal(old) or old in choices.get("bounds", {}):
+        raise ValueError(f"{where} 正则或定界须用显式候选")
+    if new.startswith("~"):
+        before, sep, after = new[1:].partition("|")
+        if not sep or "|" in after:
+            raise ValueError(f"{where} 局部替换须为 ~原片段|新片段")
+        unique(old, before, where)
+        new = old.replace(before, after, 1)
+    cite = excerpt(original, cite, where)
+    if not cite or "\t" in cite or "」「" in cite or cite not in original:
+        raise ValueError(f"{where} 日文依据须为对应行的连续片段")
+    choices.setdefault("targets", {})[plan["vol"], old] = (rel, n)
+    return old, new, cite, reason
+
+
 def read(folder, plan, choices, findings, *, sources=None):
     """短表以显式来源报采纳，不从建议或未拒绝编号推断。绝不回写另一种输入。"""
     sheet = folder / "edits.tsv"
@@ -38,6 +115,12 @@ def read(folder, plan, choices, findings, *, sources=None):
     for n, line in enumerate(lines[1:], 2):
         where = f"edits.tsv:{n}"
         key, *fields = line.split("\t")
+        if key.startswith("?"):
+            if len(fields) != 1 or not fields[0].strip():
+                raise ValueError(f"{where} 待查位置须附说明")
+            rel, number = position(plan, key[1:], where)
+            choices.setdefault("pending", []).append((rel, number, fields[0]))
+            continue
         if key.startswith("!") and not fields:
             if drafts is None:
                 drafts = signals.scan(plan, sources).drafts
@@ -66,7 +149,8 @@ def read(folder, plan, choices, findings, *, sources=None):
         if len(fields) != 4:
             raise ValueError(f"{where} 需要五列候选，或 -编号<TAB>不采理由")
         origin, sep, section = key.partition("@")
-        if not sep:
+        address = section if ":" in section else None
+        if not sep or address:
             section = code
         if section != "_common" and jp_align.vol_code(section) != section:
             raise ValueError(f"{where} 目标须为卷码或 _common")
@@ -78,7 +162,11 @@ def read(folder, plan, choices, findings, *, sources=None):
                 raise ValueError(f"{where} 来源编号无效：{tag}")
             accepted.add(int(tag))
         old, new, cite, reason = fields
-        if old == "=" or cite == "=":
+        if address:
+            old, new, cite, reason = expand(
+                plan, choices, sources, address, fields, where
+            )
+        elif old == "=" or cite == "=":
             if len(ids) != 1 or origin == "P" or section != code:
                 raise ValueError(f"{where} 仅本卷单个发现可用 = 取引文")
             item = findings[int(origin) - 1] | choices.get("correct", {}).get(
@@ -100,7 +188,7 @@ def read(folder, plan, choices, findings, *, sources=None):
         rows, origins = tables.setdefault(section, ([], {}))
         rows.append((old, new, note))
         origins[old] = origin
-        refs[section, old] = where
+        refs[section, old] = f"{where} @{address} {note}" if address else where
     choices["accept"] = sorted(accepted)
     # 与分卷文件走相同的表序；表内严格保留编辑次序。
     return {k: tables[k] for k in sorted(tables, key=Path)}, refs

@@ -1,4 +1,4 @@
-"""通读校对：prepare → 分派 → collect → 审定 → preview → 终审 → apply → finish。"""
+"""通读校对：prepare → 分派 → collect → 按批审定与 check → preview → 终审 → apply → finish。"""
 
 import argparse
 import json
@@ -13,7 +13,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
-from agent_proofread import batch, plan_chunks, review
+from agent_proofread import batch, plan_chunks, progress, review
 from agent_proofread.apply_rules import HEADER
 from agent_proofread.review import encode, save, sha, source_id
 from sync import lib_triage as lib
@@ -371,6 +371,40 @@ def finish(folder, models, do_commit):
     clean()
 
 
+def read_stage(args, folder, plan):
+    def query(state=None, decisions=None):
+        if args.words or args.contrast or args.positions:
+            review.query(
+                folder,
+                args.words,
+                args.positions,
+                args.around,
+                args.report,
+                args.contrast,
+                seen=state.seen(plan, decisions) if state and not args.full else None,
+            )
+
+    if args.stage == "check":
+        inputs = batch.input_id(folder)
+        findings, doc = batch.check(folder, plan)
+        state = progress.load(folder, plan)
+        state.confirm(args.done)
+        query(state, doc)
+        if args.done:
+            if batch.input_id(folder) != inputs:
+                raise ValueError("局检期间输入漂移，未更新进度")
+            state.save()
+        return state.show(findings, doc)
+    if args.stage == "collect":
+        review.collect(folder, plan, args.receipts, args.needles)
+    if (folder / "progress.json").exists():
+        state = progress.load(folder, plan)
+        if args.stage == "collect":
+            review.guide_batches(folder, state.batches, state.done)
+        return query(state)
+    return query()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     stages = p.add_subparsers(dest="stage", required=True)
@@ -378,43 +412,64 @@ def main():
     prep.add_argument("volume")
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
-    for stage in ("collect", "lookup", "context", "preview", "apply", "finish"):
+    reading = ("collect", "check", "lookup", "context")
+    for stage in (*reading, "preview", "apply", "finish"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
-        if stage in ("collect", "lookup", "context"):
-            cmd.set_defaults(words=None, report=stage == "collect", contrast=False)
+        if stage in reading:
+            cmd.set_defaults(
+                words=None,
+                report=stage in ("collect", "check"),
+                contrast=False,
+                full=False,
+            )
             cmd.add_argument(
                 "--around", type=int, default=2, help="基线前后各补几行，默认 2"
+            )
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument(
+                "--full", action="store_true", help="展开已确认读件中的重复位置"
             )
             if stage != "context":
                 cmd.add_argument(
                     "--context", dest="positions", nargs="+", help="同时回读指定位置"
                 )
-                cmd.add_argument(
+                mode.add_argument(
                     "--contrast",
                     action="store_true",
                     help="按中日词对查异文，不指定词时用全部已登记词对",
                 )
-            if stage != "collect":
+            if stage in ("lookup", "context"):
                 cmd.add_argument(
                     "--report",
                     action="store_true",
                     help="长输出写入本轮独立查询报告并列出并读范围",
                 )
-        if stage == "collect":
-            cmd.add_argument("receipts", type=Path, nargs="*")
+        if stage in ("collect", "check"):
             cmd.add_argument(
                 "--lookup",
                 dest="words",
                 nargs="+",
-                help="收齐后把指定词的证据写入独立查询报告",
+                help="把指定词的证据写入独立查询报告",
             )
+        if stage == "collect":
+            cmd.add_argument("receipts", type=Path, nargs="*")
             cmd.add_argument(
                 "--needles",
                 type=Path,
                 action="append",
                 default=[],
                 help="可重复，合并本次清单",
+            )
+        elif stage == "check":
+            cmd.description = (
+                "局检已写候选，列出待裁决与待查位置；不扫描全库，不生成预览。"
+            )
+            cmd.add_argument(
+                "--done",
+                nargs="+",
+                default=[],
+                help="确认已审批号或 query-*.md 文件名；不推断采纳",
             )
         elif stage == "lookup":
             cmd.add_argument(
@@ -450,15 +505,10 @@ def main():
     folder = args.folder.resolve(strict=True)
     if folder.parent != ROUNDS:
         raise ValueError("不属于本仓库的校对轮次目录")
-    if args.stage in ("collect", "lookup", "context"):
+    if args.stage in reading:
         if args.stage == "lookup" and not args.words and not args.contrast:
             p.error("lookup 需要查询词或 --contrast")
-        plan = frozen(folder)
-        if args.stage == "collect":
-            review.collect(folder, plan, args.receipts, args.needles)
-        return review.query(
-            folder, args.words, args.positions, args.around, args.report, args.contrast
-        )
+        return read_stage(args, folder, frozen(folder))
     if args.stage == "preview":
         return batch.preview(folder, frozen(folder), args.since)
     if args.stage == "apply":

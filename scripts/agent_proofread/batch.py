@@ -5,12 +5,13 @@ import re
 import shutil
 import tempfile
 from collections import Counter, defaultdict
+from itertools import pairwise
 from pathlib import Path
 from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
-from agent_proofread import reports, sheet
+from agent_proofread import progress, reports, sheet
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -26,9 +27,10 @@ from agent_proofread.review import (
     source_id,
 )
 from sync import x2y
+from sync.epub_text import text_files
 
 
-def decisions(folder, plan, sources=None):
+def decisions(folder, plan, sources=None, *, partial=False):
     findings, records = merge(folder, plan, [])
     if json.loads((folder / "findings.json").read_bytes()) != findings:
         raise ValueError("发现清单与验收结果不符，请重新 collect")
@@ -41,12 +43,15 @@ def decisions(folder, plan, sources=None):
         not isinstance(yes, list)
         or not isinstance(no, dict)
         or any(type(i) is not int for i in yes)
-        or Counter([str(i) for i in yes] + list(no))
-        != Counter(str(i) for i in range(1, len(findings) + 1))
+        or not Counter([str(i) for i in yes] + list(no))
+        <= Counter(str(i) for i in range(1, len(findings) + 1))
+        or (not partial and len(yes) + len(no) != len(findings))
     ):
         raise ValueError("每项发现必须恰有一个采纳或不采结论")
     if not all(isinstance(v, str) and v.strip() for v in no.values()):
         raise ValueError("不采须说明原因")
+    if not partial and doc.get("pending"):
+        raise ValueError("编辑表仍有待查位置，用 check 查看")
     for key, changes in doc.get("correct", {}).items():
         if key not in {str(i) for i in yes} or changes.keys() - {
             "quote",
@@ -77,7 +82,8 @@ def decisions(folder, plan, sources=None):
     return findings, doc, models, tables, refs
 
 
-def candidates(tables, doc, stage):
+def candidates(tables, doc, stage=None):
+    """局检只在内存合表。完整预览和应用另在临时目录生成生产规则。"""
     groups = {}
     bounds = {}
     rules = []
@@ -85,20 +91,24 @@ def candidates(tables, doc, stage):
     replace = doc.get("replace", {})
     anchored = doc.get("bounds", {})
     allowed = {str(i) for i in doc["accept"]} | {"P"}
-    shutil.copytree(ROOT / "rules", stage)
+    if stage is not None:
+        shutil.copytree(ROOT / "rules", stage)
     for name, (rows, origins) in tables.items():
         section = "*" if name == "_common" else ar.resolve_vol(name)
         if section in groups or (section != "*" and name != jp_align.vol_code(section)):
             raise ValueError(f"按卷码或 _common 命名候选：{name}")
         ar.validate(rows)
         groups[section] = rows
-        target = stage / (("_common" if section == "*" else section) + ".tsv")
+        target = (stage or ROOT / "rules") / (
+            ("_common" if section == "*" else section) + ".tsv"
+        )
         remove = replace.get(name, [])
         if not isinstance(remove, list) or len(set(remove)) != len(remove):
             raise ValueError(f"{name} 替换清单非法")
         content = ar.merged_tsv(target, rows, remove).encode()
-        target.write_bytes(content)
-        changed["rules/" + target.name] = sha(content)
+        if stage is not None:
+            target.write_bytes(content)
+            changed["rules/" + target.name] = sha(content)
         for old, new, note in rows:
             if old in anchored:
                 literal = anchored[old]
@@ -145,7 +155,7 @@ def check_note(code, note, jp, sources, location, page):
 
 
 def check_local(plan, findings, doc, tables, refs, sources):
-    """先合报已知撞键和整条保留原引文的误采。复杂映射仍以实际命中逐处投射为准。"""
+    """合报已知撞键和采纳引文问题。复杂映射仍以实际命中逐处投射为准。"""
     problems = []
     linked = defaultdict(list)
     main = jp_align.vol_code(plan["vol"])
@@ -161,6 +171,26 @@ def check_local(plan, findings, doc, tables, refs, sources):
             if name in (main, "_common"):
                 for tag in origins.get(old, "").split(","):
                     linked[tag].append((old, new, where))
+    for i in doc["accept"]:
+        f = findings[i - 1]
+        evidence = f.get("jp_evidence")
+        page = doc.get("locate", {}).get(f"{f['file']}:{f['line']}")
+        if (
+            not f["quote_ok"]
+            or f["found_at"] != f["line"]
+            or (
+                evidence is not None
+                and (
+                    not f["jp_ok"]
+                    or f.get("jp_flex")
+                    or (page is None and f["jp_on_line"] is False)
+                    or not sources.contains(main, vf.norm_jp(evidence), page)
+                )
+            )
+        ):
+            problems.append(
+                f"发现 {i} 引文未核实或错行：{f['file']}:{f['line']}，核对中文引文、日文依据及原文页{page or ''}，先校正或不采"
+            )
     if not linked[""]:  # 无来源的三列表仍须由最终逐处归属判断。
         for i in doc["accept"]:
             f = findings[i - 1]
@@ -189,9 +219,39 @@ def check_local(plan, findings, doc, tables, refs, sources):
         raise ValueError("本地核验失败（全语料扫描前）：\n" + "\n".join(problems))
 
 
-def preflight(groups, bounds, keys, sources, locate, targets):
-    """每条候选逐行验页，汇总全部失败；回放只使用已核实的引文，不能从理由中另取。"""
-    items, problems = ar.scan_corpus(groups, bounds)
+def check(folder, plan):
+    """允许未裁决项，仅检查已有输入；不扫描全库、不写预览。"""
+    sources = Sources()
+    findings, doc, _, tables, refs = decisions(folder, plan, sources, partial=True)
+    check_local(plan, findings, doc, tables, refs, sources)
+    groups, bounds, _, _ = candidates(tables, doc)
+    problems = []
+    for vol, rows in groups.items():
+        if vol == "*":
+            continue  # 通用段没有指定卷，不能预设命中范围。
+        files = ((vol, path) for path in text_files(X / vol))
+        local = {vol: rows}
+        items, errors = ar.scan_files(local, bounds, files)
+        problems.extend(errors)
+        check_spots(items, problems, rule_keys(local), sources, doc, refs=refs)
+    if problems:
+        raise ValueError("分卷局检失败：\n" + "\n".join(problems))
+    print(f"局检通过：{len(refs)} 条候选；通用段落点、跨卷归属和双模拟留待 preview。")
+    return findings, doc
+
+
+def rule_keys(groups):
+    keys = {}
+    for section, rows in groups.items():
+        for old, new, note in rows:
+            keys[section, old] = (len(keys) + 1, new, note)
+    return keys
+
+
+def check_spots(items, problems, keys, sources, doc, *, refs=None):
+    """以扫描所得真实区间核对交叠和逐行依据；不从修订理由中另取引文。"""
+    locate = doc.get("locate", {})
+    targets = doc.get("targets", {})
     fallback = defaultdict(dict)
     for vol, path, raw, spots in items:
         if not spots:
@@ -199,6 +259,14 @@ def preflight(groups, bounds, keys, sources, locate, targets):
         code = jp_align.vol_code(vol)
         rel = path.relative_to(X).as_posix()
         _, _, jp = sources.lines(rel)
+        spans = sorted(
+            (a, b, key) for key, matches in spots.items() for a, b in matches
+        )
+        for (_, end, left), (start, _, right) in pairwise(spans):
+            if start < end:
+                line = raw.count("\n", 0, start) + 1
+                labels = [refs[code, k[1]] if refs else k[1] for k in (left, right)]
+                problems.append(f"{rel}:{line} 候选交叠：{' / '.join(labels)}")
         for key, positions in spots.items():
             note = keys[key][2]
             if key in targets and (
@@ -220,13 +288,11 @@ def preflight(groups, bounds, keys, sources, locate, targets):
                 except ValueError as exc:
                     problems.append(f"{exc}（旧串：{key[1]}）")
                     continue
-                if page is not None or jp is None:
+                if refs is None and (page is not None or jp is None):
                     for cite in cites:
                         for name, excerpt in sources.contexts(code, cite, page):
                             fallback[rel, n][f"回查原文页 {name}：{excerpt}"] = None
-    if problems:
-        raise ValueError("前置核验失败（回放前）：\n" + "\n".join(problems))
-    return items, fallback
+    return fallback
 
 
 def changes(
@@ -315,10 +381,7 @@ def simulate(folder, doc, sources, tables):
         new_pipeline = x2y.load_rules(stage)
     hits = []
     rows = []
-    keys = {}
-    for section, candidates_in_section in groups.items():
-        for old, new, note in candidates_in_section:
-            keys[section, old] = (len(keys) + 1, new, note)
+    keys = rule_keys(groups)
     if groups:
         locate = doc.get("locate", {})
         compile_cache = {}
@@ -332,9 +395,10 @@ def simulate(folder, doc, sources, tables):
                 )
             return seqs[vol]
 
-        items, fallback = preflight(
-            groups, bounds, keys, sources, locate, doc.get("targets", {})
-        )
+        items, problems = ar.scan_corpus(groups, bounds)
+        fallback = check_spots(items, problems, keys, sources, doc)
+        if problems:
+            raise ValueError("前置核验失败（回放前）：\n" + "\n".join(problems))
         for vol, path, raw, spots in items:
             if vol not in groups and "*" not in groups:
                 continue
@@ -378,22 +442,6 @@ def attribute(result, findings, doc, plan, sources):
         raise ValueError("回查原文页没有相应修订位置")
     for i in sorted(doc["accept"]):
         f = findings[i - 1]
-        evidence = f.get("jp_evidence")
-        page = locate.get(f"{f['file']}:{f['line']}")
-        if (
-            not f["quote_ok"]
-            or f["found_at"] != f["line"]
-            or (
-                evidence is not None
-                and (
-                    not f["jp_ok"]
-                    or f.get("jp_flex")
-                    or (page is None and f["jp_on_line"] is False)
-                    or not sources.contains(result["code"], vf.norm_jp(evidence), page)
-                )
-            )
-        ):
-            raise ValueError(f"发现 {i} 引文未核实或错行，先校正或不采")
         rel = f"{plan['vol']}/OEBPS/Text/{f['file']}"
         _, ys, _ = sources.lines(rel)
         start = f["line"]
@@ -432,6 +480,8 @@ def preview(folder, plan, since=None):
     sources = Sources()
     findings, doc, models, tables, refs = decisions(folder, plan, sources)
     check_local(plan, findings, doc, tables, refs, sources)
+    if (folder / "progress.json").exists():
+        progress.load(folder, plan).require_complete()
     code = jp_align.vol_code(plan["vol"])
     result = simulate(folder, doc, sources, tables)
     result.update(
@@ -478,6 +528,8 @@ def input_id(folder):
     files = ["plan.json", "accepted.json", "findings.json", "decisions.json"]
     if (folder / "edits.tsv").exists():
         files.append("edits.tsv")
+    if (folder / "progress.json").exists():
+        files.extend(["review.md", "review.json", "progress.json"])
     files.extend(
         sorted(
             p.relative_to(folder).as_posix()

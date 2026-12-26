@@ -841,3 +841,180 @@ def test_explicit_punctuation_selection_and_drift(repo):
     write(edits, choice)
     run(repo, "apply", folder, "--approve", token)
     assert "停！！再停！！</p>\n<p>走！！" in text(repo, file)
+
+
+def test_position_edits_equal_explicit_and_bind_the_actual_hit(repo):
+    jp = repo.parent / "index-jp"
+    file = Path("EPUB") / VOL / "OEBPS/Text" / FILE
+    for base in (repo / "index-X", repo):
+        write(base / file, text(base, file).replace("共用", "「先等等，再出门。」"))
+        git(base, "add", "-A")
+        git(base, "commit", "-qm", "dialogue")
+    write(jp / VOL / "text/page.xhtml", "誤字「まず待って、それから出かける。」")
+    write(
+        jp / ".cache/bw_aligned/S1_01/S1_01-01.xhtml",
+        "\n誤字\n「まず待って、それから出かける。」\n\n",
+    )
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    edits = folder / "edits.tsv"
+    start = SHEET + "1\t=\t正字\t=\t订正。\n"
+    explicit = "P\t先等等，再出门\t先等一等，再出门\t待って、それから出かける\t补字。\n"
+    write(edits, start + explicit)
+    run(repo, "preview", folder)
+    expected = json.loads(text(folder, "preview.json"))
+    token = sha(text(folder, "preview.json"))
+    short = "P@01:3\t=先|门\t~等等|等一等\t=待|る\t补字。\n"
+    write(edits, start + short)
+    run(repo, "preview", folder, "--since", token)
+    actual = json.loads(text(folder, "preview.json"))
+    for key in ("rules", "hits", "rows", "files"):
+        assert expected[key] == actual[key]
+    assert "新增 0、变动 0、撤销 0" in text(folder, "delta.md")
+    assert "待って、それから出かける」；补字。" in text(folder, "preview.md")
+    write(edits, start + "P@01:3\t=\t~等等|等一等\t=\t补字。\n")
+    run(repo, "preview", folder)
+    full = json.loads(text(folder, "preview.json"))
+    assert full["rules"][-1]["old"] == "「先等等，再出门。」"
+    assert full["rules"][-1]["note"] == "原文「まず待って、それから出かける。」；补字。"
+    approved = sha(text(folder, "preview.json"))
+    for bad in ("@01:0", "@01:2", "@02:3", "@01:03", "@01:99", "@S1_02-01:3"):
+        write(edits, start + short.replace("@01:3", bad))
+        run(repo, "check", folder, error="edits.tsv:3")
+    for bad in ("=等|门", "=门|先", "=先|无", "=|", "=先|门|", "错行"):
+        write(edits, start + short.replace("=先|门", bad))
+        run(repo, "check", folder, error="edits.tsv:3")
+    for bad in ("~等|字", "~|字", "~无|字", "~等等|等|等"):
+        write(edits, start + short.replace("~等等|等一等", bad))
+        run(repo, "check", folder, error="edits.tsv:3")
+    write(edits, start + short.replace("=待|る", "誤字"))
+    run(repo, "check", folder, error="依据")
+    run(repo, "preview", folder, error="依据")
+    assert sha(text(folder, "preview.json")) == approved
+    run(repo, "apply", folder, "--approve", approved, error="预览")
+    write(edits, start + short)
+    run(repo, "preview", folder)
+    run(repo, "apply", folder, "--approve", sha(text(folder, "preview.json")))
+    assert "「先等一等，再出门。」" in text(repo, file)
+
+
+def test_check_partial_resume_and_confirmed_query_evidence(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    words = folder / "words.tsv"
+    write(words, "共用\t共有\n")
+    run(repo, "collect", folder, wave, "--needles", words, "--lookup", "共用")
+    [query] = folder.glob("query-*.md")
+    edits = folder / "edits.tsv"
+    log = run(repo, "check", folder)
+    assert "待裁决 1" in log and "未审批次 1" in log and f"{FILE}:2" in log
+    assert not (folder / "progress.json").exists()
+    write(edits, SHEET + "?01:2\t核对旧词。\n")
+    before = edits.read_bytes()
+    # 首次生成或未确认的查询不能自动变成已读；失败不推进进度。
+    same = run(repo, "lookup", folder, "共用")
+    assert same.count("<p>共用</p>") == 2
+    run(repo, "check", folder, "--done", "1", "99", error="批次")
+    run(repo, "check", folder, "--done", "1", "--lookup", "未登记", error="未登记词")
+    assert not (folder / "progress.json").exists()
+    log = run(repo, "check", folder, "--done", "1")
+    assert "核对旧词" in log and "待裁决 1" in log
+    item = next(line for line in log.splitlines() if "第 1 项" in line)
+    first, count = map(int, item.split("offset:limit ")[1].split(":"))
+    lines = text(folder, "review.md").splitlines()[first - 1 : first - 1 + count]
+    assert lines[0].startswith("## 1 ") and "修复" in lines
+    assert edits.read_bytes() == before
+    assert "核对旧词" in run(repo, "check", folder)
+    ledger = (folder / "progress.json").read_bytes()
+    saved = query.read_bytes()
+    query.write_bytes(saved + b"x")
+    run(repo, "check", folder, "--done", query.name, error="漂移")
+    assert (folder / "progress.json").read_bytes() == ledger
+    query.write_bytes(saved)
+    write(edits, SHEET)
+    # 撤掉手写待查后，尚未给出采纳/不采结论的发现仍须展开。
+    log = run(repo, "lookup", folder, "错字", "共用")
+    assert "开头错字错字旧词" in log and log.count("<p>共用</p>") == 1
+    assert "已审" in log and "S1_02-01:3" in log
+    good = SHEET + "1\t=\t正字\t=\t改。\n"
+    write(edits, good + "?01:2\t核对旧词。\n")
+    assert "开头错字错字旧词" in run(repo, "lookup", folder, "错字")
+    run(repo, "preview", folder, error="待查")
+    write(edits, good)
+    run(repo, "check", folder, "--done", query.name)
+    log = run(repo, "lookup", folder, "共用", "错字")
+    assert "<p>共用</p>" not in log and "开头错字错字旧词" not in log
+    assert "已审" in log and "evidence.md" in log
+    assert run(repo, "lookup", folder, "共用", "--full") == same
+    nearby = run(repo, "context", folder, "S1_01-01:2", "S1_02-01:2")
+    assert "开头错字错字旧词" not in nearby and "已审" in nearby and "另卷" in nearby
+    assert "开头错字错字旧词" in run(repo, "context", folder, "S1_01-01:2", "--full")
+    assert "开头错字错字旧词" in run(
+        repo, "lookup", folder, "共用", "--context", "S1_01-01:2", "--full"
+    )
+    run(repo, "collect", folder, "--needles", words)
+    assert "未审批次 0" in run(repo, "check", folder)
+    assert not (folder / "preview.json").exists()
+    run(repo, "preview", folder)
+    original = text(folder, "preview.json")
+    write(edits, good + "P\t前\t很早\t誤字\t候选。\n")
+    run(repo, "check", folder, error="撞 old")
+    assert text(folder, "preview.json") == original
+    write(edits, good)
+    write(folder / "review.md", "材料已变")
+    run(repo, "check", folder, error="漂移")
+    run(repo, "apply", folder, "--approve", sha(original), error="预览")
+    assert not git(repo, "status", "--porcelain")
+
+
+def test_same_report_shares_position_and_unseen_evidence_is_not_hidden(repo):
+    folder = collect_wave(repo, needles=["共用\t共有\n"])
+    log = run(repo, "lookup", folder, "共用", "--context", "S1_02-01:3")
+    assert log.count("<p>共用</p>") == 2
+    run(repo, "lookup", folder, "--contrast", "--report")
+    [query] = folder.glob("query-*.md")
+    run(repo, "check", folder, "--done", query.name)
+    run(repo, "preview", folder, error="未审批次")
+    assert not (folder / "preview.json").exists()
+    # 仅确认查异文结果不等于读到了折叠行。
+    assert run(repo, "lookup", folder, "共用").count("<p>共用</p>") == 2
+    run(repo, "check", folder, "--done", "1")
+    run(repo, "preview", folder)
+    assert json.loads(text(folder, "preview.json"))["accepted"] == 1
+
+
+def test_partial_check_verifies_declared_volumes_without_cross_volume_scan(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    edits = folder / "edits.tsv"
+    # 引文在原文页存在但对应行不符；另卷候选在其指定卷无命中。
+    write(
+        edits,
+        SHEET + "P\t错字\t正字\t共有\t错行。\nP@S1_02\t缺失\t订正\t誤字\t错卷。\n",
+    )
+    log = run(repo, "check", folder, "--done", "1", error="依据")
+    assert "缺失" in log and f"{FILE}:2" in log
+    assert not (folder / "progress.json").exists()
+    # 此时只有本卷位置通过；跨卷归属仍由第一次完整预览拦下。
+    write(edits, SHEET + "1\t=\t正字\t=\t订正。\nP\t共用\t共通\t共有\t同题。\n")
+    run(repo, "check", folder, "--done", "1")
+    run(repo, "preview", folder, error="归属待裁决")
+    assert not (folder / "preview.json").exists()
+
+
+def test_resume_keeps_all_lines_of_undecided_quote_visible(repo):
+    folder = prepare(repo)
+    a, b = receipts(folder)
+    for item in a["result"]["findings"]:
+        item["quote"] = "旧词共用"
+    wave = folder / "wave.json"
+    dump(wave, [a, b])
+    run(repo, "collect", folder, wave)
+    run(repo, "check", folder, "--done", "1")
+    lines = run(repo, "context", folder, "S1_01-01:2-3", "--around", "0")
+    assert "旧词" in lines and "共用" in lines

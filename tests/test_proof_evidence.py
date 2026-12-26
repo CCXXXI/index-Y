@@ -379,3 +379,46 @@ def test_collect_shares_signal_context_and_only_offers_safe_drafts(corpus, monke
     assert all(s in report for s in jp)
     assert not (folder / "edits.tsv").exists()
     assert json.loads((folder / "decisions.json").read_bytes())["accept"] == []
+
+
+def test_review_batches_follow_spine_and_cover_notes_and_late_hints(
+    corpus, monkeypatch
+):
+    review, sources, folder = corpus
+    folder.mkdir()
+    last = "S1_01-02_end.xhtml"
+    rel = f"{VOL}/OEBPS/Text/{last}"
+    sources.raw_lines[rel] = (["<p>后！</p>"], ["<p>后！</p>"], ["後？"])
+    findings = [
+        {
+            "file": FILE,
+            "line": 1,
+            "quote": "词甲",
+            "confidence": "中",
+            "category": "语病",
+            "issue": "第一\n问题",
+        }
+    ]
+    records = [{"result": {"stats": {"note": "说明\n两行"}}}]
+    monkeypatch.setattr(review, "merge", lambda *a: (findings, records))
+    monkeypatch.setattr(review.vf, "verify", lambda *a: None)
+    monkeypatch.setattr(review, "Sources", lambda: sources)
+    monkeypatch.setattr(review, "trace", lambda *a: {})
+    monkeypatch.setattr(review.x2y, "load_rule_records", list)
+    plan = {
+        "vol": VOL,
+        "paired": True,
+        "scopes": [[[FILE, 1, 2]], [[FILE, 3, 4], [last, 1, 1]]],
+    }
+    review.collect(folder, plan, [], [])
+    batches = json.loads((folder / "review.json").read_bytes())["batches"]
+    lines = (folder / "review.md").read_text(encoding="utf8").splitlines()
+    assert len(batches) == 2
+    spans = [
+        [i for start, count in b["pages"] for i in range(start, start + count)]
+        for b in batches
+    ]
+    assert spans[0] + spans[1] == list(range(1, len(lines) + 1))
+    first, second = ["\n".join(lines[i - 1] for i in ids) for ids in spans]
+    assert "说明\n两行" in first and "第一\n问题" in first and "后！" not in first
+    assert "后！" in second and "後？" in second and last in second
