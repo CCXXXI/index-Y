@@ -9,12 +9,11 @@ from test_sync_transaction import (
     aligned_repo,
     commit,
     git,
-    repo,
     run,
     run_python,
 )
 
-__all__ = ["aligned_repo", "repo"]
+__all__ = ["aligned_repo"]
 HEADER = "旧\t新\t注释\n"
 
 

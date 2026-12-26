@@ -14,6 +14,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
+    "pytest-xdist>=3.9.0",
     "ruff>=0.14.9",
     "ty>=0.0.3",
 ]
@@ -27,3 +28,5 @@ exclude = ["index-X"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 耗时集中的 Git 集成用例按小批次分发；局部调试可用 -n 0。
+addopts = "-n auto --maxprocesses=12 --maxschedchunk=1"

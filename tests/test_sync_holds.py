@@ -3,9 +3,9 @@
 from pathlib import Path
 
 import pytest
-from test_sync_transaction import CHAPTER, aligned_repo, commit, git, repo, run
+from test_sync_transaction import CHAPTER, aligned_repo, commit, git, run
 
-__all__ = ["aligned_repo", "repo"]
+__all__ = ["aligned_repo"]
 
 DST = "EPUB/【S1_01】测试/OEBPS/Text/S1_01-02_Moved.xhtml"
 IMAGE = "EPUB/旧卷/pic.jpg"

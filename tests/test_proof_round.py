@@ -73,8 +73,7 @@ def package(folder, code, para):
     )
 
 
-@pytest.fixture
-def repo(tmp_path):
+def build_repo(tmp_path: Path) -> Path:
     root = tmp_path / "y"
     x = root / "index-X"
     jp = tmp_path / "index-jp"
@@ -123,6 +122,11 @@ def repo(tmp_path):
         git(p, "add", "-A")
         git(p, "commit", "-qm", "fixture")
     return root
+
+
+@pytest.fixture
+def repo(copy_repo, tmp_path):
+    return copy_repo(build_repo, tmp_path)
 
 
 def prepare(root):

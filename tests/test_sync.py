@@ -7,6 +7,7 @@ import sys
 import types
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -39,6 +40,25 @@ def git(cwd: Path, *args: str) -> bytes:
 def init_repo(path: Path) -> None:
     path.mkdir(parents=True)
     git(path, "init", "-q")
+
+
+def test_repo_root_reuses_lookup_until_working_directory_changes(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    x = root / "index-X"
+    init_repo(root)
+    init_repo(x)
+    (root / "scripts").mkdir()
+    monkeypatch.chdir(root / "scripts")
+    with patch.object(subprocess, "run", wraps=subprocess.run) as run:
+        lib = load_module("test_sync_root", SYNC / "lib_triage.py")
+        assert Path(lib.repo_root()) == root
+        assert Path(lib.x_repo()) == x
+        assert run.call_count == 1
+
+        monkeypatch.chdir(x)
+        assert Path(lib.repo_root()) == x
+        assert Path(lib.repo_root()) == x
+        assert run.call_count == 2
 
 
 def make_x_repo(root: Path) -> tuple[Path, Path, str]:

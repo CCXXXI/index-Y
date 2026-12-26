@@ -4,9 +4,9 @@ import shutil
 from pathlib import Path
 
 import pytest
-from test_sync_transaction import CHAPTER, advance, aligned_repo, git, repo, run
+from test_sync_transaction import CHAPTER, advance, aligned_repo, git, run
 
-__all__ = ["aligned_repo", "repo"]
+__all__ = ["aligned_repo"]
 
 
 def combined(result) -> str:

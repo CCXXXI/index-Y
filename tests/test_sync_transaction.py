@@ -53,8 +53,7 @@ def run(root: Path, script: str, *args: str, local: bool = False):
     return run_python(root, str(root / "scripts/sync" / script), *args, local=local)
 
 
-@pytest.fixture
-def repo(tmp_path: Path):
+def build_repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     x = root / "index-X"
     init(root)
@@ -84,8 +83,8 @@ def repo(tmp_path: Path):
 CHAPTER = "EPUB/【S1_01】测试/OEBPS/Text/S1_01-02_Chapter1.xhtml"
 
 
-@pytest.fixture
-def aligned_repo(repo):
+def build_aligned_repo(tmp_path: Path) -> Path:
+    repo = build_repo(tmp_path)
     x = repo / "index-X"
     (repo / "scripts/jp_align.py").write_bytes(
         (SYNC.parent / "jp_align.py").read_bytes()
@@ -110,6 +109,16 @@ def aligned_repo(repo):
         '{"S1_01":{"status":"pass","units":1}}', encoding="utf-8"
     )
     return repo
+
+
+@pytest.fixture
+def repo(copy_repo, tmp_path):
+    return copy_repo(build_repo, tmp_path)
+
+
+@pytest.fixture
+def aligned_repo(copy_repo, tmp_path):
+    return copy_repo(build_aligned_repo, tmp_path)
 
 
 def advance(repo, text="新词"):

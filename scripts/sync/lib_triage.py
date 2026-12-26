@@ -16,6 +16,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Callable
+from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -26,8 +27,14 @@ ENV = dict(os.environ, GIT_LITERAL_PATHSPECS="1")
 
 
 def repo_root() -> str:
+    return _resolve_repo_root(os.getcwd())
+
+
+@lru_cache(maxsize=1)
+def _resolve_repo_root(cwd: str) -> str:
     r = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
+        cwd=cwd,
         capture_output=True,
         env=ENV,
         check=True,
