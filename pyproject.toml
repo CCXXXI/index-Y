@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
     "colorama>=0.4.6",
+    "jsonschema>=4.20",
     "regex>=2025.11.3",
     "tqdm>=4.67.1",
 ]

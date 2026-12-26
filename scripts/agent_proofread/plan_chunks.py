@@ -20,7 +20,10 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 """
 
 import argparse
+import hashlib
 import html
+import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -41,6 +44,7 @@ WRAPPER_SUFFIXES = (
 )
 
 CHUNK_DIR = ROOT / ".triage" / "proofread_chunks"
+TEMPLATE = ROOT / ".agents/skills/agent-proofread/templates/chapter-agent-prompt.md"
 
 
 def strip_cn(line: str) -> str:
@@ -160,29 +164,17 @@ def pair_lines(part: Part, aligned_dir: Path, overlap: int) -> list[str]:
     return out
 
 
-def write_pair_files(
-    chunks: list[Chunk], code: str, aligned_dir: Path, overlap: int
-) -> list[Path]:
-    """逐块写对照文件；先清掉旧块（上轮块数可能更多），返回与 chunks 平行的路径表。"""
-    out_dir = CHUNK_DIR / code
-    out_dir.mkdir(parents=True, exist_ok=True)
-    for stale in out_dir.glob("chunk-*.txt"):
-        stale.unlink()
-    paths = []
-    for i, c in enumerate(chunks, 1):
-        p = out_dir / f"chunk-{i:02d}.txt"
-        lines = [
-            f"# chunk-{i:02d} 中日逐行对照材料（派生自 Y 产物与 ../index-jp/.cache/bw_aligned/{code}）",
-            "# 行号=Y 源文件物理行号，两侧一一对应；CN=Y 剥标签文本（ruby 写作 基文〔注音〕，如 空间移动〔Teleport〕）；JP=日文原文同行剥标签文本",
-            "# ctx=重叠上下文（只读不报）；H=标题行（h1/h2）；双空行与空 HTML <title> 行已跳过；其余 CN/JP 一空一非空=漏译或行号失配信号，照常列出",
-            "# findings 的 file 填各段 == 横幅里的源文件名，line 填 L 行号",
-        ]
-        for part in c.parts:
-            lines.append("")
-            lines.extend(pair_lines(part, aligned_dir, overlap))
-        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        paths.append(p)
-    return paths
+def pair_text(i, c, code, aligned_dir, overlap):
+    lines = [
+        f"# chunk-{i:02d} 中日逐行对照材料（派生自 Y 产物与 ../index-jp/.cache/bw_aligned/{code}）",
+        "# 行号=Y 源文件物理行号，两侧一一对应；CN=Y 剥标签文本（ruby 写作 基文〔注音〕，如 空间移动〔Teleport〕）；JP=日文原文同行剥标签文本",
+        "# ctx=重叠上下文（只读不报）；H=标题行（h1/h2）；双空行与空 HTML <title> 行已跳过；其余 CN/JP 一空一非空=漏译或行号失配信号，照常列出",
+        "# findings 的 file 填各段 == 横幅里的源文件名，line 填 L 行号",
+    ]
+    for part in c.parts:
+        lines.append("")
+        lines.extend(pair_lines(part, aligned_dir, overlap))
+    return os.linesep.join([*lines, ""])
 
 
 def main() -> int:
@@ -199,46 +191,56 @@ def main() -> int:
     ap.add_argument("--overlap", type=int, default=10, help="上下文重叠行数")
     args = ap.parse_args()
 
-    vol, text_dir = resolve_text_dir(args.vol)
+    doc = make_plan(args.vol, args.target_chars, args.overlap)
+    show(doc)
+    return 0
+
+
+def make_plan(
+    volume, target_chars, overlap, folder: Path | None = None, *, verify=False
+):
+    """命令行与整轮入口共用一份切块、任务和模板。复验只比对，不重写材料。"""
+    if (target_chars is not None and target_chars <= 0) or overlap < 0:
+        raise ValueError("目标字符数须为正数，重叠行数不能为负")
+    vol, text_dir = resolve_text_dir(volume)
     files = content_files(text_dir)
     code = jp_align.vol_code(vol)
     aligned_dir = (
         jp_align.aligned_vols(ROOT.parent / "index-jp").get(code) if code else None
     )
-    target = args.target_chars or (12000 if aligned_dir else 15000)
+    target = target_chars or (12000 if aligned_dir else 15000)
     chunks = plan(files, target)
-
-    pair_paths = None
-    if aligned_dir:
-        assert code is not None  # aligned_dir 由 code 查得，必非 None
-        pair_paths = write_pair_files(chunks, code, aligned_dir, args.overlap)
-
-    total_chars = sum(c.chars for c in chunks)
-    print(
-        f"{vol}: {len(files)} 个正文文件 -> {len(chunks)} 块"
-        f"（目标 {target} 字符/块，共约 {total_chars // 1000}k 字符）"
-    )
-    if pair_paths:
-        print(f"对照文件目录（派生产物，已清理旧块重写）: {pair_paths[0].parent}")
+    if not chunks:
+        raise ValueError("正文空，无法派发")
+    if aligned_dir and folder is None:
+        folder = CHUNK_DIR / str(code)
+        folder.mkdir(parents=True, exist_ok=True)
+        for stale in folder.glob("chunk-*.txt"):
+            stale.unlink()
+    scopes, goals, materials = [], [], {}
+    covered = set()
     for i, c in enumerate(chunks, 1):
-        segs = []
+        parts = []
         for p in c.parts:
-            seg = f"{p.path.name} L{p.start}-L{p.end}"
-            if not p.whole:
-                lo = max(1, p.start - args.overlap)
-                hi = min(p.total, p.end + args.overlap)
-                ctx = []
-                if lo < p.start:
-                    ctx.append(f"前 {lo}-{p.start - 1}")
-                if hi > p.end:
-                    ctx.append(f"后 {p.end + 1}-{hi}")
-                seg += f"（上下文 {'，'.join(ctx)}）"
-            segs.append(seg)
-        print(f"块{i:2d} [{c.chars // 1000}k] {'、'.join(segs)}")
-        if pair_paths:
+            parts.append([p.path.name, p.start, p.end])
+            for line in range(p.start, p.end + 1):
+                key = (p.path.name, line)
+                if key in covered:
+                    raise ValueError(f"重复主区间：{key}")
+                covered.add(key)
+        scopes.append(parts)
+        if aligned_dir and folder is not None:
+            path = folder / f"chunk-{i:02d}.txt"
+            raw = pair_text(i, c, code, aligned_dir, overlap).encode()
+            if verify:
+                if not path.is_file() or path.read_bytes() != raw:
+                    raise ValueError(f"对照材料缺失或漂移：{path}")
+            else:
+                path.write_bytes(raw)
+            materials[path.name] = hashlib.sha256(raw).hexdigest()
             main = "、".join(f"{p.path.name} L{p.start}-L{p.end}" for p in c.parts)
-            print(
-                f"     goal: 校对通读 {pair_paths[i - 1].as_posix()}"
+            goals.append(
+                f"校对通读 {path.as_posix()}"
                 f"（中日逐行对照文件，约 {c.chars // 1000} 千中文字符；校对主区间：{main}；"
                 "findings 的 file/line 按对照文件内各段 == 横幅的源文件名与 L 行号填报）"
             )
@@ -248,47 +250,71 @@ def main() -> int:
                 + (
                     ""
                     if p.whole
-                    else f"（前后各约 {args.overlap} 行为重叠上下文，发现只报主区间）"
+                    else f"（前后各约 {overlap} 行为重叠上下文，发现只报主区间）"
                 )
                 for p in c.parts
             )
-            print(
-                f"     goal: 校对通读 chunk-{i:02d}：{goal}（约 {c.chars // 1000} 千字符）"
-            )
+            run_id = f"{folder.name}/" if folder else ""
+            goals.append(f"校对通读 {run_id}chunk-{i:02d}：{goal}（{c.chars} 字符）")
+    for path in files:
+        raw = path.read_bytes()
+        if not aligned_dir:
+            materials[path.name] = hashlib.sha256(raw).hexdigest()
+        for line, text in enumerate(raw.decode().splitlines(), 1):
+            if strip_cn(text) and (path.name, line) not in covered:
+                raise ValueError(f"遗漏正文：{path.name}:{line}")
 
     # 全部块共用的分派参数：context 短指令（子 agent 自载模板）+ output_schema。
     # schema 单一来源是模板【output_schema】节，此处提取后原样转印。
-    template = (
-        ROOT
-        / ".agents"
-        / "skills"
-        / "agent-proofread"
-        / "templates"
-        / "chapter-agent-prompt.md"
-    ).read_text(encoding="utf-8")
+    template = TEMPLATE.read_text(encoding="utf-8")
     m = re.search(r"【output_schema】[^\n]*\n(\{.*?\})\s*$", template, flags=re.DOTALL)
     if not m:
         sys.exit("模板【output_schema】节提取失败，请检查模板尾部格式")
-    schema = re.sub(r"\s+", "", m.group(1))
+    schema = json.loads(m.group(1))
     vol_prefix = vol.split("】")[0] + "】"
     how = (
         "goal 给出中日逐行对照文件路径与校对主区间，按对照文件逐行对照通读；"
         "findings 的 file/line 按对照文件内各段 == 横幅的源文件名与 L 行号填报。"
-        if pair_paths
+        if aligned_dir
         else "goal 给出的行区间即你的校对主区间，逐行通读（模板【无行号对齐卷模式】节）；"
         "疑点回原文核对用模板规定的 proofreading_locate.py 批量清单法。"
     )
-    print("\ncontext（全部块共用，逐字复制进每个 task）:")
-    print(
+    context = (
         f"按本仓库 .agents/skills/agent-proofread/templates/chapter-agent-prompt.md 模板执行"
         f'（先 skill_view(name="agent-proofread", file_path="templates/chapter-agent-prompt.md") 加载）：'
         f"模板中 {{{{VOL_PREFIX}}}} 替换为 {vol_prefix}。"
         + how
         + "final answer 只输出模板【产出】规定的 JSON。仅可在 scratch 创建本任务的定位清单，仓库只读。"
     )
+    return {
+        "vol": vol,
+        "target": target,
+        "overlap": overlap,
+        "paired": bool(aligned_dir),
+        "chars": sum(c.chars for c in chunks),
+        "scopes": scopes,
+        "materials": materials,
+        "template": hashlib.sha256(template.strip().encode()).hexdigest(),
+        "tasks": [
+            {"goal": g, "context": context, "output_schema": schema} for g in goals
+        ],
+    }
+
+
+def show(doc):
+    tasks = doc["tasks"]
+    n = len({part[0] for parts in doc["scopes"] for part in parts})
+    print(
+        f"{doc['vol']}: {n} 个正文文件 -> {len(tasks)} 块（目标 {doc['target']} 字符/块，共 {doc['chars']} 字符）"
+    )
+    for i, t in enumerate(tasks, 1):
+        print(f"块{i:02} goal: {t['goal']}")
+    print("\ncontext（全部块共用，逐字复制进每个 task）:")
+    print(tasks[0]["context"])
     print("\noutput_schema（全部块共用，逐字复制进每个 task）:")
-    print(schema)
-    return 0
+    print(
+        json.dumps(tasks[0]["output_schema"], ensure_ascii=False, separators=(",", ":"))
+    )
 
 
 if __name__ == "__main__":

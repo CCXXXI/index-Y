@@ -550,6 +550,25 @@ def test_findings_recheck_edited_evidence(tmp_path, monkeypatch, field):
     assert out.read_bytes() == before
 
 
+def test_findings_separate_same_line_from_corpus(tmp_path, monkeypatch):
+    module, out = findings_fixture(
+        tmp_path,
+        monkeypatch,
+        y_text="甲\n乙",
+        findings=[
+            {"file": "S1_01-01.xhtml", "line": 1, "quote": "甲", "jp_evidence": jp}
+            for jp in ("一番", "二番")
+        ],
+        jp_text="一番\n二番",
+    )
+    monkeypatch.setattr(module.jp_align, "aligned_vols", lambda _: {"S1_01": tmp_path})
+    monkeypatch.setattr(module.jp_align, "paired_lines", lambda *_: ["一番", "二番"])
+    assert module.main() == 0
+    rows = json.loads(out.read_bytes())
+    assert all(r["jp_ok"] for r in rows)
+    assert [r.get("jp_on_line") for r in rows] == [True, False]
+
+
 def test_findings_rejects_empty_quote_and_whitespace_jp_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

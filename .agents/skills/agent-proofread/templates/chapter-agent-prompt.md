@@ -18,12 +18,12 @@
 
 【不报什么】语序重排/断句与日语不同（日译中正常手法）；口语化表达；角色口癖与刻意书写特征（大舌头、符号化、故意谐音）；既有译名（人名/能力名/组织名，如 一方通行/Accelerator、御坂美琴、科学阵营/魔法阵营、超能力者排名第X位）一律视为已定，不报「应译作 X」；「读着不顺但说不出具体问题」的纯语感项。疑似「衍字/缺字」但属全卷统一体例的（如各章标题的固定写法），先跨章核对体例再报。
 
-【一致性计数与兜底】正常对照区间不需要工具：日文原文已在手。仅两种情形用定位器（方法见下）：①「不一致」类需要全卷计数确认另一种写法的存在与分布；②对照文件内「※无行号对齐」标注段、或你发现连续多行 CN/JP 明显不相关（行号失配）时的日文核对。确需使用时：先把整个区间通读完并记下全部候选疑点，把需要核对的关键词一次性写进同一个清单文件，定位器一次跑完；确有遗漏用定位器写第二轮清单补查（不要裸 grep 原文仓库）；第三轮起每多一轮在 stats.note 里记录原因（供主代理成本复核）。禁止一词一跑。清单宁滥勿缺。方法：
+【一致性计数与兜底】只在核查卷内不一致、单元未对齐或连续多行 CN/JP 失配时使用定位器。通读后将所有关键词放在同一个清单里批量定位；补查也用定位器，不裸搜原文仓库。方法：
 1. 仅可在运行环境指定的 scratch 目录创建本任务独用的关键词清单（文件名含卷码、块号，UTF-8 一行一条；中文词<TAB>日文原文词，如「魔法<TAB>魔術」）。仓库只读；
 2. 在 index-Y 仓库根目录执行 `uv run python scripts/proofreading_locate.py "{{VOL_PREFIX}}" <清单路径> --side y`；
 3. 输出含目标卷 Y 侧逐字上下文（覆盖全卷，可核对区间外一致性）、Y 全语料计数与日文原文命中（已剥注音）。
 
-【产出】final answer 只输出符合下方 schema 的 JSON。无发现则 findings 为空数组。stats.chars_read 为阅读字数，jp_lookups 为定位器使用轮次（未用为 0），note 说明覆盖区间及未能核实的部分。
+【产出】final answer 只输出符合下方 schema 的 JSON。无发现则 findings 为空数组。stats.note 说明未覆盖、行号失配或未能核实的部分，无异常填空串。
 - 每个位置单列一条 finding。file 填 == 横幅中的源文件名，line 填主区间内的 L 行号。category 取错字、语病、误译存疑、漏译存疑、不一致、港台用词、标点字形之一，confidence 取高、中、低。issue 写理由和关联位置；suggestion 填建议或 null。
 - quote 逐字摘录该处连续的 CN 文本（含 ruby 的〔注音〕标记）。误译、漏译类的 jp_evidence 必须逐字摘录对应 JP 行或定位器命中的连续日文文本，纯中文层问题填 null。引文中不加行号、来源标注、解说或分隔符，不拼接不连续的原句。
 - 整行 CN 缺失时，line 和 quote 取同一文件主区间内的相邻中文作定位锚点，issue 注明缺失的实际行号。没有可用锚点时在 stats.note 标明文件和行号，交主代理回源核对。
@@ -31,4 +31,4 @@
 【无行号对齐卷模式】仅当 goal 给的是 xhtml 行区间而非对照文件时适用：用 read_file 读 xhtml，区间内逐行读完不要跳读（<ruby>基文<rt>注音</rt></ruby> 是注音，读作「基文」即可；忽略其余标签当纯文本读）。「误译/漏译/事实存疑」类必须回日文原文核对后再报；纯中文层问题不必。核对用上面【一致性计数与兜底】节的定位器方法，批量一次跑完，禁止一词一跑。引用日文必须照抄定位器输出里实际读到的句子，禁止凭记忆编造。
 
 【output_schema】delegate_task 的 output_schema 参数用：
-{"properties":{"findings":{"items":{"properties":{"category":{"type":"string"},"confidence":{"type":"string"},"file":{"type":"string"},"issue":{"type":"string"},"jp_evidence":{"type":["string","null"]},"line":{"type":"integer","minimum":1},"quote":{"type":"string","minLength":1},"suggestion":{"type":["string","null"]}},"required":["file","line","category","quote","issue","jp_evidence","confidence"],"type":"object"},"type":"array"},"stats":{"properties":{"chars_read":{"type":"number"},"jp_lookups":{"type":"number"},"note":{"type":"string"}},"required":["chars_read","jp_lookups","note"],"type":"object"}},"required":["findings","stats"],"type":"object"}
+{"properties":{"findings":{"items":{"properties":{"category":{"enum":["错字","语病","误译存疑","漏译存疑","不一致","港台用词","标点字形"]},"confidence":{"enum":["高","中","低"]},"file":{"type":"string"},"issue":{"type":"string","minLength":1},"jp_evidence":{"type":["string","null"]},"line":{"type":"integer","minimum":1},"quote":{"type":"string","minLength":1},"suggestion":{"type":["string","null"]}},"required":["file","line","category","quote","issue","jp_evidence","confidence"],"type":"object"},"type":"array"},"stats":{"properties":{"note":{"type":"string"}},"required":["note"],"type":"object"}},"required":["findings","stats"],"type":"object"}

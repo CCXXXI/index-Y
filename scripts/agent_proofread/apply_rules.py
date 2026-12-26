@@ -4,7 +4,7 @@
 1. 字段卫生：无 tab/换行污染、old≠new、候选内不重复、不与既有分卷规则撞 old
    （取代既有规则用 --replace <旧串>，可重复）；
 2. 正则守卫：rules/ 的旧串是 regex（x2y 用 re.sub 应用）——逐条编译，且全语料上
-   字面计数与正则计数必须相等，并以哨兵比较正则替换与逐字替换结果；
+   字面与正则匹配的每个起止位置必须完全一致；
 3. 归属验证：每条 old 的全语料命中须全部落在本卷（入分卷段）；有跨卷命中即失败
    并打印各条计数，由人裁决（加长旧串保分卷，或人工评估后另行入 _common.tsv）；
 4. 管道模拟：按 x2y 顺序（分卷先、通用后，文件内自上而下）对本卷 X 语料跑替换，
@@ -71,60 +71,134 @@ def final_form(new: str, common: list[tuple[str, str]]) -> str:
     return new
 
 
+def project_spans(path, original, seq, spans, *, baseline=False):
+    """将每个 X 区间映射到真实管道终态。基线内原有改写可以落在区间内。"""
+    content = original
+    fired = set(spans) if baseline else set()
+    for section, old, new in seq:
+        edits = []
+
+        def replace(match, new=new, edits=edits):
+            value = match.expand(new)
+            if value != match.group():
+                edits.append((*match.span(), len(value) - len(match.group())))
+            return value
+
+        content = re.sub(old, replace, content)
+        key = (section, old)
+        if not baseline and key in spans:
+            if [(a, b) for a, b, _ in edits] != spans[key]:
+                sys.exit(f"{path.name}: {old} 实际触发位置与 X 不一致")
+            fired.add(key)
+        if not edits:
+            continue
+        for key, locations in spans.items():
+            for i, (start, end) in enumerate(locations):
+                shift = growth = 0
+                for a, b, delta in edits:
+                    if b <= start:
+                        shift += delta
+                    elif a >= end:
+                        break
+                    elif key in fired and start <= a and b <= end:
+                        growth += delta
+                    else:
+                        sys.exit(
+                            f"{path.name}: {key} 的位置与规则 {old} 交叠，请扩大候选上下文"
+                        )
+                locations[i] = (start + shift, end + shift + growth)
+    if set(spans) != fired:
+        sys.exit(f"{path.name}: 候选未进入管道 {set(spans) - fired}")
+    return content
+
+
+def sequence(vol, fixes):
+    return [(s, o, n) for s in (vol, "*") for o, n in fixes.get(s, [])]
+
+
 def check_positions(vol, candidates, fixes, fixed):
-    """按文件跟踪 X 的半开区间；只允许无交叠的位移和区间内的终态变换。"""
-    rules = fixes.get(vol, [])
-    common = fixes.get("*", [])
-    expected = {o: final_form(n, common) for o, n, _ in candidates}
+    expected = {(vol, o): final_form(n, fixes.get("*", [])) for o, n, _ in candidates}
     seen = set()
     for path in text_files(ROOT / "index-X/EPUB" / vol):
-        original = content = path.read_text(encoding="utf-8")
+        original = path.read_text(encoding="utf-8")
         spans = {
-            o: [m.span() for m in re.finditer(re.escape(o), original)] for o in expected
+            key: [m.span() for m in re.finditer(re.escape(key[1]), original)]
+            for key in expected
         }
-        fired = set()
-        for index, (old, new) in enumerate(rules + common):
-            candidate = index < len(rules) and old in spans
-            edits = []
-
-            def replace(match, new=new, edits=edits):
-                value = match.expand(new)
-                if value != match.group():
-                    edits.append((*match.span(), len(value) - len(match.group())))
-                return value
-
-            content = re.sub(old, replace, content)
-            if candidate:
-                if [(a, b) for a, b, _ in edits] != spans[old]:
-                    sys.exit(f"{path.name}: {old} 实际触发位置与 X 不一致")
-                fired.add(old)
-                if edits:
-                    seen.add(old)
-            if not edits:
-                continue
-            for key, locations in spans.items():
-                for i, (start, end) in enumerate(locations):
-                    shift = growth = 0
-                    for a, b, delta in edits:
-                        if b <= start:
-                            shift += delta
-                        elif a >= end:
-                            break
-                        elif key in fired and start <= a and b <= end:
-                            growth += delta
-                        else:
-                            sys.exit(
-                                f"{path.name}: {key} 的位置与规则 {old} 交叠，请扩大候选上下文"
-                            )
-                    locations[i] = (start + shift, end + shift + growth)
+        content = project_spans(path, original, sequence(vol, fixes), spans)
         if content != fixed(vol, original):
             sys.exit(f"{path.name}: 位置模拟与实际 x2y 结果不一致")
         for key, locations in spans.items():
             for start, end in locations:
+                seen.add(key)
                 if content[start:end] != expected[key]:
                     sys.exit(f"{path.name}: {key} 在位置 {start} 的终态不符")
     if missing := expected.keys() - seen:
         sys.exit(f"没有实际触发位置：{sorted(missing)}")
+
+
+def validate(candidates):
+    if not candidates or any(o.startswith("#") for o, _, _ in candidates):
+        sys.exit("候选不能为空或包含非规则行")
+    seen: set[str] = set()
+    for old, new, note in candidates:
+        if not old:
+            sys.exit("存在空 old")
+        if old == new:
+            sys.exit(f"old==new: {old[:40]}")
+        if old in seen:
+            sys.exit(f"候选内 old 重复: {old[:40]}")
+        seen.add(old)
+        try:
+            re.compile(old)
+        except re.error as e:
+            sys.exit(f"正则编译失败 {old[:40]}: {e}")
+
+
+def merged_tsv(tsv, candidates, replace):
+    seen = {o for o, _, _ in candidates}
+    existing_rows = parse_tsv(tsv) if tsv.exists() else []
+    existing = [(o, n, c) for o, n, c in existing_rows if not o.startswith("#")]
+    replace_set = set(replace)
+    missing_replace = replace_set - {o for o, _, _ in existing}
+    if missing_replace:
+        sys.exit(f"--replace 的串不在既有分卷规则中: {missing_replace}")
+    kept = [(o, n, c) for o, n, c in existing_rows if o not in replace_set]
+    active_kept = [(o, n, c) for o, n, c in kept if not o.startswith("#")]
+    clash = seen & {o for o, _, _ in active_kept}
+    if clash:
+        sys.exit(f"候选与既有分卷规则撞 old（取代请加 --replace）: {clash}")
+
+    return "\n".join([HEADER] + ["\t".join(r) for r in kept + candidates]) + "\n"
+
+
+def scan_candidates(groups, bounds):
+    """全语料单遍枚举 X 坐标。显式定界式必须逐处匹配指定的字面片段。"""
+    patterns = {(s, o): re.compile(o) for s, rows in groups.items() for o, _, _ in rows}
+    found = {k: set() for k in patterns}
+    for vol, path in tqdm(list(corpus_files()), desc="语料扫描"):
+        raw = path.read_text(encoding="utf-8")
+        hits = {}
+        for key, pattern in patterns.items():
+            section, old = key
+            locations = [m.span() for m in pattern.finditer(raw)]
+            if key in bounds:
+                if any(raw[a:b] != bounds[key] or not a < b for a, b in locations):
+                    sys.exit(f"{path.name}: 定界式未匹配指定片段 {old}")
+            elif locations != [m.span() for m in re.finditer(re.escape(old), raw)]:
+                sys.exit(f"正则守卫失败：{path.name} {old}")
+            if locations:
+                found[key].add(vol)
+                if section in (vol, "*"):
+                    hits[key] = locations
+        yield vol, path, raw, hits
+    bad = [
+        f"{old}：{sorted(vols)}"
+        for (sec, old), vols in found.items()
+        if not vols or (sec != "*" and vols != {sec})
+    ]
+    if bad:
+        sys.exit("归属待裁决（跨卷命中或本卷无命中）：\n" + "\n".join(bad))
 
 
 def main() -> int:
@@ -149,22 +223,7 @@ def main() -> int:
     vol = resolve_vol(args.vol)
     tsv = RULES_DIR / f"{vol}.tsv"
     candidates = parse_tsv(args.candidates)
-    if not candidates or any(o.startswith("#") for o, _, _ in candidates):
-        sys.exit("候选不能为空或包含非规则行")
-    seen: set[str] = set()
-    for old, new, note in candidates:
-        if not old:
-            sys.exit("存在空 old")
-        if old == new:
-            sys.exit(f"old==new: {old[:40]}")
-        if old in seen:
-            sys.exit(f"候选内 old 重复: {old[:40]}")
-        seen.add(old)
-        try:
-            re.compile(old)
-        except re.error as e:
-            sys.exit(f"正则编译失败 {old[:40]}: {e}")
-
+    validate(candidates)
     if args.verify_y:
         spec = importlib.util.spec_from_file_location(
             "x2y_verify_y", ROOT / "scripts/sync/x2y.py"
@@ -194,55 +253,10 @@ def main() -> int:
         print(f"Y 终验通过：全树与当前 X/rules 一致（{len(candidates)} 条候选）")
         return 0
 
-    existing_rows = parse_tsv(tsv) if tsv.exists() else []
-    existing = [(o, n, c) for o, n, c in existing_rows if not o.startswith("#")]
     replace_set = set(args.replace)
-    missing_replace = replace_set - {o for o, _, _ in existing}
-    if missing_replace:
-        sys.exit(f"--replace 的串不在既有分卷规则中: {missing_replace}")
-    kept = [(o, n, c) for o, n, c in existing_rows if o not in replace_set]
-    active_kept = [(o, n, c) for o, n, c in kept if not o.startswith("#")]
-    clash = seen & {o for o, _, _ in active_kept}
-    if clash:
-        sys.exit(f"候选与既有分卷规则撞 old（取代请加 --replace）: {clash}")
-
-    # 2+3. 全语料计数（字面与正则双口径）与归属
-    total_lit = {o: 0 for o, _, _ in candidates}
-    total_re = {o: 0 for o, _, _ in candidates}
-    inv_lit = {o: 0 for o, _, _ in candidates}
-    semantic_mismatch = set()
-    sentinel = "\ue000INDEX_Y_LITERAL_SENTINEL\ue001"
-    for v, p in tqdm(list(corpus_files()), desc="语料扫描"):
-        text = p.read_text(encoding="utf-8")
-        for o, _, _ in candidates:
-            lit = text.count(o)
-            if lit:
-                total_lit[o] += lit
-                if v == vol:
-                    inv_lit[o] += lit
-            regex_text, count = re.subn(o, sentinel, text)
-            total_re[o] += count
-            if regex_text != text.replace(o, sentinel):
-                semantic_mismatch.add(o)
-    bad = [
-        f"{o[:40]}: 字面{total_lit[o]} 正则{total_re[o]}"
-        for o, _, _ in candidates
-        if total_lit[o] != total_re[o] or o in semantic_mismatch
-    ]
-    if bad:
-        sys.exit("正则守卫失败（含未转义元字符？）：\n" + "\n".join(bad))
-    out_of_vol = [
-        f"{o[:40]}: 全语料{total_lit[o]} 本卷{inv_lit[o]}"
-        for o, _, _ in candidates
-        if total_lit[o] != inv_lit[o] or inv_lit[o] == 0
-    ]
-    if out_of_vol:
-        sys.exit("归属待裁决（跨卷命中或本卷无命中）：\n" + "\n".join(out_of_vol))
-
-    # 在临时规则树逐处模拟并与真实 x2y 对拍；全部通过后才原子替换目标。
-    rendered = (
-        "\n".join([HEADER] + [f"{o}\t{n}\t{c}" for o, n, c in kept + candidates]) + "\n"
-    )
+    rendered = merged_tsv(tsv, candidates, replace_set)
+    for _ in scan_candidates({vol: candidates}, {}):
+        pass
     with tempfile.TemporaryDirectory(prefix=".apply-rules-", dir=RULES_DIR) as tmp:
         temp_rules = Path(tmp)
         for rule_file in RULES_DIR.glob("*.tsv"):

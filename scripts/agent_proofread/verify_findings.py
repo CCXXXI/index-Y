@@ -11,7 +11,7 @@
   允许在证据字符间插入假名/长音/＝，仅靠兜底救回的条目打 jp_flex 标记；
 - X/Y 比对：引文覆盖的全部物理行在 X 侧与 Y 侧剥标签文本是否一致（区分上游问题与规则引入）。
 
-只输出事实标记（quote_ok/jp_ok/x_same/found_at/found_end），不下最终判定；判定归 agent。
+jp_ok 是语料命中，jp_on_line 单独报告同一定位区间的直接命中；不下语义判定。
 
 用法：uv run python scripts/agent_proofread/verify_findings.py <卷> findings.json [-o out.json]
 """
@@ -127,9 +127,17 @@ def main() -> int:
     args = ap.parse_args()
 
     vol = resolve_vol(args.vol, ROOT / "index-X" / "EPUB")
+    findings = json.loads(args.findings.read_text(encoding="utf-8-sig"))
+    verify(vol, findings, args.jp_root)
+    out = args.out or args.findings.with_suffix(".verified.json")
+    out.write_text(json.dumps(findings, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"-> {out}")
+    return 0
+
+
+def verify(vol: str, findings: list[dict], jp_root: Path) -> None:
     code = jp_align.vol_code(vol)
     assert code is not None  # vol 来自 resolve_vol，必含卷码
-    findings: list[dict] = json.loads(args.findings.read_text(encoding="utf-8-sig"))
     for i, finding in enumerate(findings, 1):
         if "jp" in finding:
             alias = finding.pop("jp")
@@ -143,15 +151,12 @@ def main() -> int:
             sys.exit(f"第 {i} 条 jp_evidence 必须是字符串或 null")
     y_dir = ROOT / "EPUB" / vol
     x_dir = ROOT / "index-X" / "EPUB" / vol
-    jp = (
-        jp_corpus(args.jp_root, vol)
-        if any(f.get("jp_evidence") for f in findings)
-        else ""
-    )
+    jp = jp_corpus(jp_root, vol) if any(f.get("jp_evidence") for f in findings) else ""
     if jp:
         # pass 卷并入行号对齐语料（子代理行号直读引文同样逐字可验）
-        jp += "\n" + jp_align.aligned_corpus(args.jp_root, code)
-    aligned_dir = jp_align.aligned_vols(args.jp_root).get(code)
+        jp += "\n" + jp_align.aligned_corpus(jp_root, code)
+    aligned_dir = jp_align.aligned_vols(jp_root).get(code)
+    paired = {}
 
     line_cache: dict[str, list[str]] = {}
 
@@ -170,6 +175,7 @@ def main() -> int:
         ln = int(f["line"])
         f.pop("jp_direct", None)
         f.pop("jp_flex", None)
+        f["jp_on_line"] = None
         hits = locate_quote(y_lines, ln, f["quote"])
         f["quote_ok"] = len(hits) == 1
         f["quote_ambiguous"] = len(hits) > 1
@@ -202,19 +208,25 @@ def main() -> int:
             if aligned_dir is not None:
                 unit = jp_align.unit_code(f["file"])
                 if unit:
-                    got = jp_align.jp_at(aligned_dir, unit, found_at, len(y_lines))
+                    if unit not in paired:
+                        paired[unit] = jp_align.paired_lines(
+                            aligned_dir, unit, len(y_lines)
+                        )
+                    lines = paired[unit]
+                    got = jp_align.line_context(lines, found_at)
                     if got:
                         f["jp_direct"] = got
+                    if lines is not None and f.get("jp_evidence"):
+                        f["jp_on_line"] = norm_jp(f["jp_evidence"]) in "".join(
+                            lines[found_at - 1 : found_end]
+                        )
         else:
             f["x_same"] = None
 
-    out = args.out or args.findings.with_suffix(".verified.json")
-    out.write_text(json.dumps(findings, ensure_ascii=False, indent=1), encoding="utf-8")
     print(
         f"共 {len(findings)} 条：引文不符 {bad_quote}，日文不符 {bad_jp}，"
-        f"X≠Y {sum(1 for f in findings if f['x_same'] is False)} 条 -> {out}"
+        f"X≠Y {sum(1 for f in findings if f['x_same'] is False)} 条"
     )
-    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,373 @@
+"""通读校对：prepare → 分派 → collect → 审定 → preview → 终审 → apply → finish。"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import jp_align
+from agent_proofread import batch, plan_chunks, review
+from agent_proofread.review import encode, save, sha, source_id
+from sync import lib_triage as lib
+from sync import x2y
+from sync.lib_triage import git
+
+ROUNDS = ROOT / ".triage/agent_proofread"
+STATUS = ".agents/skills/agent-proofread/status.md"
+
+
+def head():
+    return git("rev-parse", "HEAD").decode().strip()
+
+
+def status_row(content, code):
+    rows = [s for s in content.splitlines() if s.startswith(f"| {code} |")]
+    if len(rows) != 1:
+        raise ValueError(f"{code} 状态表缺行或重复")
+    fields = [v.strip() for v in rows[0].strip("|").split("|")]
+    if len(fields) != 5 or fields[2] != "✓" or fields[3:] != ["—", "—"]:
+        raise ValueError(f"{code} 上游未登记完成、已通校或状态异常：{rows[0]}")
+    return rows[0]
+
+
+def clean():
+    if git("status", "--porcelain", "-z", "--untracked-files=all"):
+        raise ValueError("工作区或暂存区不干净，拒绝覆盖")
+    lib.assert_rules_visible()
+    lib.assert_x_clean(lib.pin_sha())
+
+
+def alignment(root):
+    from sync import check_y_jp_alignment
+
+    if check_y_jp_alignment.main(str(root)):
+        raise ValueError("中日行结构不一致")
+
+
+def prepare(args):
+    base = head()
+    vol = jp_align.resolve_vol(args.volume, review.Y)
+    code = jp_align.vol_code(vol)
+    if not code:
+        raise ValueError("无法解析卷码")
+    status_row((ROOT / STATUS).read_text(encoding="utf8"), code)
+    clean()
+    alignment(review.Y)
+    original = source_id([code])
+    if lib.freshness_errors(str(ROOT), x2y.fixed):
+        raise ValueError("Y 基线与 X/rules 不一致")
+    ROUNDS.mkdir(parents=True, exist_ok=True)
+    folder = Path(tempfile.mkdtemp(dir=ROUNDS, prefix=code + "-"))
+    plan = plan_chunks.make_plan(vol, args.target_chars, args.overlap, folder)
+    if head() != base or original != source_id([code]):
+        raise ValueError("准备期间基线变化")
+    plan.update(base=base, original=original)
+    (folder / "candidates").mkdir()
+    save(folder / "plan.json", encode(plan))
+    print(f"本轮目录：{folder.relative_to(ROOT).as_posix()}")
+    plan_chunks.show(plan)
+
+
+def frozen(folder):
+    plan = json.loads((folder / "plan.json").read_bytes())
+    if head() != plan["base"]:
+        raise ValueError("校对基线已变化")
+    clean()
+    code = jp_align.vol_code(plan["vol"])
+    if source_id([code]) != plan["original"]:
+        raise ValueError("日文原文或对齐材料已变化")
+    rebuilt = plan_chunks.make_plan(
+        plan["vol"], plan["target"], plan["overlap"], folder, verify=True
+    )
+    if plan != dict(rebuilt, base=plan["base"], original=plan["original"]):
+        raise ValueError("计划、模板或阅读材料漂移")
+    return plan
+
+
+def approved(folder, token):
+    raw = (folder / "preview.json").read_bytes()
+    if sha(raw) != token:
+        raise ValueError("预览指纹不匹配")
+    doc = json.loads(raw)
+    if (
+        batch.input_id(folder) != doc["inputs"]
+        or sha((folder / "preview.md").read_bytes()) != doc["report"]
+    ):
+        raise ValueError("预览后输入或报告变化，请重新预览")
+    if (
+        source_id({doc["code"]} | {jp_align.vol_code(h["path"]) for h in doc["hits"]})
+        != doc["sources"]
+    ):
+        raise ValueError("预览后日文原文或对齐材料漂移")
+    return doc
+
+
+def verify_files(doc):
+    """实际交付文件、字节、EPUB 变更行数和未提交范围须与所审预览完全一致。"""
+    expected = doc["files"]
+    actual = set(
+        git("diff", "--no-renames", "--name-only", "-z", doc["base"])
+        .decode()
+        .split("\0")[:-1]
+    )
+    actual.update(
+        git("ls-files", "--others", "--exclude-standard", "-z")
+        .decode()
+        .split("\0")[:-1]
+    )
+    if actual != expected.keys():
+        raise ValueError(f"工作区有意外增减：{actual ^ expected.keys()}")
+    for name, digest in expected.items():
+        if sha((ROOT / name).read_bytes()) != digest:
+            raise ValueError(f"{name} 与终审不符")
+    counts = Counter("EPUB/" + r["path"] for r in doc["rows"])
+    nums = (
+        git("diff", "--numstat", "-z", doc["base"], "--", "EPUB")
+        .decode()
+        .split("\0")[:-1]
+    )
+    if {s.split("\t", 2)[2]: s.split("\t")[:2] for s in nums} != {
+        p: [str(n), str(n)] for p, n in counts.items()
+    }:
+        raise ValueError("EPUB numstat 不符，检查同一行多处改写或位置漂移")
+    git("diff", "--check", doc["base"])
+
+
+def publish(stage, doc):
+    """只发布预览覆盖的生产渲染字节。失败时仅回滚本次仍未被他人改动的文件。"""
+    previous = {}
+    try:
+        for name in doc["files"]:
+            path = ROOT / name
+            previous[path] = path.read_bytes() if path.exists() else None
+            os.replace(stage / name, path)
+        verify_files(doc)
+    except BaseException:
+        for path, data in previous.items():
+            if (
+                path.is_file()
+                and sha(path.read_bytes())
+                == doc["files"][path.relative_to(ROOT).as_posix()]
+            ):
+                if data is None:
+                    path.unlink()
+                else:
+                    save(path, data)
+        raise
+
+
+def apply(folder, token):
+    doc = approved(folder, token)
+    plan = frozen(folder)
+    if doc["base"] != plan["base"] or doc["code"] != jp_align.vol_code(plan["vol"]):
+        raise ValueError("预览不属于本轮")
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        stage = Path(tmp)
+        decisions = json.loads((folder / "decisions.json").read_bytes())
+        batch.candidates(folder, decisions, stage / "rules")
+        # 整批一次生产渲染。变更与逐位置双模拟对拍，未变文件与基线 Git blob 对拍。
+        x2y.render(stage / "rules", stage / "EPUB")
+        alignment(stage / "EPUB")
+        base = lib.tree_sha_map(plan["base"])
+        base.pop("index-X")
+        actual = lib.rendered_blobs(stage / "EPUB")
+        if {p for p in actual.keys() | base.keys() if actual.get(p) != base.get(p)} != {
+            p for p in doc["files"] if p.startswith("EPUB/")
+        }:
+            raise ValueError("生产渲染变更范围与预览不符")
+        for name, digest in doc["files"].items():
+            if sha((stage / name).read_bytes()) != digest:
+                raise ValueError(f"{name} 生成结果与预览不符")
+        clean()
+        if head() != doc["base"] or approved(folder, token) != doc:
+            raise ValueError("应用时输入漂移")
+        publish(stage, doc)
+    save(folder / "applied.json", encode({"approval": token}))
+    print(
+        "全树和逐处终验通过；检查 git diff 后用 finish --model 主模型 --commit 提交。"
+    )
+
+
+def commit(parent, files, message):
+    if head() != parent:
+        raise ValueError("提交前 HEAD 变化")
+    # 钩子失败后只复用完整且逐字匹配的暂存树，不覆盖现有暂存内容。
+    if not git("diff", "--cached", "--name-only", "-z"):
+        git(
+            "add",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+            input_bytes=b"".join(p.encode() + b"\0" for p in files),
+        )
+    if (
+        set(git("diff", "--cached", "--name-only", "-z").decode().split("\0")[:-1])
+        != files.keys()
+    ):
+        raise ValueError("暂存路径与核准路径不符")
+    git("diff", "--cached", "--check")
+    tree = git("write-tree").decode().strip()
+    with closing(lib.CatFile()) as blobs:
+        for name, digest in files.items():
+            if sha(blobs.read(f"{tree}:{name}")) != digest:
+                raise ValueError(f"{name} 暂存字节与核准内容不符")
+    if (
+        head() != parent
+        or git("write-tree").decode().strip() != tree
+        or git("diff", "--name-only", "-z")
+    ):
+        raise ValueError("暂存后出现并发变动")
+    git(
+        "commit", "--cleanup=verbatim", "-F", "-", input_bytes=(message + "\n").encode()
+    )
+    if (
+        git("show", "-s", "--format=%T %P", "HEAD").decode().strip()
+        != f"{tree} {parent}"
+        or git("show", "-s", "--format=%B", "HEAD").decode().rstrip()
+        != message.rstrip()
+    ):
+        raise ValueError("提交树、父提交或提交消息不符")
+    print(head()[:8], message.splitlines()[0])
+    return head()
+
+
+def finish(folder, models, do_commit):
+    token = json.loads((folder / "applied.json").read_bytes())["approval"]
+    doc = approved(folder, token)
+    base = doc["base"]
+    code = doc["code"]
+    models = list(dict.fromkeys(models + doc["models"]))
+    if any(not m.strip() or re.search(r"[|`\r\n]", m) for m in models):
+        raise ValueError("模型名无效")
+    n = sum(jp_align.vol_code(h["path"]) == code for h in doc["hits"])
+    body = batch.summary(doc)
+    message = f"fix: 校正 {code}（{n} 处文本修订）\n\n{body}"
+    if not do_commit:
+        print(message if doc["files"] else body)
+        print("模型：", *models)
+        return
+    current = head()
+    log = git("rev-list", "--reverse", f"{base}..HEAD").decode().splitlines()
+    if current != base and (
+        not log
+        or len(log) > 2
+        or git("show", "-s", "--format=%P", log[0]).decode().strip() != base
+    ):
+        raise ValueError("不是本轮基线的直接后续提交")
+    lib.assert_x_clean(lib.pin_sha())
+    lib.assert_rules_visible()
+    has_fix = bool(doc["files"])
+    if has_fix and not log:
+        verify_files(doc)
+        log.append(commit(base, doc["files"], message))
+    fix = log[0] if has_fix else base
+    if has_fix:
+        if git("show", "-s", "--format=%B", fix).decode().rstrip() != message.rstrip():
+            raise ValueError("校对提交消息不匹配")
+        if (
+            set(git("diff", "--name-only", "-z", base, fix).decode().split("\0")[:-1])
+            != doc["files"].keys()
+        ):
+            raise ValueError("校对提交范围不符")
+        with closing(lib.CatFile()) as blobs:
+            for name, digest in doc["files"].items():
+                if sha(blobs.read(f"{fix}:{name}")) != digest:
+                    raise ValueError(f"{name} 提交内容不符")
+    text = git("show", f"{base}:{STATUS}").decode()
+    row = status_row(text, code)
+    reference = fix[:8] + "，" if has_fix else ""
+    date = (
+        git("show", "-s", "--format=%cs", fix).decode().strip()
+        if has_fix
+        else git("show", "-s", "--format=%cs", "HEAD").decode().strip()
+    )
+    if not has_fix and not log:
+        from datetime import date as day
+
+        date = day.today().isoformat()
+    result = f"{date}（{reference}{n} 处）"
+    names = "、".join(f"`{m}`" for m in models)
+    line = row.rsplit(" | ", 2)[0] + f" | {result} | {names} |"
+    updated = text.replace(row, line).encode()
+    if head() != fix:
+        if (
+            git("show", "-s", "--format=%P", "HEAD").decode().strip() != fix
+            or git("diff", "--name-only", "-z", fix, "HEAD") != STATUS.encode() + b"\0"
+            or git("show", f"HEAD:{STATUS}") != updated
+        ):
+            raise ValueError("不是本轮登记提交")
+        clean()
+        print("本轮已登记")
+        return
+    from sync import check_y_freshness
+
+    if check_y_freshness.check(committed=True):
+        raise ValueError("提交树无法由固定 X 与规则重建")
+    path = ROOT / STATUS
+    if path.read_bytes() == text.encode():
+        clean()
+        save(path, updated)
+    elif path.read_bytes() != updated:
+        raise ValueError("状态表已变化")
+    docs = f"docs(agent-proofread): 登记 {code} 校对状态\n\n未通校→{result}；模型：{names}。"
+    if not has_fix:
+        docs += "\n" + body
+    commit(fix, {STATUS: sha(updated)}, docs)
+    clean()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    stages = p.add_subparsers(dest="stage", required=True)
+    prep = stages.add_parser("prepare", help="检查资格和基线，冻结独立派发材料")
+    prep.add_argument("volume")
+    prep.add_argument("--target-chars", type=int)
+    prep.add_argument("--overlap", type=int, default=10)
+    for stage in ("collect", "preview", "apply", "finish"):
+        cmd = stages.add_parser(stage)
+        cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
+        if stage == "collect":
+            cmd.add_argument("receipts", type=Path, nargs="*")
+            cmd.add_argument("--needles", type=Path)
+        elif stage == "apply":
+            cmd.add_argument(
+                "--approve", required=True, help="已审 preview.json 的 SHA-256"
+            )
+        elif stage == "finish":
+            cmd.add_argument(
+                "--model",
+                action="append",
+                required=True,
+                help="主审模型，多次指定可记录换模",
+            )
+            cmd.add_argument(
+                "--commit", action="store_true", help="执行本地提交；默认只打印摘要"
+            )
+    args = p.parse_args()
+    if Path.cwd().resolve() != ROOT or Path(lib.repo_root()).resolve() != ROOT:
+        raise ValueError("请在本仓库根目录执行")
+    if args.stage == "prepare":
+        return prepare(args)
+    folder = args.folder.resolve(strict=True)
+    if folder.parent != ROUNDS:
+        raise ValueError("不属于本仓库的校对轮次目录")
+    if args.stage == "collect":
+        return review.collect(folder, frozen(folder), args.receipts, args.needles)
+    if args.stage == "preview":
+        return batch.preview(folder, frozen(folder))
+    if args.stage == "apply":
+        return apply(folder, args.approve)
+    return finish(folder, args.model, args.commit)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
+        sys.exit(str(exc))
