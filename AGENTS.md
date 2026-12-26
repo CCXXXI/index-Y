@@ -28,7 +28,8 @@
 ## 脚本开发
 
 - 功能优先调用成熟库实现（如 argparse 解析命令行、colorama 输出颜色），不手写等价逻辑（如自行解析 sys.argv、拼 ANSI 转义序列）。
-- 增改 `scripts/` 后，提交前须跑 `uv run pytest` `uv run ruff format` `uv run ruff check` `uv run ty check`。
+- 增改 `scripts/` 后，提交前须跑全量 pytest、`uv run ruff format`、`uv run ruff check`、`uv run ty check`。
+- Windows 上默认从仓库根运行 `wsl.exe --shell-type login uv run --isolated --locked pytest`（WSL 内需安装 Linux 版 uv 和 Git）。直接测试当前工作树，保留 `--isolated` 以免覆盖 Windows 的 `.venv`。其他平台或无 WSL 时用 `uv run pytest`；涉及 Windows 特有行为时，另在 Windows 原生环境复测相关用例。
 
 ## 任务流程
 
