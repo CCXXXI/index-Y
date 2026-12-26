@@ -355,7 +355,7 @@ def summary(doc):
             for group in (hits, rows)
         )
         result.append(f"{label}：{n} 处、{l} 行。")
-    result.extend(f"不采 #{i} {text}" for i, text in rejected.items())
+    result.extend(f"不采第 {i} 项：{text}" for i, text in rejected.items())
     for sec, olds in doc["replace"].items():
         result.extend(f"{sec} 取代旧规则：{o}" for o in olds)
     by_rule = defaultdict(Counter)

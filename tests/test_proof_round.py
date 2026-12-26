@@ -168,19 +168,24 @@ def receipts(folder):
     return out
 
 
-def candidates(folder):
+def candidates(folder, *, reject=None):
     write(
         folder / "candidates/S1_01.tsv", HEADER + "错字\t正字\t原文「誤字」；订正。\n"
     )
     write(
         folder / "candidates/_common.tsv", HEADER + "共用\t共通\t原文「共有」；术语。\n"
     )
-    dump(folder / "decisions.json", {"accept": [1], "reject": {}, "replace": {}})
+    dump(
+        folder / "decisions.json",
+        {"accept": [1], "reject": reject or {}, "replace": {}},
+    )
 
 
 def test_replay_round(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
+    findings = a["result"]["findings"]
+    findings.append({**findings[0], "quote": "旧词"})
     path = folder / "one.json"
     dump(path, [a])
     run(repo, "collect", folder, path, error="缺块")
@@ -199,7 +204,7 @@ def test_replay_round(repo):
         "旧词",
     ):
         assert label in review
-    candidates(folder)
+    candidates(folder, reject={"2": "沿用现译"})
     run(repo, "preview", folder)
     info = json.loads((folder / "preview.json").read_bytes())
     assert len(info["hits"]) == 4 and len(info["rows"]) == 3
@@ -216,6 +221,7 @@ def test_replay_round(repo):
     )
     body = git(repo, "log", "-1", "--format=%b", "HEAD^")
     assert "错字→正字" in body and "共用→共通" in body
+    assert f"不采第 2 项：{FILE}:2 旧词：沿用现译" in body.splitlines()
     line = (repo / SKILL / "status.md").read_text(encoding="utf8")
     assert all(
         k in line
