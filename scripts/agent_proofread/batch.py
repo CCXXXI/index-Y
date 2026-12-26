@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
-from agent_proofread import reports
+from agent_proofread import reports, sheet
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -34,6 +34,7 @@ def decisions(folder, plan):
     doc = json.loads((folder / "decisions.json").read_bytes())
     if doc.keys() - {"accept", "reject", "replace", "correct", "bounds", "locate"}:
         raise ValueError("未知裁决字段")
+    tables, refs = sheet.read(folder, plan, doc, findings)
     yes, no = doc["accept"], doc["reject"]
     if (
         not isinstance(yes, list)
@@ -71,10 +72,11 @@ def decisions(folder, plan):
             raise ValueError("校正引文不能为空")
         f.update(changes)
     vf.verify(plan["vol"], findings, JP)
-    return findings, doc, list(dict.fromkeys(r["model"] for r in records))
+    models = list(dict.fromkeys(r["model"] for r in records))
+    return findings, doc, models, tables, refs
 
 
-def candidates(folder, doc, stage):
+def candidates(tables, doc, stage):
     groups = {}
     bounds = {}
     rules = []
@@ -83,13 +85,10 @@ def candidates(folder, doc, stage):
     anchored = doc.get("bounds", {})
     allowed = {str(i) for i in doc["accept"]} | {"P"}
     shutil.copytree(ROOT / "rules", stage)
-    for path in sorted((folder / "candidates").glob("*.tsv")):
-        name = path.stem
+    for name, (rows, origins) in tables.items():
         section = "*" if name == "_common" else ar.resolve_vol(name)
         if section in groups or (section != "*" and name != jp_align.vol_code(section)):
             raise ValueError(f"按卷码或 _common 命名候选：{name}")
-        origins = {}
-        rows = ar.parse_tsv(path, origins=origins)
         ar.validate(rows)
         groups[section] = rows
         target = stage / (("_common" if section == "*" else section) + ".tsv")
@@ -133,24 +132,62 @@ def check_note(code, note, jp, sources, location, page):
     cites = re.findall("「([^」]+)」", prefix)
     if not cites or not reason.strip():
         raise ValueError(f"{location} 注释须为 原文「连续引文」；理由")
-    for cite in cites:
-        if not sources.contains(code, cite, page) or (
-            page is None and jp is not None and cite not in jp
-        ):
-            raise ValueError(f"{location} 日文依据未在原文页和对应行核实：{cite}")
+    bad = [
+        cite
+        for cite in cites
+        if not sources.contains(code, cite, page)
+        or (page is None and jp is not None and cite not in jp)
+    ]
+    if bad:
+        raise ValueError(f"{location} 日文依据未在原文页和对应行核实：{'、'.join(bad)}")
     return cites
 
 
-def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, locate):
+def preflight(groups, bounds, keys, sources, locate):
+    """每条候选逐行验页，汇总全部失败；回放只使用已核实的引文，不能从理由中另取。"""
+    items, problems = ar.scan_corpus(groups, bounds)
+    fallback = defaultdict(dict)
+    for vol, path, raw, spots in items:
+        if not spots:
+            continue
+        code = jp_align.vol_code(vol)
+        rel = path.relative_to(X).as_posix()
+        _, _, jp = sources.lines(rel)
+        for key, positions in spots.items():
+            note = keys[key][2]
+            for n in sorted({raw.count("\n", 0, a) + 1 for a, _ in positions}):
+                page = locate.get(f"{path.name}:{n}")
+                try:
+                    cites = check_note(
+                        code,
+                        note,
+                        jp[n - 1] if jp else None,
+                        sources,
+                        f"{rel}:{n}",
+                        page,
+                    )
+                except ValueError as exc:
+                    problems.append(f"{exc}（旧串：{key[1]}）")
+                    continue
+                if page is not None or jp is None:
+                    for cite in cites:
+                        for name, excerpt in sources.contexts(code, cite, page):
+                            fallback[rel, n][f"回查原文页 {name}：{excerpt}"] = None
+    if problems:
+        raise ValueError("前置核验失败（回放前）：\n" + "\n".join(problems))
+    return items, fallback
+
+
+def changes(
+    vol, path, raw, spots, sequences, new_pipeline, keys, sources, locate, fallback
+):
     """独立投射到旧 Y 和新 Y，按旧 Y 偏移逆序合成，防同一行的成功掩盖漏改。"""
     rel = path.relative_to(X).as_posix()
-    code = jp_align.vol_code(vol)
     prior = {k: v.copy() for k, v in spots.items()}
     final = {k: v.copy() for k, v in spots.items()}
-    before = ar.project_spans(
-        path, raw, ar.sequence(vol, old_pipeline), prior, baseline=True
-    )
-    after = ar.project_spans(path, raw, ar.sequence(vol, new_pipeline), final)
+    old_seq, new_seq = sequences
+    before = ar.project_spans(path, raw, old_seq, prior, baseline=True)
+    after = ar.project_spans(path, raw, new_seq, final)
     if before != (Y / rel).read_text(encoding="utf8") or after != x2y.apply_rules(
         vol, raw, new_pipeline
     ):
@@ -165,9 +202,8 @@ def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, lo
     hits = []
     edits = []
     affected = set()
-    fallback = defaultdict(dict)
     for key, positions in spots.items():
-        idx, new, note = keys[key]
+        idx, new, _ = keys[key]
         for (a, b), (start, end), (lo, hi) in zip(
             positions, prior[key], final[key], strict=True
         ):
@@ -180,14 +216,6 @@ def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, lo
                 or before[start:end] == new
             ):
                 raise ValueError(f"{place} 候选无独立修订或终态不符：{key[1]}")
-            page = locate.get(f"{path.name}:{line}")
-            cites = check_note(
-                code, note, jp[line - 1] if jp else None, sources, place, page
-            )
-            if page is not None or jp is None:
-                for cite in cites:
-                    for name, excerpt in sources.contexts(code, cite, page):
-                        fallback[line][f"回查原文页 {name}：{excerpt}"] = None
             y_start = start - before.rfind("\n", 0, start) - 1
             hits.append(
                 {
@@ -224,14 +252,14 @@ def changes(vol, path, raw, spots, old_pipeline, new_pipeline, keys, sources, lo
     for row in rows:
         n = row["line"]
         if jp is None or f"{path.name}:{n}" in locate:
-            row["fallback"] = "\n".join(fallback[n]) or "无原文豁免"
+            row["fallback"] = "\n".join(fallback[rel, n]) or "无原文豁免"
     return hits, rows, sha(after.encode())
 
 
-def simulate(folder, doc, sources):
+def simulate(folder, doc, sources, tables):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp) / "rules"
-        groups, bounds, rules, files = candidates(folder, doc, stage)
+        groups, bounds, rules, files = candidates(tables, doc, stage)
         old_pipeline = x2y.load_rules()
         new_pipeline = x2y.load_rules(stage)
     hits = []
@@ -241,30 +269,42 @@ def simulate(folder, doc, sources):
         for old, new, note in candidates_in_section:
             keys[section, old] = (len(keys) + 1, new, note)
     if groups:
-        for vol, path, raw, spots in ar.scan_candidates(groups, bounds):
-            if not spots:
-                # 通用段可命中中间文本，删除旧规则也可改变没有候选的文件。
-                if "*" in groups or vol in groups:
-                    empty = {k: [] for k in keys if k[0] in (vol, "*")}
-                    output = ar.project_spans(
-                        path, raw, ar.sequence(vol, new_pipeline), empty
-                    )
-                    if output != (Y / path.relative_to(X)).read_text(encoding="utf8"):
-                        raise ValueError(f"{path} 变化没有对应 X 命中")
+        locate = doc.get("locate", {})
+        compile_cache = {}
+        seqs = {}
+
+        def vol_seqs(vol):
+            if vol not in seqs:
+                seqs[vol] = (
+                    ar.compiled_sequence(vol, old_pipeline, compile_cache),
+                    ar.compiled_sequence(vol, new_pipeline, compile_cache),
+                )
+            return seqs[vol]
+
+        items, fallback = preflight(groups, bounds, keys, sources, locate)
+        for vol, path, raw, spots in items:
+            if vol not in groups and "*" not in groups:
                 continue
+            # 通用段可命中中间文本，删除旧规则也可改变没有候选的文件。
             for key in keys:
                 if key[0] in (vol, "*"):
                     spots.setdefault(key, [])
+            if not any(spots.values()):
+                output = ar.project_spans(path, raw, vol_seqs(vol)[1], spots)
+                if output != (Y / path.relative_to(X)).read_text(encoding="utf8"):
+                    raise ValueError(f"{path} 变化没有对应 X 命中")
+                continue
             local, diff, digest = changes(
                 vol,
                 path,
                 raw,
                 spots,
-                old_pipeline,
+                vol_seqs(vol),
                 new_pipeline,
                 keys,
                 sources,
-                doc.get("locate", {}),
+                locate,
+                fallback,
             )
             hits.extend(local)
             rows.extend(diff)
@@ -336,10 +376,10 @@ def preview(folder, plan, since=None):
     inputs = input_id(folder)
     identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
     previous = reports.snapshot(folder, since, identity) if since is not None else None
-    findings, doc, models = decisions(folder, plan)
+    findings, doc, models, tables, refs = decisions(folder, plan)
     sources = Sources()
     code = jp_align.vol_code(plan["vol"])
-    result = simulate(folder, doc, sources)
+    result = simulate(folder, doc, sources, tables)
     result.update(
         identity=identity,
         code=code,
@@ -359,7 +399,7 @@ def preview(folder, plan, since=None):
         {code} | {jp_align.vol_code(h["path"]) for h in result["hits"]}
     )
     header = summary(result, details=False)
-    materials = reports.render(result, sources, header, since, previous)
+    materials = reports.render(result, sources, header, since, previous, refs)
     if inputs != input_id(folder) or source_id([code]) != plan["original"]:
         raise ValueError("预览期间材料或原文漂移")
     result["inputs"] = inputs
@@ -374,15 +414,15 @@ def preview(folder, plan, since=None):
     save(folder / "previews" / f"{token}.json", raw)
     save(folder / "preview.json", raw)
     print(header)
-    print(
-        "审阅 preview.md 和 context.md" if since is None else "对照已审版复核 delta.md"
-    )
+    print("连读 preview.md 及其中邻文" if since is None else "对照已审版复核 delta.md")
     print(f"修改后 preview {folder} --since {token}")
     print(f"确认后 apply {folder} --approve {token}")
 
 
 def input_id(folder):
     files = ["plan.json", "accepted.json", "findings.json", "decisions.json"]
+    if (folder / "edits.tsv").exists():
+        files.append("edits.tsv")
     files.extend(
         sorted(
             p.relative_to(folder).as_posix()

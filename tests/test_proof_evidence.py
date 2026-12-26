@@ -1,0 +1,293 @@
+"""合并证据 evidence.md 与按词批量回读 lookup 的行为测试。"""
+
+from __future__ import annotations
+
+import importlib
+import json
+from pathlib import Path
+from typing import ClassVar
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+CODE = "S1_01"
+VOL = f"【{CODE}】证据"
+OTHER_VOL = "【S1_02】他卷"
+OTHER_CODE = "S1_02"
+PLAIN_VOL = "【S1_03】无直读"
+FILE = "S1_01-01_a.xhtml"
+REL1 = f"{VOL}/OEBPS/Text/{FILE}"
+REL2 = f"{OTHER_VOL}/OEBPS/Text/S1_02-01_b.xhtml"
+REL3 = f"{PLAIN_VOL}/OEBPS/Text/S1_03-01_c.xhtml"
+
+LONG_TAIL = "长" * 500
+LINE1 = "<p>词甲与词乙同处错错错，跨</p>"
+LINE2 = f"<p>界尾与{LONG_TAIL}</p>"
+CROSS = "跨</p>\n<p>界尾"
+OTHER_JP_LINE = "<p>另卷独有译法</p>"
+PLAIN_LINE = "<p>无直读关键词</p>"
+
+
+class FakeSources:
+    aligned: ClassVar[dict[str, Path]] = {
+        CODE: Path("aligned-local"),
+        OTHER_CODE: Path("aligned-other"),
+    }
+
+    def __init__(self):
+        self.raw_lines = {
+            REL1: (
+                [LINE1, LINE2, "<p>第三行</p>", "<p>第四行</p>"],
+                [LINE1, LINE2, "<p>第三行</p>", "<p>第四行</p>"],
+                ["誤字共有誤誤誤", "補足のみ", "三行目", "四行目"],
+            ),
+            REL2: (
+                [OTHER_JP_LINE, "<p>词甲在他卷</p>"],
+                [OTHER_JP_LINE, "<p>词甲在他卷</p>"],
+                ["共有と別訳", "誤字"],
+            ),
+            REL3: (
+                [PLAIN_LINE, "<p>次行</p>"],
+                [PLAIN_LINE, "<p>次行</p>"],
+                None,
+            ),
+        }
+        self.pages = {
+            "text/page1.xhtml": "前" * 80 + "誤誤誤誤字共有" + "中" * 80,
+            "text/page2.xhtml": "页二独有" + "別訳" + "文" * 200,
+        }
+
+    def lines(self, rel):
+        return self.raw_lines[rel]
+
+    def page_texts(self, code):
+        return self.pages if code == CODE else {}
+
+    def contains(self, code, fragment, page=None):
+        return bool(fragment) and any(
+            fragment in t for t in self.page_texts(code).values()
+        )
+
+
+@pytest.fixture
+def corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    review = importlib.import_module("agent_proofread.review")
+
+    x_root, y_root = tmp_path / "x", tmp_path / "y"
+    sources = FakeSources()
+    for rel, (xs, ys, _jp) in sources.raw_lines.items():
+        for root, lines in ((x_root, xs), (y_root, ys)):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(review, "X", x_root)
+    monkeypatch.setattr(review, "Y", y_root)
+    monkeypatch.setattr(review, "JP", tmp_path / "jp")
+    return review, sources, tmp_path / "round"
+
+
+def write_needles(folder: Path, text: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "needles.txt"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def index_line(text: str, word: str) -> str:
+    escaped = word.replace("\\", "\\\\").replace("\r", r"\r").replace("\n", r"\n")
+    return next(line for line in text.splitlines() if line.startswith(escaped + "："))
+
+
+def pointed_lines(md: str, word: str) -> list[int]:
+    tail = index_line(md, word).rsplit(" → ", 1)[1]
+    return [] if tail == "—" else [int(n) for n in tail.split(",")]
+
+
+def test_concordance_merges_by_position_and_keeps_separate_counts(corpus, tmp_path):
+    review, sources, folder = corpus
+    extra = write_needles(
+        tmp_path / "n", "词乙\n词甲\t誤字\n错错\t誤誤\n无中译\t別訳\n无直读\t无直读JP\n"
+    )
+    fields = [{"quote": "词甲"}, {"quote": CROSS}, {"quote": "无直读"}]
+    folder.mkdir()
+
+    counts = review.concordance(folder, sources, fields, [extra], f"{VOL}/{FILE}")
+
+    assert counts["词甲"] == "X 2 / Y 2"
+    assert not (folder / "matches.md").exists()
+    assert not (folder / "anchors.md").exists()
+    md = (folder / "evidence.md").read_text(encoding="utf-8")
+    lines = md.splitlines()
+
+    # 中文独立 X/Y 字面次数与跨行词位置索引（报告物理行号指回位置首行）。
+    assert "词甲：X 2 / Y 2" in index_line(md, "词甲")
+    assert index_line(md, "无中译").startswith("无中译：X 0 / Y 0 → —")
+    cross_nums = pointed_lines(md, CROSS)
+    assert [lines[n - 1].split()[0] for n in cross_nums] == ["S1_01-01:1", "S1_01-01:2"]
+
+    # 日文页名索引与报告行号索引。
+    page_index = [line for line in lines if line.startswith("页 text/page")]
+    assert any("text/page1.xhtml" in line for line in page_index)
+    assert any("text/page2.xhtml" in line for line in page_index)
+
+    # 本卷原文页含重叠、可直读同行非重叠，二者分开计数且互不相加。
+    jp_idx = index_line(md, "誤誤")
+    assert "原文页 3 / 对齐本卷 1、他卷 0" in jp_idx
+    assert "別訳：原文页 1 / 对齐本卷 0、他卷 1" in index_line(md, "別訳")
+    assert "无直读JP：原文页 0 / 对齐本卷 0、他卷 0" in index_line(md, "无直读JP")
+
+    # 同一行被多个中/日词命中只印一次；跨行与长行证据完整不截断。
+    assert md.count(LINE1) == 1
+    assert LINE2 in md and LONG_TAIL in md
+    assert md.count(OTHER_JP_LINE) == 1  # 中文未命中，仅由日文反查找回
+    assert PLAIN_LINE in md and "无直读，回定位器" in md
+
+    # 位置首行的报告行号与索引一致。
+    l1 = pointed_lines(md, "词甲")
+    l2 = pointed_lines(md, "誤字")
+    assert set(l1) & set(l2)  # 中文「词甲」与日文「誤字」共享同一行位置
+
+    doc = json.loads((folder / "evidence.json").read_text(encoding="utf-8"))
+    assert set(doc["index"]) >= {
+        "词甲",
+        CROSS,
+        "无中译",
+        "无直读",
+        "誤字",
+        "誤誤",
+        "別訳",
+        "无直读JP",
+    }
+    assert LONG_TAIL not in json.dumps(doc, ensure_ascii=False)
+
+
+def test_lookup_reads_structured_evidence_and_rejects_unknown(corpus, tmp_path, capsys):
+    review, sources, folder = corpus
+    extra = write_needles(
+        tmp_path / "n", "词乙\n词甲\t誤字\n无中译\t別訳\n无直读\t无直读JP\n"
+    )
+    folder.mkdir()
+    review.concordance(
+        folder,
+        sources,
+        [{"quote": "词甲"}, {"quote": CROSS}, {"quote": "无直读"}],
+        [extra],
+        f"{VOL}/{FILE}",
+    )
+    capsys.readouterr()
+
+    # 中日共享位置在批量查读时只印一次，并带出处与汇总。
+    review.lookup(folder, ["词甲", "誤字"])
+    out = capsys.readouterr().out
+    assert "出处共 3 处" in out  # 两个共享行位置 + page1 原文页位置
+    assert out.count(LINE1) == 1
+    assert "词甲在他卷" in out and "出处" in out
+    assert "中文" in out and "直读本卷" in out
+    assert "X 2 / Y 2" in out
+    assert PLAIN_LINE not in out
+
+    # 反向词只给共享出处，不夹带未请求位置。
+    review.lookup(folder, "別訳")
+    out = capsys.readouterr().out
+    assert OTHER_JP_LINE in out and "页二独有別訳" in out
+    assert "原文页" in out and "直读他卷" in out and out.count(OTHER_JP_LINE) == 1
+
+    # 跨行词与零命中已登记词都能直接查。
+    before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+    review.lookup(folder, [CROSS])
+    out = capsys.readouterr().out
+    assert "出处共 2 处" in out and LONG_TAIL in out
+    review.lookup(folder, ["无直读JP"])
+    assert "出处共 0 处" in capsys.readouterr().out
+    assert before == {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+    # 未登记词整批报错，不输出半截结果。
+    with pytest.raises(ValueError, match="未登记词.*不在册"):
+        review.lookup(folder, ["词甲", "不在册"])
+    assert capsys.readouterr().out == ""
+    (folder / "evidence.md").write_bytes(b"drift")
+    with pytest.raises(ValueError, match="证据和索引"):
+        review.lookup(folder, ["词甲"])
+
+
+def test_recollect_drops_stale_reverse_hits(corpus, tmp_path):
+    review, sources, folder = corpus
+    extra = write_needles(tmp_path / "n", "无中译\t別訳\n")
+    folder.mkdir()
+    review.concordance(folder, sources, [], [extra], f"{VOL}/{FILE}")
+    assert "別訳" in (folder / "evidence.md").read_text(encoding="utf-8")
+
+    review.concordance(folder, sources, [], [], f"{VOL}/{FILE}")
+    md = (folder / "evidence.md").read_text(encoding="utf-8")
+    assert "別訳" not in md and "text/page2.xhtml" not in md
+    assert not (folder / "matches.md").exists() and not (folder / "anchors.md").exists()
+
+
+def test_collect_review_md_drops_normal_flags_but_keeps_evidence(
+    corpus, tmp_path, monkeypatch, capsys
+):
+    review, sources, folder = corpus
+    folder.mkdir()
+    findings = [
+        {
+            "file": FILE,
+            "line": 1,
+            "quote": "词甲",
+            "category": "误译存疑",
+            "confidence": "高",
+            "issue": "问题一",
+            "suggestion": "建议一",
+            "jp_evidence": "誤字",
+            "jp_ok": True,
+            "quote_ok": True,
+            "quote_ambiguous": False,
+            "x_same": True,
+            "jp_on_line": True,
+        },
+        {
+            "file": FILE,
+            "line": 2,
+            "quote": "词乙",
+            "category": "漏译存疑",
+            "confidence": "中",
+            "issue": "问题二",
+            "jp_evidence": "缺原文",
+            "jp_ok": False,
+            "quote_ok": False,
+            "quote_ambiguous": True,
+            "x_same": False,
+            "jp_on_line": False,
+            "jp_flex": True,
+        },
+    ]
+    records = [{"result": {"stats": {"note": "块注"}}}]
+    monkeypatch.setattr(review, "merge", lambda *a: (findings, records))
+    monkeypatch.setattr(review.vf, "verify", lambda *a: None)
+    monkeypatch.setattr(review, "Sources", lambda: sources)
+    monkeypatch.setattr(
+        review, "trace", lambda rel, rules: {1: ["_common.tsv:2 @列1 词甲→词乙"]}
+    )
+    monkeypatch.setattr(review.x2y, "load_rule_records", list)
+    plan = {"vol": VOL, "paired": True, "scopes": [[[FILE, 1, 4]]]}
+
+    review.collect(folder, plan, [], [])
+    review_md = (folder / "review.md").read_text(encoding="utf-8")
+    assert "块 1：块注" in review_md
+    assert "_common.tsv:2 @列1 词甲→词乙" in review_md
+    assert "问题一" in review_md and "建议一" in review_md and "誤字" in review_md
+    for bad in (
+        "quote_ok=False",
+        "quote_ambiguous=True",
+        "x_same=False",
+        "jp_ok=False",
+        "jp_page=False",
+    ):
+        assert bad in review_md
+    assert "quote_ok=True" not in review_md and "quote_ambiguous=False" not in review_md
+    assert review_md.count(LINE2) == 1  # 相邻发现共享上下文只印一次
+    assert "见第 1 项" in review_md
+    assert (folder / "evidence.md").is_file() and (folder / "evidence.json").is_file()
+    assert not (folder / "matches.md").exists() and not (folder / "anchors.md").exists()
+    log = capsys.readouterr().out
+    assert "evidence.md" in log and "matches.md" not in log

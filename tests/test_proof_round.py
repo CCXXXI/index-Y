@@ -325,6 +325,8 @@ def test_unpaired_zero_findings_and_no_fake_fix(repo):
     reports = []
     for i, task in enumerate(plan["tasks"]):
         assert folder.name in task["goal"]
+        for name, lo, hi in plan["scopes"][i]:
+            assert name == FILE and f"{p.as_posix()} 第 {lo}-{hi} 行" in task["goal"]
         reports.append(
             {
                 "id": str(i),
@@ -428,7 +430,7 @@ def test_indexed_evidence_keeps_reverse_only_hits_and_all_anchors(repo):
     review = text(folder, "review.md")
     assert review.count("<p>开头错字错字旧词</p>") == 1
     assert "块 1：已读" in review and "块 2：已读" in review
-    matches = text(folder, "matches.md")
+    matches = text(folder, "evidence.md")
     assert "错字：X 2 / Y 2" in matches and "旧字：X 1 / Y 0" in matches
     assert matches.count("<p>前错字错字旧字</p>") == 1
     assert matches.count("<p>开头错字错字旧词</p>") == 1
@@ -438,14 +440,20 @@ def test_indexed_evidence_keeps_reverse_only_hits_and_all_anchors(repo):
         "S1_01-01:2",
         "S1_01-01:3",
     ]
-    anchors = text(folder, "anchors.md")
+    anchors = run(repo, "lookup", folder, "誤字", "共有", "错字")
     assert "誤字" in anchors and "共有" in anchors and "text/page.xhtml" in anchors
-    assert "S1_02-01_Test.xhtml" in anchors and "<p>另卷</p>" in anchors
+    assert "S1_02-01_Test.xhtml" in matches and "<p>另卷</p>" in anchors
     assert "<p>共用</p>" in anchors and "对齐" in anchors
     # 日文单元中出现、中文没有任何关键词的行也须被找回。
-    assert "另卷" not in matches
+    assert anchors.count("<p>开头错字错字旧词</p>") == 1
+    assert "另卷" not in run(repo, "lookup", folder, "错字")
+    assert "可直读扫描" in text(folder, "signals.md")
+    assert "开头错字" not in run(
+        repo, "lookup", folder, "错字", "没登记", error="未登记词"
+    )
     run(repo, "collect", folder)
-    assert "另卷" not in text(folder, "anchors.md")
+    assert "另卷" not in text(folder, "evidence.md")
+    run(repo, "lookup", folder, "誤字", error="未登记词")
 
 
 def test_batch_context_is_read_only_and_merges_windows(repo):
@@ -456,7 +464,7 @@ def test_batch_context_is_read_only_and_merges_windows(repo):
         "context",
         folder,
         "S1_02-01:2",
-        "S1_01-01:2-3",
+        "S1_01-01:2,2-3",
         f"{FILE}:2",
         "--around",
         "0",
@@ -465,7 +473,15 @@ def test_batch_context_is_read_only_and_merges_windows(repo):
     assert "S1_02-01:2 Y <p>另卷</p>" in output and output.count("JP 誤字") == 2
     assert output.count("JP 共有") == 1 and "</body>" not in output
     assert "JP 共有" in run(repo, "context", folder, "S1_02-01:2")
-    for ref in ("S1_01-01:3-1", "S1_01-01:5", "S1_02-01:0", "S1_99-01:1", "../x:1"):
+    for ref in (
+        "S1_01-01:3-1",
+        "S1_01-01:2,",
+        "S1_01-01:1,5",
+        "S1_01-01:5",
+        "S1_02-01:0",
+        "S1_99-01:1",
+        "../x:1",
+    ):
         run(repo, "context", folder, ref, error="位置")
     assert original == {f: f.read_bytes() for f in folder.rglob("*") if f.is_file()}
     assert not git(repo, "status", "--porcelain")
@@ -496,7 +512,12 @@ def test_source_links_follow_changed_quotes_not_whole_line(repo):
     assert "前错字错字旧字" in preview and "开头正字正字新字" in preview
     assert preview.count("S1_01.tsv:2 ") == 2 and "S1_01.tsv:3 " in preview
     assert preview.count("_common.tsv:2 ") == 2
-    assert "<p>另卷</p>" in text(folder, "context.md")
+    # 终审按位置把邻文和修改交织在一起。旧 Y 与终态只差命中区间时不整句重印。
+    assert not (folder / "context.md").exists()
+    assert preview.index("<p>另卷</p>") < preview.rindex("<p>共通</p>")
+    assert "<p>开头错字错字旧词</p>" not in preview
+    assert "旧字→新字" not in preview and "旧词→新字" in preview
+    assert preview.count("错字→正字") == 2
     # 第一处只关联 1；同行另一处虽标了 2，却未触及引文。
     valid = text(folder, "candidates/S1_01.tsv")
     write(main, valid.replace("1,2", "1").replace("\tP\n", "\t2\n"))
@@ -567,7 +588,7 @@ def test_preview_since_compares_by_location_and_binds_review(repo):
     run(repo, "preview", folder, "--since", "0" * 64, error="对比基准")
     assert token == sha(text(folder, "preview.json"))
     run(repo, "apply", folder, "--approve", first, error="指纹")
-    for report in ("context.md", "delta.md"):
+    for report in ("preview.md", "delta.md"):
         data = (folder / report).read_bytes()
         write(folder / report, "变动")
         run(repo, "apply", folder, "--approve", token, error="报告")
@@ -632,3 +653,80 @@ def test_since_rejects_invalid_baseline_and_changed_collateral_original(repo):
     run(repo, "preview", folder)
     assert sha(text(folder, "preview.json")) != token
     assert not (folder / "delta.md").exists()
+
+
+SHEET = "来源\t旧\t新\t引文\t理由\n"
+
+
+def test_edit_sheet_full_round_and_revision(repo):
+    folder = prepare(repo)
+    a, b = receipts(folder)
+    first = a["result"]["findings"][0]
+    a["result"]["findings"].append({**first, "quote": "旧词"})
+    wave = folder / "wave.json"
+    dump(wave, [a, b])
+    run(repo, "collect", folder, wave)
+    sheet = folder / "edits.tsv"
+    initial = (
+        SHEET
+        + "1\t=\t正字\t=\t订正。\n"
+        + "-2\t通用段有效。\n"
+        + "1@_common\t共用\t共通\t共有\t同题。\n"
+        + "P@S1_02\t另卷\t他卷\t誤字\t补正。\n"
+    )
+    write(sheet, initial)
+    run(repo, "preview", folder)
+    token = sha(text(folder, "preview.json"))
+    details = text(folder, "preview.md")
+    assert "不采第 2 项" in details and "通用段有效。" in details
+    assert details.count("edits.tsv:2 ") == details.count("edits.tsv:4 ") == 2
+    assert "edits.tsv:5 " in details and "他卷" in details
+    assert not list((folder / "candidates").iterdir())
+    assert not json.loads(text(folder, "decisions.json"))["accept"]
+    # 失败不生成半成品；改依据和重排编辑表只引入一处实质变更。
+    write(
+        sheet, initial.replace("正字", "新字").replace("\t=\t订正。", "\t共有\t订正。")
+    )
+    run(repo, "preview", folder, error="依据")
+    assert sha(text(folder, "preview.json")) == token
+    run(repo, "apply", folder, "--approve", token, error="预览")
+    lines = initial.replace("正字", "新字").splitlines(keepends=True)
+    write(sheet, "".join(lines[:1] + lines[2:] + lines[1:2]))
+    run(repo, "preview", folder, "--since", token)
+    delta = text(folder, "delta.md")
+    assert "新增 0、变动 1、撤销 0" in delta
+    assert "开头正字正字旧词" in delta and "开头新字新字旧词" in delta
+    assert delta.count("JP 誤字") == 1
+    run(repo, "apply", folder, "--approve", sha(text(folder, "preview.json")))
+    run(repo, "finish", folder, "--model", "主审", "--commit")
+    assert text(repo, f"rules/{VOL}.tsv").endswith("错字\t新字\t原文「誤字」；订正。\n")
+    assert text(repo, "rules/_common.tsv").endswith(
+        "共用\t共通\t原文「共有」；同题。\n"
+    )
+    assert "上报 2 项，采纳 1 项" in git(repo, "show", "-s", "--format=%b", "HEAD^")
+
+
+def test_edit_sheet_requires_explicit_complete_choices(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    good = "1\t=\t正字\t=\t改。\n"
+    for rows, msg in [
+        ("P\t错字\t正字\t誤字\t改。\n", "每项发现"),
+        (good + "-1\t不改\n", "每项发现"),
+        ("-1\t不改\n-1\t重复\n", "重复"),
+        (good.replace("1\t", "P\t"), "edits.tsv:2"),
+        (good.replace("1\t", "1@../other\t"), "edits.tsv:2"),
+        (good.replace("1\t", "2\t"), "edits.tsv:2"),
+        (good.replace("1\t", "1,P\t"), "edits.tsv:2"),
+        (good.replace("=\t改。", "誤字」伪引\t改。"), "edits.tsv:2"),
+        (good.replace("\t改。", "\t"), "edits.tsv:2"),
+    ]:
+        write(folder / "edits.tsv", SHEET + rows)
+        run(repo, "preview", folder, error=msg)
+    write(folder / "edits.tsv", SHEET + good)
+    candidates(folder)
+    run(repo, "preview", folder, error="混用")
+    assert not (folder / "preview.json").exists()
+    assert not git(repo, "status", "--porcelain")

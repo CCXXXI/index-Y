@@ -26,6 +26,7 @@ import os
 import shutil
 import sys
 import tempfile
+from itertools import zip_longest
 from pathlib import Path
 
 import regex as re
@@ -80,24 +81,33 @@ def project_spans(path, original, seq, spans, *, baseline=False):
     """将每个 X 区间映射到真实管道终态。基线内原有改写可以落在区间内。"""
     content = original
     fired = set(spans) if baseline else set()
+    active = [(key, locations) for key, locations in spans.items() if locations]
     for section, old, new in seq:
+        pattern = old if not isinstance(old, str) else re.compile(old)
+        old_text = pattern.pattern
+        key = (section, old_text)
+        check_key = not baseline and key in spans
+        if not active and not check_key:
+            content = pattern.sub(new, content)
+            continue
         edits = []
+        plain_new = "\\" not in new
 
-        def replace(match, new=new, edits=edits):
-            value = match.expand(new)
+        def replace(match, new=new, plain_new=plain_new, edits=edits):
+            value = new if plain_new else match.expand(new)
             if value != match.group():
-                edits.append((*match.span(), len(value) - len(match.group())))
+                a, b = match.span()
+                edits.append((a, b, len(value) - (b - a)))
             return value
 
-        content = re.sub(old, replace, content)
-        key = (section, old)
-        if not baseline and key in spans:
+        content = pattern.sub(replace, content)
+        if check_key:
             if [(a, b) for a, b, _ in edits] != spans[key]:
-                sys.exit(f"{path.name}: {old} 实际触发位置与 X 不一致")
+                sys.exit(f"{path.name}: {old_text} 实际触发位置与 X 不一致")
             fired.add(key)
-        if not edits:
+        if not edits or not active:
             continue
-        for key, locations in spans.items():
+        for tracked_key, locations in active:
             for i, (start, end) in enumerate(locations):
                 shift = growth = 0
                 for a, b, delta in edits:
@@ -105,11 +115,11 @@ def project_spans(path, original, seq, spans, *, baseline=False):
                         shift += delta
                     elif a >= end:
                         break
-                    elif key in fired and start <= a and b <= end:
+                    elif tracked_key in fired and start <= a and b <= end:
                         growth += delta
                     else:
                         sys.exit(
-                            f"{path.name}: {key} 的位置与规则 {old} 交叠，请扩大候选上下文"
+                            f"{path.name}: {tracked_key} 的位置与规则 {old_text} 交叠，请扩大候选上下文"
                         )
                 locations[i] = (start + shift, end + shift + growth)
     if set(spans) != fired:
@@ -121,16 +131,30 @@ def sequence(vol, fixes):
     return [(s, o, n) for s in (vol, "*") for o, n in fixes.get(s, [])]
 
 
+def compiled_sequence(vol, fixes, cache=None):
+    """预编译规则序列；同一 old 源串在 cache 中只编译一次。"""
+    cache = {} if cache is None else cache
+    seq = []
+    for s, o, n in sequence(vol, fixes):
+        pattern = cache.get(o)
+        if pattern is None:
+            pattern = cache[o] = re.compile(o)
+        seq.append((s, pattern, n))
+    return seq
+
+
 def check_positions(vol, candidates, fixes, fixed):
     expected = {(vol, o): final_form(n, fixes.get("*", [])) for o, n, _ in candidates}
     seen = set()
+    seq = compiled_sequence(vol, fixes)
+    literals = {key: re.compile(re.escape(key[1])) for key in expected}
     for path in text_files(ROOT / "index-X/EPUB" / vol):
         original = path.read_text(encoding="utf-8")
         spans = {
-            key: [m.span() for m in re.finditer(re.escape(key[1]), original)]
-            for key in expected
+            key: [m.span() for m in pattern.finditer(original)]
+            for key, pattern in literals.items()
         }
-        content = project_spans(path, original, sequence(vol, fixes), spans)
+        content = project_spans(path, original, seq, spans)
         if content != fixed(vol, original):
             sys.exit(f"{path.name}: 位置模拟与实际 x2y 结果不一致")
         for key, locations in spans.items():
@@ -177,33 +201,74 @@ def merged_tsv(tsv, candidates, replace):
     return "\n".join([HEADER] + ["\t".join(r) for r in kept + candidates]) + "\n"
 
 
-def scan_candidates(groups, bounds):
-    """全语料单遍枚举 X 坐标。显式定界式必须逐处匹配指定的字面片段。"""
-    patterns = {(s, o): re.compile(o) for s, rows in groups.items() for o, _, _ in rows}
-    found = {k: set() for k in patterns}
+def is_literal(old: str) -> bool:
+    """转义前后完全相同，正则与字面守卫就是同一式子。"""
+    return bool(old) and re.escape(old) == old
+
+
+def scan_corpus(groups, bounds):
+    """扫描所有卷，在回放前收齐守卫与归属错误；保留回放所用的同一份 X。"""
+    patterns = {}
+    for section, rows in groups.items():
+        for old, _, _ in rows:
+            key = (section, old)
+            guard = (
+                None if key in bounds or is_literal(old) else re.compile(re.escape(old))
+            )
+            patterns[key] = re.compile(old), guard
+    found = {key: set() for key in patterns}
+    samples = {key: {} for key in patterns}
+    problems, items = [], []
     for vol, path in tqdm(list(corpus_files()), desc="语料扫描"):
         raw = path.read_text(encoding="utf-8")
+        rel = path.relative_to(ROOT / "index-X/EPUB").as_posix()
         hits = {}
-        for key, pattern in patterns.items():
+        for key, (pattern, guard) in patterns.items():
             section, old = key
+            if guard is None and key not in bounds and old not in raw:
+                continue
             locations = [m.span() for m in pattern.finditer(raw)]
             if key in bounds:
-                if any(raw[a:b] != bounds[key] or not a < b for a, b in locations):
-                    sys.exit(f"{path.name}: 定界式未匹配指定片段 {old}")
-            elif locations != [m.span() for m in re.finditer(re.escape(old), raw)]:
-                sys.exit(f"正则守卫失败：{path.name} {old}")
-            if locations:
-                found[key].add(vol)
-                if section in (vol, "*"):
-                    hits[key] = locations
-        yield vol, path, raw, hits
-    bad = [
-        f"{old}：{sorted(vols)}"
-        for (sec, old), vols in found.items()
-        if not vols or (sec != "*" and vols != {sec})
-    ]
-    if bad:
-        sys.exit("归属待裁决（跨卷命中或本卷无命中）：\n" + "\n".join(bad))
+                bad = next(
+                    (a for a, b in locations if a >= b or raw[a:b] != bounds[key]), None
+                )
+                if bad is not None:
+                    line = raw.count("\n", 0, bad) + 1
+                    problems.append(f"{rel}:{line} 定界式未匹配指定片段 {old}")
+                    continue
+            elif guard is not None:
+                literal = (m.span() for m in guard.finditer(raw))
+                mismatch = next(
+                    (a or b for a, b in zip_longest(locations, literal) if a != b), None
+                )
+                if mismatch:
+                    line = raw.count("\n", 0, mismatch[0]) + 1
+                    problems.append(f"正则守卫失败：{rel}:{line} {old}")
+                    continue
+            if not locations:
+                continue
+            found[key].add(vol)
+            if section in (vol, "*"):
+                hits[key] = locations
+            elif vol not in samples[key]:
+                line = raw.count("\n", 0, locations[0][0]) + 1
+                samples[key][vol] = f"{rel}:{line}"
+        items.append((vol, path, raw, hits))
+    for key, vols in found.items():
+        section, old = key
+        if not vols or (section != "*" and vols != {section}):
+            examples = "、".join(samples[key].values())
+            problems.append(
+                f"归属待裁决（跨卷命中或本卷无命中）：{old}：{sorted(vols)} {examples}"
+            )
+    return items, problems
+
+
+def scan_candidates(groups, bounds):
+    items, problems = scan_corpus(groups, bounds)
+    if problems:
+        sys.exit("\n".join(problems))
+    return items
 
 
 def main() -> int:
@@ -260,8 +325,7 @@ def main() -> int:
 
     replace_set = set(args.replace)
     rendered = merged_tsv(tsv, candidates, replace_set)
-    for _ in scan_candidates({vol: candidates}, {}):
-        pass
+    scan_candidates({vol: candidates}, {})
     with tempfile.TemporaryDirectory(prefix=".apply-rules-", dir=RULES_DIR) as tmp:
         temp_rules = Path(tmp)
         for rule_file in RULES_DIR.glob("*.tsv"):

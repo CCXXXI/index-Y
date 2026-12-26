@@ -6,9 +6,10 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 剥标签），双空行与空 HTML <title> 行跳过，标题行加 H、重叠上下文行加 ctx 前缀；对齐缺失或行数不等的单元
 该段只列 CN 并标注兜底。非 pass 卷维持旧形态（goal 直指 xhtml 行区间，locator 核对）。
 
-输出每块的「文件 + 校对主区间 + 字符数」与可直接粘贴的 delegate_task goal 行，
-末尾印出全部块共用的 context 短指令与 output_schema。分派参数直接取本脚本输出，
-按每块的上下文大小、并发上限和复核能力分波派发。
+输出计划：完整 output_schema 只放计划顶层公共字段（源为模板【output_schema】节）供
+collect 验收；tasks 每项只有精简 goal（含材料绝对正斜杠路径、主区间指引与自载模板
+指令）和短传输 output_schema，不带重复 context，可逐项原样交 delegate_task。
+show 逐行打印可直接复制的 task JSON。分派按上下文大小、并发上限和复核能力分波。
 切块规则：
 - 按 EPUB 的 OPF spine 阅读顺序选取正文；作品级包装页（Cover/Back_cover/
   Illustrations/Information/Introduction/Note/Special 等无内容序后缀）跳过；
@@ -217,6 +218,11 @@ def make_plan(
         folder.mkdir(parents=True, exist_ok=True)
         for stale in folder.glob("chunk-*.txt"):
             stale.unlink()
+    skill_call = (
+        'skill_view(name="agent-proofread", '
+        'file_path="templates/chapter-agent-prompt.md")'
+    )
+    vol_prefix = vol.split("】")[0] + "】"
     scopes, goals, materials = [], [], {}
     covered = set()
     for i, c in enumerate(chunks, 1):
@@ -238,24 +244,21 @@ def make_plan(
             else:
                 path.write_bytes(raw)
             materials[path.name] = hashlib.sha256(raw).hexdigest()
-            main = "、".join(f"{p.path.name} L{p.start}-L{p.end}" for p in c.parts)
             goals.append(
-                f"校对通读 {path.as_posix()}"
-                f"（中日逐行对照文件，约 {c.chars // 1000} 千中文字符；校对主区间：{main}；"
-                "findings 的 file/line 按对照文件内各段 == 横幅的源文件名与 L 行号填报）"
+                f"先 {skill_call}，按模板通读 {vol_prefix} {path.resolve().as_posix()}。"
+                "按横幅主区间报 JSON；仓库只读，定位清单仅写 scratch。"
             )
         else:
             goal = "；".join(
-                f"{p.path} 第 {p.start}-{p.end} 行"
-                + (
-                    ""
-                    if p.whole
-                    else f"（前后各约 {overlap} 行为重叠上下文，发现只报主区间）"
-                )
+                f"{p.path.resolve().as_posix()} 第 {p.start}-{p.end} 行"
+                + ("" if p.whole else f"（前后各约 {overlap} 行为重叠上下文只读不报）")
                 for p in c.parts
             )
             run_id = f"{folder.name}/" if folder else ""
-            goals.append(f"校对通读 {run_id}chunk-{i:02d}：{goal}（{c.chars} 字符）")
+            goals.append(
+                f"先 {skill_call}，按模板无行号对齐模式通读 {vol_prefix} {run_id}chunk-{i:02}："
+                f"{goal}；定位器 --side y，仓库只读，清单仅写 scratch。只返回 JSON。"
+            )
     for path in files:
         raw = path.read_bytes()
         if not aligned_dir:
@@ -264,28 +267,20 @@ def make_plan(
             if strip_cn(text) and (path.name, line) not in covered:
                 raise ValueError(f"遗漏正文：{path.name}:{line}")
 
-    # 全部块共用的分派参数：context 短指令（子 agent 自载模板）+ output_schema。
-    # schema 单一来源是模板【output_schema】节，此处提取后原样转印。
+    # 传输只检查外层结构；完整验收约束从实读模板提取，与子任务共用同一来源。
     template = TEMPLATE.read_text(encoding="utf-8")
     m = re.search(r"【output_schema】[^\n]*\n(\{.*?\})\s*$", template, flags=re.DOTALL)
     if not m:
         sys.exit("模板【output_schema】节提取失败，请检查模板尾部格式")
     schema = json.loads(m.group(1))
-    vol_prefix = vol.split("】")[0] + "】"
-    how = (
-        "goal 给出中日逐行对照文件路径与校对主区间，按对照文件逐行对照通读；"
-        "findings 的 file/line 按对照文件内各段 == 横幅的源文件名与 L 行号填报。"
-        if aligned_dir
-        else "goal 给出的行区间即你的校对主区间，逐行通读（模板【无行号对齐卷模式】节）；"
-        "疑点回原文核对用模板规定的 proofreading_locate.py 批量清单法。"
-    )
-    context = (
-        f"按本仓库 .agents/skills/agent-proofread/templates/chapter-agent-prompt.md 模板执行"
-        f'（先 skill_view(name="agent-proofread", file_path="templates/chapter-agent-prompt.md") 加载）：'
-        f"模板中 {{{{VOL_PREFIX}}}} 替换为 {vol_prefix}。"
-        + how
-        + "final answer 只输出模板【产出】规定的 JSON。仅可在 scratch 创建本任务的定位清单，仓库只读。"
-    )
+    transport = {
+        "type": schema["type"],
+        "required": schema["required"],
+        "properties": {
+            k: {field: v[field] for field in ("type", "required") if field in v}
+            for k, v in schema["properties"].items()
+        },
+    }
     return {
         "vol": vol,
         "target": target,
@@ -295,9 +290,8 @@ def make_plan(
         "scopes": scopes,
         "materials": materials,
         "template": hashlib.sha256(template.strip().encode()).hexdigest(),
-        "tasks": [
-            {"goal": g, "context": context, "output_schema": schema} for g in goals
-        ],
+        "output_schema": schema,
+        "tasks": [{"goal": g, "output_schema": transport} for g in goals],
     }
 
 
@@ -307,14 +301,16 @@ def show(doc):
     print(
         f"{doc['vol']}: {n} 个正文文件 -> {len(tasks)} 块（目标 {doc['target']} 字符/块，共 {doc['chars']} 字符）"
     )
-    for i, t in enumerate(tasks, 1):
-        print(f"块{i:02} goal: {t['goal']}")
-    print("\ncontext（全部块共用，逐字复制进每个 task）:")
-    print(tasks[0]["context"])
-    print("\noutput_schema（全部块共用，逐字复制进每个 task）:")
     print(
-        json.dumps(tasks[0]["output_schema"], ensure_ascii=False, separators=(",", ":"))
+        "以下每行是一个完整 task JSON，原样复制、按波组成 delegate_task 的 tasks 数组即可"
+        "（仓库只读，定位清单仅写 scratch；任务内 output_schema 仅为传输约束）："
     )
+    for t in tasks:
+        print(json.dumps(t, ensure_ascii=False, separators=(",", ":")))
+    print(
+        "\nplan 公共字段 output_schema（完整 schema，供 collect 验收，勿逐块传给任务）:"
+    )
+    print(json.dumps(doc["output_schema"], ensure_ascii=False, separators=(",", ":")))
 
 
 if __name__ == "__main__":

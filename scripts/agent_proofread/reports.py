@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from pathlib import Path
 
 import jp_align
@@ -79,9 +79,13 @@ def japanese(row, page):
     return row["fallback"]
 
 
-def entry(item, candidates=None):
+def entry(item, candidates=None, *, previous=None, restore=False):
     row, edits, page = item
     descriptions = []
+    # 短改动印旧 Y 的实际片段；长改动直接印旧行。不能拿 X 规则串代替旧译。
+    brief = candidates is not None and sum(
+        len(f" {row['before'][a:b]}→{rule['new']}") for _, (a, b), _, rule in edits
+    ) <= len(f"- {row['before']}\n")
     for x, (start, end), ids, rule in edits:
         refs = ",".join(str(i) for i in (ids or rule["origin"]) if i != "P")
         label = source(ids, rule)
@@ -90,13 +94,27 @@ def entry(item, candidates=None):
             s += f" {rule['section']} {rule['old']}→{rule['new']} {rule['note']} 来源={','.join(rule['origin']) or '—'}"
         else:
             s = candidates[rule["section"], rule["old"]] + " " + s
+            if brief:
+                s += f" {row['before'][start:end]}→{rule['new']}"
         descriptions.append(s)
     lines = [f"L{row['line']} " + "；".join(descriptions)]
-    if row["x"] != row["before"]:
+    if row["x"] != row["before"] and (not previous or previous[0]["x"] != row["x"]):
         lines.append(f"X {row['x']}")
-    lines.extend(
-        (f"- {row['before']}", f"+ {row['after']}", f"JP {japanese(row, page)}")
-    )
+    if (
+        not brief
+        and not restore
+        and (not previous or previous[0]["before"] != row["before"])
+    ):
+        lines.append(f"- {row['before']}")
+    if not previous or previous[0]["after"] != row["after"]:
+        lines.append(f"+ {row['after']}")
+    else:
+        lines.append("终态同原版")
+    if restore:
+        lines.append(f"恢复 {row['before']}")
+    original = japanese(row, page)
+    if not previous or japanese(previous[0], previous[2]) != original:
+        lines.append(f"JP {original}")
     return "\n".join(lines)
 
 
@@ -121,34 +139,25 @@ def delta(previous, current, sources, token, header):
     for key in added:
         entries[key] = "新增 " + entry(current[key])
     for key in changed:
-        entries[key] = "原版 " + entry(before[key]) + "\n变动 " + entry(current[key])
-    for key in removed:
         entries[key] = (
-            "撤销 " + entry(before[key]) + "\n恢复 " + before[key][0]["before"]
+            "原版 "
+            + entry(before[key])
+            + "\n变动 "
+            + entry(current[key], previous=before[key])
         )
+    for key in removed:
+        entries[key] = "撤销 " + entry(before[key], restore=True)
     return grouped(header, entries)
 
 
-def render(doc, sources, header, since, previous):
+def render(doc, sources, header, since, previous, refs):
     current = locations(doc)
-    candidates = {}
-    numbers = Counter()
-    for rule in doc["rules"]:
-        section = rule["section"]
-        numbers[section] += 1
-        candidates[section, rule["old"]] = f"{section}.tsv:{numbers[section] + 1}"
-    header += "\n省略 X 表示 X=旧 Y；列号从 1 起，Y 为旧译区间，含首尾。"
+    header += "\n省略 X 表示 X=旧 Y；列号从 1 起，Y 为旧译区间，含首尾。短改动印旧译→终态片段，+ 为整行终态。"
     for i, changes in doc["correct"].items():
         header += f"\n校正第 {i} 项：{changes}"
-    reports = {
-        "preview.md": grouped(
-            header, {k: entry(v, candidates) for k, v in current.items()}
-        ),
-        "context.md": grouped(
-            "# 未改动的邻文，已变更的邻行见 preview.md 同文件相邻条目。",
-            neighborhood(current.keys(), current, sources),
-        ),
-    }
+    entries = neighborhood(current.keys(), current, sources)
+    entries.update((k, entry(v, refs)) for k, v in current.items())
+    reports = {"preview.md": grouped(header, entries)}
     if previous is not None:
         for field, label in (
             ("correct", "引文校正"),

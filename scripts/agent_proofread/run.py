@@ -98,8 +98,7 @@ def approved(folder, token):
         raise ValueError("预览指纹不匹配")
     doc = json.loads(raw)
     if (
-        set(doc["reports"])
-        not in ({"preview.md", "context.md"}, {"preview.md", "context.md", "delta.md"})
+        set(doc["reports"]) not in ({"preview.md"}, {"preview.md", "delta.md"})
         or batch.input_id(folder) != doc["inputs"]
         or any(
             sha((folder / name).read_bytes()) != digest
@@ -219,8 +218,8 @@ def apply(folder, token):
         raise ValueError("预览不属于本轮")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp)
-        decisions = json.loads((folder / "decisions.json").read_bytes())
-        batch.candidates(folder, decisions, stage / "rules")
+        _, decisions, _, tables, _ = batch.decisions(folder, plan)
+        batch.candidates(tables, decisions, stage / "rules")
         # 整批一次生产渲染。变更与逐位置双模拟对拍，未变文件与基线 Git blob 对拍。
         x2y.render(stage / "rules", stage / "EPUB")
         alignment(stage / "EPUB")
@@ -379,7 +378,7 @@ def main():
     prep.add_argument("volume")
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
-    for stage in ("collect", "context", "preview", "apply", "finish"):
+    for stage in ("collect", "lookup", "context", "preview", "apply", "finish"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
         if stage == "collect":
@@ -391,9 +390,15 @@ def main():
                 default=[],
                 help="可重复，合并本次清单",
             )
+        elif stage == "lookup":
+            cmd.add_argument(
+                "words", nargs="+", help="本轮已索引的中文引文、词或日文锚点"
+            )
         elif stage == "context":
             cmd.add_argument(
-                "positions", nargs="+", help="单元码或文件名:行号（可为起行-末行）"
+                "positions",
+                nargs="+",
+                help="单元码或文件名:行号（可用起行-末行、逗号并列）",
             )
             cmd.add_argument(
                 "--around", type=int, default=2, help="基线前后各补几行，默认 2"
@@ -424,6 +429,9 @@ def main():
         raise ValueError("不属于本仓库的校对轮次目录")
     if args.stage == "collect":
         return review.collect(folder, frozen(folder), args.receipts, args.needles)
+    if args.stage == "lookup":
+        frozen(folder)
+        return review.lookup(folder, args.words)
     if args.stage == "context":
         frozen(folder)
         return review.context(args.positions, args.around)
