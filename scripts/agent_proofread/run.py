@@ -16,7 +16,16 @@ from time import perf_counter_ns
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
-from agent_proofread import batch, packs, plan_chunks, progress, review, scope, sheet
+from agent_proofread import (
+    batch,
+    packs,
+    peer,
+    plan_chunks,
+    progress,
+    review,
+    scope,
+    sheet,
+)
 from agent_proofread.apply_rules import HEADER
 from agent_proofread.review import encode, save, sha, source_id
 from sync import lib_triage as lib
@@ -105,7 +114,9 @@ def snapshot(folder, token):
     raw = (folder / "preview.json").read_bytes()
     if sha(raw) != token:
         raise ValueError("预览指纹不匹配")
-    return json.loads(raw)
+    doc = json.loads(raw)
+    peer.verify_receipts(folder, doc)
+    return doc
 
 
 def approved(folder, token):
@@ -224,8 +235,17 @@ def publish(stage, doc):
         raise
 
 
-def apply(folder, token):
+def apply(folder, token, retain=()):
     doc = approved(folder, token)
+    reasons = dict(retain)
+    if (
+        len(reasons) != len(retain)
+        or set(reasons) != set(doc.get("retained", []))
+        or any(not reason.strip() for reason in reasons.values())
+    ):
+        raise ValueError(
+            f"请对保留原引的增量意见逐条 --retain 编号 理由，勿重复或越界：{doc.get('retained', [])}"
+        )
     plan = frozen(folder)
     if doc["base"] != plan["base"] or doc["code"] != jp_align.vol_code(plan["vol"]):
         raise ValueError("预览不属于本轮")
@@ -250,7 +270,10 @@ def apply(folder, token):
         if head() != doc["base"] or approved(folder, token) != doc:
             raise ValueError("应用时输入漂移")
         publish(stage, doc)
-    save(folder / "applied.json", encode({"approval": token}))
+    save(
+        folder / "applied.json",
+        encode({"approval": token, **({"retain": reasons} if reasons else {})}),
+    )
     print(
         f"全树和 Git 逐行核验通过：{len(doc['rows'])} 行、{len(doc['rules'])} 条规则。"
         f"用 finish {folder} --model 主模型 审核提交摘要。"
@@ -380,6 +403,15 @@ def stats(folder):
             "characters": plan["chars"],
             "workers": len(owners),
             "packages": doc.get("packages", 0),
+            **(
+                {
+                    "editors": doc["editors"],
+                    "tips": len(doc["tips"]),
+                    "retained": len(doc["retained"]),
+                }
+                if "editors" in doc
+                else {}
+            ),
             "worker_findings": [len(r["result"]["findings"]) for r in records],
             "reported": doc["accepted"] + len(doc["rejected"]),
             "accepted": doc["accepted"],
@@ -677,8 +709,25 @@ def main():
     ):
         cmd = stages.add_parser(stage, help=help_text, description=help_text)
         cmd.add_argument("folder", type=Path, help="collect 成功的轮次目录")
-        if stage == "seal":
+        if stage == "pack":
+            cmd.add_argument(
+                "--routes",
+                nargs=2,
+                metavar=("主编", "深编"),
+                help="按路由名生成混合任务；有发现的包并发独立增量复核，纯补查包由深编负责",
+            )
+        elif stage == "join":
+            cmd.add_argument(
+                "receipts",
+                type=Path,
+                nargs="*",
+                help="混合编辑的回执数组；收齐后冲突返修不用重传",
+            )
+        elif stage == "seal":
             cmd.add_argument("number", type=int, help="已审包号")
+            cmd.add_argument(
+                "--peer", action="store_true", help="只核验增量复核稿，不读在写的编辑表"
+            )
     for stage in (*reading, "preview", "apply", "finish", "stats"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
@@ -820,6 +869,14 @@ def main():
             cmd.add_argument("--since", help="与本轮已审预览指纹对比，另生成 delta.md")
         elif stage == "apply":
             cmd.add_argument(
+                "--retain",
+                nargs=2,
+                action="append",
+                default=[],
+                metavar=("编号", "理由"),
+                help="增量复核指出的旧译仍保留，逐条说明理由",
+            )
+            cmd.add_argument(
                 "--approve", required=True, help="已审 preview.json 的 SHA-256"
             )
         elif stage == "stats":
@@ -877,17 +934,17 @@ def main():
             ):
                 raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
             if args.stage == "apply":
-                return apply(folder, args.approve)
+                return apply(folder, args.approve, args.retain)
             if args.stage == "finish":
                 return finish(folder, args.model, args.commit, full=args.full)
             sources = review.Sources()
             plan = frozen(folder, sources)
             if args.stage == "pack":
-                return packs.pack(folder, plan)
+                return packs.pack(folder, plan, args.routes)
             if args.stage == "seal":
-                return packs.seal(folder, plan, sources, args.number)
+                return packs.seal(folder, plan, sources, args.number, audit=args.peer)
             if args.stage == "join":
-                return packs.join(folder, plan, sources)
+                return packs.join(folder, plan, sources, args.receipts)
             if args.stage == "preview":
                 return batch.preview(folder, plan, args.since, sources=sources)
             budget = read_stage(args, folder, plan, sources)

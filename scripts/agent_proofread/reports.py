@@ -136,7 +136,28 @@ def grouped(header, entries):
     return "\n".join(lines).encode()
 
 
-def delta(previous, current, sources, token, header, refs):
+def annotate(entries, doc, current, sources, *, changed=None):
+    for tip in doc.get("tips", []):
+        path, n = key = tip["path"], tip["line"]
+        if changed is not None and key not in changed:
+            continue
+        if key not in current:
+            _, ys, jp = sources.lines(path)
+            if key not in entries or entries[key].startswith("邻 "):
+                entries[key] = (
+                    f"L{n} 未改 {ys[n - 1]}\nJP {jp[n - 1] if jp else '无直读'}"
+                )
+        status = (
+            "旧引仍在，需处理或 --retain"
+            if tip["id"] in doc["retained"]
+            else "旧引有变，核对是否解决"
+        )
+        entries[key] += (
+            f"\n增量 {tip['id']}（{status}）{tip['quote']} / {tip['cite']}：{tip['issue']}"
+        )
+
+
+def delta(previous, current, sources, token, header, refs, doc):
     before = locations(previous)
     added = current.keys() - before.keys()
     removed = before.keys() - current.keys()
@@ -154,6 +175,9 @@ def delta(previous, current, sources, token, header, refs):
         )
     for key in removed:
         entries[key] = "撤销 " + entry(before[key], restore=True)
+    if previous.get("tips") != doc.get("tips"):
+        raise ValueError("增量复核材料变化，须全量审读")
+    annotate(entries, doc, current, sources, changed=added | removed | changed)
     return grouped(header, entries)
 
 
@@ -164,6 +188,7 @@ def render(doc, sources, header, since, previous, refs):
         header += f"\n校正第 {i} 项：{changes}"
     entries = neighborhood(current.keys(), current, sources)
     entries.update((k, entry(v, refs)) for k, v in current.items())
+    annotate(entries, doc, current, sources)
     reports = {"preview.md": grouped(header, entries)}
     if previous is not None:
         for field, label in (
@@ -173,5 +198,7 @@ def render(doc, sources, header, since, previous, refs):
         ):
             if previous[field] != doc[field]:
                 header += f"\n{label}有变动，原版：{previous[field]}"
-        reports["delta.md"] = delta(previous, current, sources, since, header, refs)
+        reports["delta.md"] = delta(
+            previous, current, sources, since, header, refs, doc
+        )
     return reports

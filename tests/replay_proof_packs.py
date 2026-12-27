@@ -193,6 +193,10 @@ def replay(folder, fix, tmp, patch):
     )
     pin = lib.git("rev-parse", f"{base}:index-X").decode().strip()
     baseline(tmp, base, pin, patch)
+    template = tmp / "chapter-agent-prompt.md"
+    relative = plan_chunks.TEMPLATE.relative_to(ROOT).as_posix()
+    template.write_bytes(lib.git("show", f"{base}:{relative}"))
+    patch.setattr(plan_chunks, "TEMPLATE", template)
     sources = review.Sources()
     actual = plan_chunks.make_plan(
         plan["vol"],
@@ -212,11 +216,22 @@ def replay(folder, fix, tmp, patch):
     state.require_complete()
     packets = packs.partition(state, findings)
     parts, order, stats = split(folder, plan, packets, findings, sources, tmp)
+    parallel = {}
+    if "editors" in original:
+        trace = json.loads((folder / "joined.json").read_bytes())
+        parallel = {key: trace[key] for key in ("editors", "tips", "receipts")}
     for ordered in (True, False):
         stage = tmp / ("ordered" if ordered else "native")
         stage.mkdir()
         packs.project(
-            folder, stage, plan, sources, parts, [], order=order if ordered else None
+            folder,
+            stage,
+            plan,
+            sources,
+            parts,
+            [],
+            order=order if ordered else None,
+            parallel=parallel,
         )
         assert progress.load(stage, plan).done == state.done
         result = compare(original, stage, ordered=ordered)

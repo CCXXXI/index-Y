@@ -11,6 +11,10 @@ import test_proof_round as rt
 
 @pytest.fixture
 def packets(copy_repo, tmp_path):
+    return make_packets(copy_repo, tmp_path)
+
+
+def make_packets(copy_repo, tmp_path, *options):
     root = copy_repo(rt.build_repo, tmp_path)
     second = "S1_01-02_Test.xhtml"
     third = "S1_01-03_Test.xhtml"
@@ -46,7 +50,7 @@ def packets(copy_repo, tmp_path):
     parts = json.loads(rt.text(folder, "review.json"))["batches"]
     assert [list(part["items"]) for part in parts] == [["1"], ["2"], []]
     assert "!S1_01-03:2" in rt.text(folder, "review.md")
-    rt.run(root, "pack", folder)
+    rt.run(root, "pack", folder, *options)
     packs = folder / "packs"
     for i in (1, 2, 3):
         part = packs / f"{i:02}"

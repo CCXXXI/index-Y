@@ -131,7 +131,10 @@ def expand(plan, choices, sources, address, fields, where):
         or xs[n - 1] != ys[n - 1]
         or f"{Path(rel).name}:{n}" in choices.get("locate", {})
     ):
-        raise ValueError(f"{where} 须为 X=Y、有同行直读的纯文本段，其他情况用显式候选")
+        diff = f"\nX {xs[n - 1]}\nY {ys[n - 1]}" if xs[n - 1] != ys[n - 1] else ""
+        raise ValueError(
+            f"{where} {address} 须为 X=Y、有同行直读的纯文本段，其他情况用显式候选{diff}"
+        )
     original = jp[n - 1]
     if original.startswith("「") and original.endswith("」"):
         original = original[1:-1]
@@ -292,6 +295,10 @@ def entries(raw, plan, choices, findings, sources, *, prefill=None):
             cite and not re.fullmatch(r"[^「」；]+(?:」「[^「」；]+)*", cite)
         ):
             raise ValueError(f"{where} 缺少理由或引文格式错误，多段用 」「 分隔")
+        if old == new:
+            raise ValueError(
+                f"{where} old==new: {old[:40]}；不采写 -编号，补查不改则不写"
+            )
         result.append(
             Entry(
                 n,

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import jp_align
 import regex
-from agent_proofread import batch, progress, review, sheet, signals
+from agent_proofread import batch, peer, progress, review, sheet, signals
 from agent_proofread.apply_rules import TriggerMismatch
 from agent_proofread.review import encode, save, sha
 
@@ -34,17 +34,28 @@ class Packet:
     shown: set[str]
     material: bytes
 
-    def read(self, root):
+    def verify(self, root):
         path = root / self.name
         if (
             path.resolve() != path
             or any(
                 (path / name).is_symlink()
-                for name in ("review.md", "edits.tsv", "decisions.json", "sealed.json")
+                for name in (
+                    "review.md",
+                    "edits.tsv",
+                    "decisions.json",
+                    "sealed.json",
+                    "tips.tsv",
+                    "peer.json",
+                )
             )
             or (path / "review.md").read_bytes() != self.material
         ):
             raise ValueError(f"编辑包 {self.name} 材料漂移")
+        return path
+
+    def read(self, root):
+        path = self.verify(root)
         edits = (path / "edits.tsv").read_bytes()
         decisions = (path / "decisions.json").read_bytes()
         token = sha(encode([sha(self.material), sha(edits), sha(decisions)]))
@@ -83,7 +94,7 @@ def partition(state, findings):
     return packets
 
 
-def layout(folder, plan):
+def layout(folder, plan, routes=None):
     if (folder / "joined.json").exists():
         raise ValueError("本轮已归并，请在整卷表上修订并重新预览")
     if (
@@ -104,14 +115,18 @@ def layout(folder, plan):
     state = progress.load(folder, plan)
     findings = json.loads((folder / "findings.json").read_bytes())
     packets = partition(state, findings)
+    root = folder / "packs"
+    if root.exists() and routes is None:
+        routes = json.loads((root / "plan.json").read_bytes()).get("routes")
+    dispatch = peer.dispatch(folder, packets, routes) if routes is not None else {}
     manifest = encode(
         {
             "inputs": batch.input_id(folder),
             "review": state.digest,
             "batches": {name: sha(p.material) for name, p in packets.items()},
+            **dispatch,
         }
     )
-    root = folder / "packs"
     if root.exists() and (
         root.resolve() != root
         or (root / "plan.json").read_bytes() != manifest
@@ -121,8 +136,9 @@ def layout(folder, plan):
     return state, findings, packets, manifest
 
 
-def pack(folder, plan):
-    state, findings, packets, manifest = layout(folder, plan)
+def pack(folder, plan, routes=None):
+    state, findings, packets, manifest = layout(folder, plan, routes)
+    tasks = json.loads(manifest).get("tasks", [])
     if review.merge(folder, plan, [])[0] != findings:
         raise ValueError("发现与回执不符")
     root = folder / "packs"
@@ -137,6 +153,8 @@ def pack(folder, plan):
                 save(path / "review.md", p.material)
                 save(path / "edits.tsv", (sheet.HEADER + "\n").encode())
                 save(path / "decisions.json", encode(EMPTY))
+                if tasks and p.ids:
+                    save(path / "tips.tsv", (peer.HEADER + "\n").encode())
             stage.rename(root)
     print(
         f"共 {len(packets)} 包，{len(findings)} 项发现；逐包读完并裁决后用 seal 交回。"
@@ -151,6 +169,12 @@ def pack(folder, plan):
         print(
             f"{status} packs/{p.name}/review.md {pages}；发现 {len(p.ids)}，展示位置 {len(part['shown'])}"
         )
+    if tasks:
+        print(
+            f"混合派发 {len(tasks)} 项，按 packs/plan.json 的 tasks 核对回执，不重复派发："
+        )
+        for task in tasks:
+            print(json.dumps(task, ensure_ascii=False, separators=(",", ":")))
 
 
 @dataclass
@@ -216,7 +240,7 @@ def parse(packet, data, plan, findings, sources, *, prefill=None):
     )
 
 
-def check_part(folder, plan, sources, findings, part, *, prefill=None):
+def check_part(folder, plan, sources, findings, part, *, prefill=None, full=False):
     """同包同键按归并语义局检，报错仍指向原稿行，校正不得影响其他包。"""
     raw, doc, _, labels = combine([part], [])
     findings = [f.copy() for f in findings]
@@ -234,26 +258,40 @@ def check_part(folder, plan, sources, findings, part, *, prefill=None):
             review.JP,
             sources.aligned,
         )
-    batch.check_tables(folder, plan, findings, doc, tables, refs, sources)
+    if full:
+        batch.check_local(plan, findings, doc, tables, refs, sources)
+        result = batch.simulate(folder, doc, sources, tables, refs=refs)
+        batch.attribute(result, findings, doc, plan, sources)
+        print(
+            f"包内全库扫描、双模拟和来源核验通过：{len(result['hits'])} 处，跨包联合核验留待 join。"
+        )
+    else:
+        batch.check_tables(folder, plan, findings, doc, tables, refs, sources)
 
 
-def seal(folder, plan, sources, number):
-    _, findings, packets, _ = layout(folder, plan)
+def seal(folder, plan, sources, number, *, audit=False):
+    _, findings, packets, manifest = layout(folder, plan)
+    mixed = "tasks" in json.loads(manifest)
     root = folder / "packs"
     name = f"{number:02}"
     if name not in packets:
         raise ValueError(f"编辑包越界：{number}")
     packet = packets[name]
+    if audit:
+        if not mixed or not packet.ids:
+            raise ValueError("未分派增量复核")
+        packet.verify(root)
+        return peer.seal(root, packet, plan, sources)
     data = packet.read(root)
     prefill = signals.scan(plan, sources).drafts if b"\n!" in data[1] else None
     part = parse(packet, data, plan, findings, sources, prefill=prefill)
-    check_part(folder, plan, sources, findings, part, prefill=prefill)
+    check_part(folder, plan, sources, findings, part, prefill=prefill, full=mixed)
     if packet.read(root)[0] != part.token:
         raise ValueError("交回期间输入漂移")
     save(root / name / "sealed.json", encode(part.token))
-    print(
-        f"已交回 {name}：{len(packet.ids)} 项裁决，{len(part.entries)} 条候选；整卷归属和模拟留待 join。"
-    )
+    print(f"已交回 {name}：{len(packet.ids)} 项裁决，{len(part.entries)} 条候选。")
+    if mixed:
+        print(json.dumps({"seal": part.token}))
 
 
 def submitted(root, packets):
@@ -393,7 +431,9 @@ def dependency(exc, parts, labels, choices):
     return result
 
 
-def project(folder, stage, plan, sources, parts, conflicts, *, order=None):
+def project(
+    folder, stage, plan, sources, parts, conflicts, *, order=None, parallel=None
+):
     """先按批号尝试。仅用可复现的同段失配增加包间先后约束，重跑完整核验。"""
     if Counter(p.name for p in parts) != Counter(
         f"{i:02}" for i in range(1, len(parts) + 1)
@@ -410,6 +450,8 @@ def project(folder, stage, plan, sources, parts, conflicts, *, order=None):
             raise ValueError("包间顺序成环，须重拟定界或合并候选") from exc
         draft = combine(ordered, conflicts, order=order)
         _, choices, trace, labels = draft
+        if parallel:
+            trace.update(parallel)
         trace["dependencies"] = dependencies
         try:
             return project_once(folder, stage, plan, sources, ordered, conflicts, draft)
@@ -503,12 +545,13 @@ def project_once(folder, stage, plan, sources, parts, conflicts, draft):
             raise ValueError("原文页定位归属不符")
 
 
-def join(folder, plan, sources):
+def join(folder, plan, sources, receipts=()):
     _, findings, packets, manifest = layout(folder, plan)
     root = folder / "packs"
     if not root.is_dir():
         raise ValueError("请先 pack")
     inputs = submitted(root, packets)
+    parallel = peer.submit(folder, plan, packets, manifest, inputs, sources, receipts)
     prefill = signals.scan(plan, sources).drafts
     parts = [
         parse(p, inputs[p.name], plan, findings, sources, prefill=prefill)
@@ -519,10 +562,12 @@ def join(folder, plan, sources):
     try:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             stage = Path(tmp)
-            project(folder, stage, plan, sources, parts, conflicts)
+            project(folder, stage, plan, sources, parts, conflicts, parallel=parallel)
             if (
                 layout(folder, plan)[3] != manifest
                 or submitted(root, packets) != inputs
+                or peer.submit(folder, plan, packets, manifest, inputs, sources, ())
+                != parallel
             ):
                 raise ValueError("联合预览期间输入漂移")
             install(folder, stage)
@@ -532,6 +577,7 @@ def join(folder, plan, sources):
             encode(
                 {
                     "seals": {p.name: p.token for p in parts},
+                    **({"receipts": parallel["receipts"]} if parallel else {}),
                     "groups": conflicts,
                     "error": str(exc),
                 }

@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
-from agent_proofread import progress, reports, scope, sheet
+from agent_proofread import peer, progress, reports, scope, sheet
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -331,7 +331,9 @@ def rule_keys(groups):
     return keys
 
 
-def check_spots(items, problems, keys, sources, doc, *, refs=None, on_overlap=None):
+def check_spots(
+    items, problems, keys, sources, doc, *, refs=None, on_overlap=None, projecting=False
+):
     """以扫描所得真实区间核对交叠和逐行依据；不从修订理由中另取引文。"""
     locate = doc.get("locate", {})
     targets = doc.get("targets", {})
@@ -369,12 +371,14 @@ def check_spots(items, problems, keys, sources, doc, *, refs=None, on_overlap=No
             i = j
         for key, positions in spots.items():
             note = keys[key][2]
-            if key in targets and (
-                len(positions) != 1
-                or (rel, raw.count("\n", 0, positions[0][0]) + 1) != targets[key]
-            ):
-                problems.append(f"预填候选存在未确认落点：{rel} {key[1]}，请显式定界")
-            for n in sorted({raw.count("\n", 0, a) + 1 for a, _ in positions}):
+            lines = [raw.count("\n", 0, a) + 1 for a, _ in positions]
+            if key in targets and (len(lines) != 1 or (rel, lines[0]) != targets[key]):
+                source = f"{label(key)} " if refs else ""
+                places = "、".join(scope.reference(rel, n) for n in lines)
+                problems.append(
+                    f"{source}定位或预填候选存在未确认落点：{places} {key[1]}，请显式定界"
+                )
+            for n in sorted(set(lines)):
                 page = locate.get(f"{path.name}:{n}")
                 try:
                     cites = check_note(
@@ -389,7 +393,7 @@ def check_spots(items, problems, keys, sources, doc, *, refs=None, on_overlap=No
                     source = f"{label(key)} " if refs else ""
                     problems.append(f"{source}{exc}（旧串：{key[1]}）")
                     continue
-                if refs is None and (page is not None or jp is None):
+                if projecting and (page is not None or jp is None):
                     for cite in cites:
                         for name, excerpt in sources.contexts(code, cite, page):
                             fallback[rel, n][f"回查原文页 {name}：{excerpt}"] = None
@@ -474,7 +478,7 @@ def changes(
     return hits, rows, sha(after.encode())
 
 
-def simulate(folder, doc, sources, tables, *, on_overlap=None):
+def simulate(folder, doc, sources, tables, *, on_overlap=None, refs=None):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp) / "rules"
         groups, bounds, rules, files = candidates(tables, doc, stage)
@@ -496,9 +500,26 @@ def simulate(folder, doc, sources, tables, *, on_overlap=None):
                 )
             return seqs[vol]
 
-        items, problems = ar.scan_corpus(groups, bounds)
+        labels = (
+            {
+                (section, old): refs[
+                    "_common" if section == "*" else jp_align.vol_code(section), old
+                ]
+                for section, old in keys
+            }
+            if refs
+            else None
+        )
+        items, problems = ar.scan_corpus(groups, bounds, labels=labels)
         fallback = check_spots(
-            items, problems, keys, sources, doc, on_overlap=on_overlap
+            items,
+            problems,
+            keys,
+            sources,
+            doc,
+            refs=refs,
+            on_overlap=on_overlap,
+            projecting=True,
         )
         if problems:
             raise ValueError("前置核验失败（回放前）：\n" + "\n".join(problems))
@@ -617,15 +638,37 @@ def preview(
     result["sources"] = source_id(
         {code} | {jp_align.vol_code(h["path"]) for h in result["hits"]}
     )
+    if (folder / "joined.json").exists():
+        trace = json.loads((folder / "joined.json").read_bytes())
+        result["packages"] = len(trace["seals"])
+        if receipt_dir is None and (
+            "editors" in trace or (folder / "packs/received.json").exists()
+        ):
+            # 归并后只允许修整卷表，不能重预览时静默删去复核意见或更换交件人。
+            last = json.loads((folder / "preview.json").read_bytes())
+            if any(
+                last.get(k) != trace.get(k) for k in ("editors", "tips", "receipts")
+            ):
+                raise ValueError("归并记录与原交件不符")
+            peer.verify_receipts(folder, trace)
+        if "editors" in trace:
+            result["editors"] = trace["editors"]
+            result["receipts"] = trace["receipts"]
+            result["models"] = list(
+                dict.fromkeys([*(e["model"] for e in trace["editors"]), *models])
+            )
+            result["tips"] = trace["tips"]
+            after = {(r["path"], r["line"]): r["after"] for r in result["rows"]}
+            result["retained"] = [
+                t["id"]
+                for t in trace["tips"]
+                if t["quote"] in after.get((t["path"], t["line"]), t["quote"])
+            ]
     header = summary(result, details=False)
     materials = reports.render(result, sources, header, since, previous, refs)
     if inputs != input_id(folder) or source_id([code]) != plan["original"]:
         raise ValueError("预览期间材料或原文漂移")
     result["inputs"] = inputs
-    if (folder / "joined.json").exists():
-        result["packages"] = len(
-            json.loads((folder / "joined.json").read_bytes())["seals"]
-        )
     result["reports"] = {name: sha(data) for name, data in materials.items()}
     raw = encode(result)
     token = sha(raw)
@@ -721,6 +764,10 @@ def markup_changes(doc):
 
 def summary(doc, *, details=True):
     result = totals(doc)
+    if not details and "tips" in doc:
+        result.append(
+            f"增量复核 {len(doc['tips'])} 条，逐处终审；旧引仍在的须用 --retain 编号 理由：{', '.join(doc['retained']) or '无'}"
+        )
     result.extend(f"不采第 {i} 项：{text}" for i, text in doc["rejected"].items())
     for sec, olds in doc["replace"].items():
         result.extend(f"{sec} 取代旧规则：{o}" for o in olds)

@@ -1,0 +1,183 @@
+"""并行编辑与增量复核的交件契约。路由名来自调用者，不推定实际模型。"""
+
+import json
+import re
+
+from agent_proofread import review, sheet
+from agent_proofread.review import encode, save, sha
+
+TEMPLATE = review.ROOT / ".agents/skills/agent-proofread/templates/packet.md"
+HEADER = "位置\t旧译\t引文\t问题"
+
+
+def roles(packets):
+    for p in packets.values():
+        if p.ids:
+            yield p, "主编"
+            yield p, "增量复核"
+        else:
+            yield p, "深编"
+
+
+def dispatch(folder, packets, routes):
+    if (
+        not isinstance(routes, list)
+        or len(routes) != 2
+        or not all(isinstance(x, str) and x.strip() for x in routes)
+    ):
+        raise ValueError("须指定主编、深编路由")
+    template = TEMPLATE.read_text(encoding="utf8")
+    for p in packets.values():
+        prefix = template.format(
+            directory=folder.relative_to(review.ROOT).as_posix(), number=p.name
+        )
+        p.material = prefix.encode() + b"\n" + p.material
+    tasks = []
+    for p, role in roles(packets):
+        path = folder / "packs" / p.name / "review.md"
+        tasks.append(
+            {
+                "option": routes[0 if role == "主编" else 1],
+                "goal": f"{role}：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
+            }
+        )
+    return {"routes": routes, "tasks": tasks}
+
+
+def notes(root, packet, plan, sources):
+    path = root / packet.name / "tips.tsv"
+    if not packet.ids or path.resolve() != path:
+        raise ValueError("未分派增量复核或文件越界")
+    raw = path.read_bytes()
+    lines = raw.decode("utf-8-sig").splitlines()
+    if not lines or lines[0] != HEADER:
+        raise ValueError(f"tips.tsv:1 须为 {HEADER}")
+    rows = []
+
+    def parse(i, line):
+        where = f"tips.tsv:{i}"
+        fields = line.split("\t")
+        if len(fields) != 4 or not all(v.strip() for v in fields):
+            raise ValueError(f"{where} 须四列非空")
+        address, quote, cite, issue = fields
+        rel, n = sheet.position(plan, address, where)
+        if review.reference(rel, n) not in packet.shown:
+            raise ValueError(f"{where} 位置不属于本包")
+        _, ys, jp = sources.lines(rel)
+        sheet.unique(ys[n - 1], quote, where)
+        if not (cite in jp[n - 1] if jp and jp[n - 1] else cite == "-"):
+            raise ValueError(f"{where} 日文引文与同行不符")
+        rows.append(
+            {
+                "id": f"{packet.name}:{i}",
+                "path": rel,
+                "line": n,
+                "quote": quote,
+                "cite": cite,
+                "issue": issue,
+            }
+        )
+
+    sheet.check_rows(enumerate(lines[1:], 2), parse)
+    if len(set(lines[1:])) != len(rows):
+        raise ValueError("增量复核重复行")
+    return sha(encode([sha(packet.material), sha(raw)])), rows
+
+
+def seal(root, packet, plan, sources):
+    token, rows = notes(root, packet, plan, sources)
+    save(root / packet.name / "peer.json", encode(token))
+    print(f"增量复核 {packet.name}：{len(rows)} 条。")
+    print(json.dumps({"seal": token}))
+
+
+def submit(folder, plan, packets, manifest, inputs, sources, paths):
+    """同一轮只接受一次完整的编辑回执；归并冲突后可由协调者定点重交编辑稿。"""
+    root = folder / "packs"
+    jobs = json.loads(manifest).get("tasks")
+    if not jobs:
+        if paths:
+            raise ValueError("未启用混合派发")
+        return {}
+    ledger = root / "received.json"
+    records = []
+    for path in paths or [ledger]:
+        if not path.is_file():
+            raise ValueError("混合派发缺回执，请给 join 提供编辑和复核回执")
+        chunk = json.loads(path.read_bytes())
+        if not isinstance(chunk, list):
+            raise TypeError("编辑回执须为数组")
+        records.extend(chunk)
+    accepted = {}
+    owners = {r["id"] for r in json.loads((folder / "accepted.json").read_bytes())}
+    for rec in records:
+        if rec["task"] not in jobs:
+            raise ValueError("编辑回执参数或路由不符")
+        i = jobs.index(rec["task"])
+        if i in accepted or rec["id"] in owners:
+            raise ValueError("编辑回执或身份重复")
+        for field in ("id", "model"):
+            if not isinstance(rec[field], str) or not rec[field].strip():
+                raise ValueError(f"编辑回执缺少 {field}")
+        owners.add(rec["id"])
+        accepted[i] = rec
+    missing = [str(i + 1) for i in range(len(jobs)) if i not in accepted]
+    if missing:
+        raise ValueError("编辑任务缺回执：" + ",".join(missing))
+    ordered = [accepted[i] for i in range(len(jobs))]
+    raw = encode(ordered)
+    digest = sha(raw)
+    prior = ledger.is_file()
+    conflict = root / "conflicts.json"
+    retry = prior and conflict.is_file()
+    if (prior and ledger.read_bytes() != raw) or (
+        retry and json.loads(conflict.read_bytes()).get("receipts") != digest
+    ):
+        raise ValueError("编辑回执漂移")
+    editors = []
+    tips = []
+    for rec, (p, role) in zip(ordered, roles(packets), strict=True):
+        path = root / p.name
+        review.coverage(
+            path / "review.md",
+            range(1, len(p.material.decode().splitlines()) + 1),
+            rec["reads"],
+        )
+        if role == "增量复核":
+            token, rows = notes(root, p, plan, sources)
+            marker = path / "peer.json"
+            if not marker.is_file() or marker.read_bytes() != encode(token):
+                raise ValueError(f"{p.name} 增量未交回或漂移")
+            tips.extend(rows)
+        else:
+            token = inputs[p.name][0]
+        result = rec["result"]
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"seal"}
+            or not isinstance(result["seal"], str)
+            or not re.fullmatch("[a-f0-9]{64}", result["seal"])
+        ):
+            raise ValueError(f"{p.name} {role} 缺交回指纹")
+        changed = result["seal"] != token
+        if changed and (not retry or role == "增量复核"):
+            raise ValueError(f"{p.name} {role} 交回指纹不符")
+        editors.append(
+            {
+                "packet": p.name,
+                "role": role,
+                "id": rec["id"],
+                "model": rec["model"],
+                "reworked": changed,
+            }
+        )
+    if not prior:
+        save(ledger, raw)
+    return {"editors": editors, "tips": tips, "receipts": digest}
+
+
+def verify_receipts(folder, doc):
+    if "editors" in doc:
+        path = folder / "packs/received.json"
+        if not path.is_file() or sha(path.read_bytes()) != doc["receipts"]:
+            raise ValueError("编辑回执缺失或漂移")

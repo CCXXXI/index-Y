@@ -218,12 +218,14 @@ def is_literal(old: str) -> bool:
     return bool(old) and re.escape(old) == old
 
 
-def scan_corpus(groups, bounds):
+def scan_corpus(groups, bounds, *, labels=None):
     """扫描所有卷，在回放前收齐守卫与归属错误；保留回放所用的同一份 X。"""
-    return scan_files(groups, bounds, tqdm(list(corpus_files()), desc="语料扫描"))
+    return scan_files(
+        groups, bounds, tqdm(list(corpus_files()), desc="语料扫描"), labels=labels
+    )
 
 
-def scan_files(groups, bounds, files):
+def scan_files(groups, bounds, files, *, labels=None):
     """对给定范围检查实际命中。只扫指定卷可验本卷位置，不证明无跨卷命中。"""
     patterns = {}
     for section, rows in groups.items():
@@ -275,8 +277,9 @@ def scan_files(groups, bounds, files):
         section, old = key
         if not vols or (section != "*" and vols != {section}):
             examples = "、".join(samples[key].values())
+            prefix = f"{labels[key]} " if labels else ""
             problems.append(
-                f"归属待裁决（跨卷命中或本卷无命中）：{old}：{sorted(vols)} {examples}"
+                f"{prefix}归属待裁决（跨卷命中或本卷无命中）：{old}：{sorted(vols)} {examples}"
             )
     return items, problems
 
