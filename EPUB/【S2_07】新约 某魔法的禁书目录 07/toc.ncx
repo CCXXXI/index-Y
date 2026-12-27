@@ -193,7 +193,7 @@
     </navPoint>
     <navPoint id="num_31" playOrder="31">
       <navLabel>
-        <text>第三章 ？？？ Agiate_Halation.</text>
+        <text>第三章 ？？？ Agitate_Halation.</text>
       </navLabel>
       <content src="OEBPS/Text/S2_07-06_Chapter3.xhtml"/>
       <navPoint id="num_32" playOrder="32">
@@ -361,7 +361,7 @@
     </navPoint>
     <navPoint id="num_59" playOrder="59">
       <navLabel>
-        <text>终　章 一旦试着结束 to_the_Main_Line.</text>
+        <text>终　章 等到一切结束 to_the_Main_Line.</text>
       </navLabel>
       <content src="OEBPS/Text/S2_07-09_Epilogue.xhtml"/>
     </navPoint>
