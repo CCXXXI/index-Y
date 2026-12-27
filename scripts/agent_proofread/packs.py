@@ -5,13 +5,23 @@ import os
 import shutil
 import tempfile
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 import jp_align
 import regex
-from agent_proofread import batch, peer, progress, review, sheet, signals
+from agent_proofread import (
+    audit,
+    batch,
+    coordination,
+    peer,
+    progress,
+    review,
+    sheet,
+    signals,
+)
 from agent_proofread.apply_rules import TriggerMismatch
 from agent_proofread.review import encode, save, sha
 
@@ -59,6 +69,9 @@ class Packet:
         path = self.verify(root)
         edits = (path / "edits.tsv").read_bytes()
         decisions = (path / "decisions.json").read_bytes()
+        return self.submission(edits, decisions)
+
+    def submission(self, edits, decisions):
         token = sha(encode([sha(self.material), sha(edits), sha(decisions)]))
         return token, edits, decisions
 
@@ -248,7 +261,16 @@ def parse(packet, data, plan, findings, sources, *, prefill=None):
 
 
 def check_part(
-    folder, plan, sources, findings, part, *, prefill=None, full=False, owned=None
+    folder,
+    plan,
+    sources,
+    findings,
+    part,
+    *,
+    prefill=None,
+    full=False,
+    owned=None,
+    corpus=None,
 ):
     """同包同键按归并语义局检，报错仍指向原稿行，校正不得影响其他包。"""
     raw, doc, _, labels = combine([part], [])
@@ -269,7 +291,7 @@ def check_part(
         )
     if full:
         batch.check_local(plan, findings, doc, tables, refs, sources)
-        result = batch.simulate(folder, doc, sources, tables, refs=refs)
+        result = batch.simulate(folder, doc, sources, tables, refs=refs, corpus=corpus)
         batch.attribute(result, findings, doc, plan, sources)
         if owned is not None:
             check_sweep(result, owned, refs, jp_align.vol_code(plan["vol"]))
@@ -455,6 +477,7 @@ def install(folder, stage):
             "previews",
             "preview.md",
             "preview.json",
+            *(("audit",) if (stage / "audit").is_dir() else ()),
             "joined.json",
         ):
             dest = folder / name
@@ -644,25 +667,105 @@ def handoff(folder, stage, plan, sources, parts, conflicts, parallel):
     return candidate
 
 
-def join(folder, plan, sources, receipts=()):
+def repair(folder, plan, sources, packets, findings, inputs, parts, prefill, path):
+    root = folder / "packs"
+    report = root / "conflicts.json"
+    if not report.is_file() or path.resolve(strict=True).parent != folder:
+        raise ValueError("须先有归并冲突，返修单须放本轮目录")
+    request = json.loads(path.read_bytes(), object_pairs_hook=unique_dict)
+    raw = report.read_bytes()
+    ticket = sha(raw)
+    prior = json.loads(raw)
+    if (
+        not isinstance(request, dict)
+        or request.get("against") != ticket
+        or prior["seals"] != {p.name: p.token for p in parts}
+    ):
+        raise ValueError("冲突指纹或交件已变化，请核对当前稿件后仲裁")
+    changed, verified, errors = {}, {}, []
+    for name, rows, meta in coordination.changes(request, prior, parts):
+        p = packets[name]
+        _, sheet_bytes, decision_bytes = inputs[name]
+        data = p.submission(
+            rows if rows is not None else sheet_bytes,
+            meta if meta is not None else decision_bytes,
+        )
+        if data != inputs[name]:
+            changed[name] = data
+    if not changed:
+        raise ValueError("返修前后无变化")
+    # 同一份 X 只读快照，每包独立试算规则树；按包号收齐全部错误再决定是否写回。
+    corpus = tuple(batch.ar.texts(batch.ar.corpus_files()))
+
+    def check(name):
+        p = packets[name]
+        part = parse(p, changed[name], plan, findings, sources, prefill=prefill)
+        check_part(
+            folder,
+            plan,
+            sources,
+            findings,
+            part,
+            prefill=prefill,
+            full=True,
+            owned=p.shown if p.sweep else None,
+            corpus=corpus,
+        )
+        return part
+
+    with ThreadPoolExecutor(max_workers=min(4, len(changed))) as pool:
+        jobs = {name: pool.submit(check, name) for name in changed}
+        for name, job in jobs.items():
+            try:
+                part = job.result()
+            except (ValueError, TypeError, KeyError, SystemExit) as exc:
+                errors.append(f"包 {name}：{exc}")
+            else:
+                verified[name] = part
+                print(f"返修包 {name} 核验通过：{len(part.entries)} 条候选。")
+    if errors:
+        raise ValueError("返修未写入：\n" + "\n".join(errors))
+    if submitted(root, packets) != inputs or report.read_bytes() != raw:
+        raise ValueError("返修期间交件或冲突漂移")
+    coordination.publish(root, inputs, changed, ticket, request, prior)
+    return inputs | changed, [verified.get(p.name, p) for p in parts]
+
+
+def join(folder, plan, sources, receipts=(), *, request=None, route=None):
     _, findings, packets, manifest = layout(folder, plan)
     root = folder / "packs"
     if not root.is_dir():
         raise ValueError("请先 pack")
     inputs = submitted(root, packets)
     parallel = peer.submit(folder, plan, packets, manifest, inputs, sources, receipts)
+    if route is not None and (not route.strip() or not parallel):
+        raise ValueError("终审预查须使用混合编辑及非空路由")
+    coordination.shared(root)
     prefill = signals.scan(plan, sources).drafts
     parts = [
         parse(p, inputs[p.name], plan, findings, sources, prefill=prefill)
         for p in packets.values()
     ]
+    if request is not None:
+        inputs, parts = repair(
+            folder, plan, sources, packets, findings, inputs, parts, prefill, request
+        )
+        parallel = peer.submit(folder, plan, packets, manifest, inputs, sources, ())
     conflicts = []
     report = root / "conflicts.json"
     try:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             stage = handoff(
-                folder, Path(tmp), plan, sources, parts, conflicts, parallel
+                folder,
+                Path(tmp),
+                plan,
+                sources,
+                parts,
+                conflicts,
+                dict(parallel, audit_route=route) if route else parallel,
             )
+            if route:
+                audit.prepare(folder, stage, plan, sources)
             if (
                 layout(folder, plan)[3] != manifest
                 or submitted(root, packets) != inputs
@@ -679,20 +782,25 @@ def join(folder, plan, sources, receipts=()):
                     "seals": {p.name: p.token for p in parts},
                     **({"receipts": parallel["receipts"]} if parallel else {}),
                     "groups": conflicts,
+                    "evidence": coordination.evidence(parts, conflicts),
                     "error": str(exc),
                 }
             ),
         )
         raise ValueError(
-            f"{exc}\n归并未发布，见 {report}，修正相关包并重新 seal。"
+            f"{exc}\n归并未发布，见 {report}，返修单 against={sha(report.read_bytes())}，用 join --repair 或逐包修正并重新 seal。"
         ) from exc
     report.unlink(missing_ok=True)
     data = (folder / "preview.json").read_bytes()
+    doc = json.loads(data)
     print(f"已归并 {len(parts)} 包，来源见 joined.json。后续只改整卷表。")
+    if route:
+        audit.guide(folder)
     batch.guide_preview(
         folder,
         sha(data),
-        batch.summary(json.loads(data), details=False),
+        batch.summary(doc, details=False),
         {"preview.md": (folder / "preview.md").read_bytes()},
         None,
+        doc,
     )

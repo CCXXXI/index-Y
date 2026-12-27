@@ -1,0 +1,292 @@
+"""归并首稿的独立终审预查。证据按位置归属，不向编辑表自动写回。"""
+
+import json
+import re
+from collections import defaultdict
+
+from agent_proofread import peer, reports, review, sheet
+from agent_proofread.review import encode, reference, save, sha
+
+TEMPLATE = peer.TEMPLATE.with_name("audit.md")
+HEADER = "位置\t首版终态\t引文\t问题"
+
+
+def targets(plan, doc, findings, sources):
+    """只用首版、原始上报及写前基线。短独立句只是连读提示。"""
+    current = reports.locations(doc)
+    entries = {key: reports.entry(item) for key, item in current.items()}
+    reports.annotate(entries, doc, current, sources)
+    extras = defaultdict(list)
+    for i, original in enumerate(findings, 1):
+        f = original | doc["correct"].get(str(i), {})
+        key = f"{plan['vol']}/OEBPS/Text/{f['file']}", f["line"]
+        extras[key].append(
+            f"上报 {i} {f['quote']}：{f['issue']}；首版：{doc['rejected'].get(str(i), '采纳')}"
+        )
+    for spans in plan["scopes"]:
+        for name, start, end in spans:
+            path = f"{plan['vol']}/OEBPS/Text/{name}"
+            _, ys, _ = sources.lines(path)
+            for n in range(start, end + 1):
+                if re.fullmatch(r"[一-鿿]{1,5}。", reports.strip_cn(ys[n - 1])):
+                    extras[path, n].append("独立短句：与相邻语义、断句和强调连读")
+    related = defaultdict(list)
+    for h in doc["hits"]:
+        related[h["rule"]].append((h["path"], h["line"]))
+    for rid, keys in related.items():
+        rule = doc["rules"][rid - 1]
+        risks = []
+        if rule["section"] != doc["code"]:
+            risks.append("跨卷正用")
+        if re.escape(rule["old"]) != rule["old"]:
+            risks.append("正则或定界")
+        if len(keys) > 1:
+            refs = ", ".join(reference(*key) for key in keys[:4])
+            risks.append(f"同规则 {len(keys)} 处，含 {refs}")
+        if risks:
+            for key in set(keys):
+                extras[key].append(f"规则 {rid}：{'；'.join(risks)}")
+    for key, messages in extras.items():
+        entries[key] = "\n".join([entries.get(key, ""), *messages]).strip()
+    positions = {}
+    blocks = []
+    for path, n in sorted(entries):
+        key = path, n
+        ref = reference(path, n)
+        if ref in positions:
+            raise ValueError(f"终审预查位置重名：{ref}")
+        if key in current:
+            row, _, page = current[key]
+            final, jp = row["after"], row["jp"] if not page else None
+            body = entries[key]
+        else:
+            _, ys, original = sources.lines(path)
+            final, jp = ys[n - 1], original[n - 1] if original else None
+            body = f"未改\n+ {final}\nJP {jp or '无直读'}\n{entries[key]}"
+        if not jp:
+            body += "\n无同行直读，回查后引文列填 -"
+        positions[ref] = (path, n, final, jp)
+        # 无单元码时 ref 为含卷名的相对路径，空格不能用作位置边界。
+        blocks.append((f"* {ref}\t{body}", key, ref))
+    return current, blocks, positions
+
+
+def build(folder, plan, doc, token, findings, sources):
+    current, blocks, positions = targets(plan, doc, findings, sources)
+    template = TEMPLATE.read_text(encoding="utf8")
+    tasks, batches, packets = [], {}, {}
+    for i, group in enumerate(
+        review.split_blocks(blocks, set(), budget=4 * review.BATCH_BYTES), 1
+    ):
+        if not group:
+            continue
+        name = f"{i:02}"
+        entries = {key: text for text, key, _ in group}
+        entries.update(reports.neighborhood(entries.keys(), current, sources))
+        header = template.format(
+            number=name,
+            directory=folder.relative_to(review.ROOT).as_posix(),
+            token=token,
+        )
+        raw = reports.grouped(header, entries)
+        packets[name] = raw, {ref: positions[ref] for _, _, ref in group}
+        batches[name] = sha(raw)
+        path = folder / "audit" / f"{name}.md"
+        tasks.append(
+            {
+                "option": doc["audit_route"],
+                "goal": f"终审预查：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
+            }
+        )
+    return {"preview": token, "tasks": tasks, "batches": batches}, packets
+
+
+def prepare(folder, stage, plan, sources):
+    raw = (stage / "preview.json").read_bytes()
+    findings = json.loads((stage / "findings.json").read_bytes())
+    manifest, packets = build(
+        folder, plan, json.loads(raw), sha(raw), findings, sources
+    )
+    root = stage / "audit"
+    root.mkdir()
+    save(root / "plan.json", encode(manifest))
+    for name, (body, _) in packets.items():
+        save(root / f"{name}.md", body)
+        save(root / f"{name}.tsv", (HEADER + "\n").encode())
+
+
+def guide(folder):
+    path = folder / "audit/plan.json"
+    tasks = json.loads(path.read_bytes())["tasks"]
+    print(
+        f"终审预查 {len(tasks)} 包：按 {path} 的 tasks 派发；可同时审读 preview.md。收齐前不改表。"
+    )
+    for task in tasks:
+        print(json.dumps(task, ensure_ascii=False))
+
+
+def notes(root, name, packet):
+    material, positions = packet
+    path = root / f"{name}.md"
+    draft = root / f"{name}.tsv"
+    if (
+        path.resolve() != path
+        or draft.resolve() != draft
+        or path.read_bytes() != material
+    ):
+        raise ValueError(f"预查包 {name} 材料漂移")
+    raw = draft.read_bytes()
+    lines = raw.decode("utf-8-sig").splitlines()
+    if not lines or lines[0] != HEADER or len(set(lines)) != len(lines):
+        raise ValueError(f"{draft.name} 表头应为 {HEADER}，不得重复行")
+    issues = []
+
+    def parse(i, line):
+        address = f"V{name}:{i}"
+        fields = line.split("\t")
+        if len(fields) != 4 or not all(s.strip() for s in fields):
+            raise ValueError(f"{address} 须四列非空")
+        ref, quote, cite, issue = fields
+        if ref not in positions:
+            raise ValueError(f"{address} 位置不属于本包")
+        rel, n, final, jp = positions[ref]
+        sheet.unique(final, quote, address)
+        if not (cite in jp if jp else cite == "-"):
+            raise ValueError(f"{address} 日文须连续引自同行；无直读用 -")
+        issues.append(
+            {
+                "id": address,
+                "path": rel,
+                "line": n,
+                "quote": quote,
+                "cite": cite,
+                "issue": issue,
+            }
+        )
+
+    sheet.check_rows(enumerate(lines[1:], 2), parse)
+    return sha(encode([sha(material), sha(raw)])), issues
+
+
+def collect(folder, plan, sources, doc, token, number, receipts):
+    root = folder / "audit"
+    if (
+        "audit_route" not in doc
+        or root.resolve() != root
+        or (root / "accepted.json").exists()
+    ):
+        raise ValueError("未分派预查、目录越界或已经收齐")
+    findings = json.loads((folder / "findings.json").read_bytes())
+    manifest, packets = build(folder, plan, doc, token, findings, sources)
+    if (root / "plan.json").read_bytes() != encode(manifest):
+        raise ValueError("预查计划或首版漂移")
+    if number is not None:
+        name = f"{number:02}"
+        if name not in packets or receipts:
+            raise ValueError("预查包越界或同时收件")
+        seal, _ = notes(root, name, packets[name])
+        print(json.dumps({"seal": seal}))
+        return
+    owners = {
+        r["id"]
+        for r in json.loads((folder / "accepted.json").read_bytes()) + doc["editors"]
+    }
+    records = peer.ordered_receipts(receipts, manifest["tasks"], owners, "预查")
+    issues = []
+    for rec, (name, packet) in zip(records, packets.items(), strict=True):
+        review.coverage(
+            root / f"{name}.md",
+            range(1, len(packet[0].decode().splitlines()) + 1),
+            rec["reads"],
+        )
+        seal, rows = notes(root, name, packet)
+        if rec["result"] != {"seal": seal}:
+            raise ValueError(f"预查包 {name} 交件指纹不符")
+        issues.extend(rows)
+    issues.sort(key=lambda r: (r["path"], r["line"]))
+    data = encode(
+        {
+            "manifest": sha(encode(manifest)),
+            "records": records,
+            "issues": issues,
+        }
+    )
+    report = render(token, sha(data), issues)
+    save(root / "report.md", report)
+    save(root / "accepted.json", data)
+    review.guide(root / "report.md", report.decode())
+    print(f"已验收 {len(records)} 包，{len(issues)} 项；完整审读报告，逐项仲裁。")
+    verify(folder, doc, sha(data), show=True)
+    print(f"若未改稿，确认后 apply {folder} --approve {token} --audit {sha(data)}")
+
+
+def render(initial, token, issues):
+    lines = [f"# 首版 {initial} 预查 {token}；逐项终审，改过旧引不等于解决。"]
+    for row in issues:
+        lines.append(
+            f"{row['id']} {reference(row['path'], row['line'])} {row['quote']} / {row['cite']}：{row['issue']}"
+        )
+    return ("\n".join(lines) + "\n").encode()
+
+
+def verify(folder, doc, token, *, show=False):
+    """应用、登记与历史统计使用同一套封存证据，不从当前工作树猜旧译。"""
+    if "audit_route" not in doc:
+        if token is not None:
+            raise ValueError("本轮无预查")
+        return [], []
+    root = folder / "audit"
+    path = root / "accepted.json"
+    if (
+        not path.is_file()
+        or root.resolve() != root
+        or sha(raw := path.read_bytes()) != token
+    ):
+        raise ValueError(
+            "预查未收齐或指纹不符，请先 audit 并在 apply 加 --audit 已审指纹"
+        )
+    data = json.loads(raw)
+    raw = (root / "plan.json").read_bytes()
+    manifest = json.loads(raw)
+    initial = manifest["preview"]
+    if (
+        sha(raw) != data["manifest"]
+        or not re.fullmatch("[0-9a-f]{64}", initial)
+        or (root / "report.md").read_bytes() != render(initial, token, data["issues"])
+    ):
+        raise ValueError("预查计划或报告漂移")
+    raw = (folder / "previews" / f"{initial}.json").read_bytes()
+    if sha(raw) != initial:
+        raise ValueError("预查首版漂移")
+    first = json.loads(raw)
+    if any(first[k] != doc[k] for k in ("identity", "receipts", "audit_route")):
+        raise ValueError("预查不属于本轮")
+    workers = []
+    for rec, (name, digest) in zip(
+        data["records"], manifest["batches"].items(), strict=True
+    ):
+        material = (root / f"{name}.md").read_bytes()
+        seal = sha(encode([digest, sha((root / f"{name}.tsv").read_bytes())]))
+        if sha(material) != digest or rec["result"] != {"seal": seal}:
+            raise ValueError(f"预查包 {name} 交件漂移")
+        workers.append(
+            {
+                "packet": name,
+                "role": "终审预查",
+                "id": rec["id"],
+                "model": rec["model"],
+                "reworked": False,
+            }
+        )
+    final = {(r["path"], r["line"]): r["before"] for r in first["rows"]}
+    final.update({(r["path"], r["line"]): r["after"] for r in doc["rows"]})
+    retained = [
+        r["id"]
+        for r in data["issues"]
+        if r["quote"] in final.get((r["path"], r["line"]), r["quote"])
+    ]
+    if show:
+        print(
+            f"预查 --audit {token}；终态仍含所引片段，须逐条 --retain 编号 理由：{', '.join(retained) or '无'}"
+        )
+    return workers, retained

@@ -218,8 +218,10 @@ def is_literal(old: str) -> bool:
     return bool(old) and re.escape(old) == old
 
 
-def scan_corpus(groups, bounds, *, labels=None):
+def scan_corpus(groups, bounds, *, labels=None, corpus=None):
     """扫描所有卷，在回放前收齐守卫与归属错误；保留回放所用的同一份 X。"""
+    if corpus is not None:
+        return scan_texts(groups, bounds, corpus, labels=labels)
     return scan_files(
         groups, bounds, tqdm(list(corpus_files()), desc="语料扫描"), labels=labels
     )
@@ -227,6 +229,15 @@ def scan_corpus(groups, bounds, *, labels=None):
 
 def scan_files(groups, bounds, files, *, labels=None):
     """对给定范围检查实际命中。只扫指定卷可验本卷位置，不证明无跨卷命中。"""
+    return scan_texts(groups, bounds, texts(files), labels=labels)
+
+
+def texts(files):
+    for vol, path in files:
+        yield vol, path, path.read_text(encoding="utf-8")
+
+
+def scan_texts(groups, bounds, corpus, *, labels=None):
     patterns = {}
     for section, rows in groups.items():
         for old, _, _ in rows:
@@ -238,8 +249,7 @@ def scan_files(groups, bounds, files, *, labels=None):
     found = {key: set() for key in patterns}
     samples = {key: {} for key in patterns}
     problems, items = [], []
-    for vol, path in files:
-        raw = path.read_text(encoding="utf-8")
+    for vol, path, raw in corpus:
         rel = path.relative_to(ROOT / "index-X/EPUB").as_posix()
         hits = {}
         for key, (pattern, guard) in patterns.items():

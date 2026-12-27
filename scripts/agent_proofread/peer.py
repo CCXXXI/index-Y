@@ -111,6 +111,34 @@ def independent(tips, preview, sources):
             yield tip
 
 
+def ordered_receipts(paths, jobs, owners, role):
+    """逐项核对实际路由、参数和身份；不可与前波共用任务。"""
+    records = []
+    for path in paths:
+        if not path.is_file():
+            raise ValueError(f"{role}缺回执：{path}")
+        chunk = json.loads(path.read_bytes())
+        if not isinstance(chunk, list):
+            raise TypeError(f"{role}回执须为数组")
+        records.extend(chunk)
+    accepted = {}
+    for rec in records:
+        if rec["task"] not in jobs:
+            raise ValueError(f"{role}回执参数或路由不符")
+        i = jobs.index(rec["task"])
+        if i in accepted or rec["id"] in owners:
+            raise ValueError(f"{role}回执或身份重复")
+        for field in ("id", "model"):
+            if not isinstance(rec[field], str) or not rec[field].strip():
+                raise ValueError(f"{role}回执缺少 {field}")
+        owners.add(rec["id"])
+        accepted[i] = rec
+    missing = [str(i + 1) for i in range(len(jobs)) if i not in accepted]
+    if missing:
+        raise ValueError(f"{role}任务缺回执：" + ",".join(missing))
+    return [accepted[i] for i in range(len(jobs))]
+
+
 def submit(folder, plan, packets, manifest, inputs, sources, paths):
     """同一轮只接受一次完整的编辑回执；归并冲突后可由协调者定点重交编辑稿。"""
     root = folder / "packs"
@@ -120,31 +148,8 @@ def submit(folder, plan, packets, manifest, inputs, sources, paths):
             raise ValueError("未启用混合派发")
         return {}
     ledger = root / "received.json"
-    records = []
-    for path in paths or [ledger]:
-        if not path.is_file():
-            raise ValueError("混合派发缺回执，请给 join 提供编辑和复核回执")
-        chunk = json.loads(path.read_bytes())
-        if not isinstance(chunk, list):
-            raise TypeError("编辑回执须为数组")
-        records.extend(chunk)
-    accepted = {}
     owners = {r["id"] for r in json.loads((folder / "accepted.json").read_bytes())}
-    for rec in records:
-        if rec["task"] not in jobs:
-            raise ValueError("编辑回执参数或路由不符")
-        i = jobs.index(rec["task"])
-        if i in accepted or rec["id"] in owners:
-            raise ValueError("编辑回执或身份重复")
-        for field in ("id", "model"):
-            if not isinstance(rec[field], str) or not rec[field].strip():
-                raise ValueError(f"编辑回执缺少 {field}")
-        owners.add(rec["id"])
-        accepted[i] = rec
-    missing = [str(i + 1) for i in range(len(jobs)) if i not in accepted]
-    if missing:
-        raise ValueError("编辑任务缺回执：" + ",".join(missing))
-    ordered = [accepted[i] for i in range(len(jobs))]
+    ordered = ordered_receipts(paths or [ledger], jobs, owners, "编辑")
     raw = encode(ordered)
     digest = sha(raw)
     prior = ledger.is_file()

@@ -17,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
 from agent_proofread import (
+    audit,
     batch,
+    coordination,
     packs,
     peer,
     plan_chunks,
@@ -235,16 +237,18 @@ def publish(stage, doc):
         raise
 
 
-def apply(folder, token, retain=()):
+def apply(folder, token, retain=(), audit_token=None):
     doc = approved(folder, token)
+    _, unchanged = audit.verify(folder, doc, audit_token)
+    required = doc.get("retained", []) + unchanged
     reasons = dict(retain)
     if (
         len(reasons) != len(retain)
-        or set(reasons) != set(doc.get("retained", []))
+        or set(reasons) != set(required)
         or any(not reason.strip() for reason in reasons.values())
     ):
         raise ValueError(
-            f"请对保留原引的增量意见逐条 --retain 编号 理由，勿重复或越界：{doc.get('retained', [])}"
+            f"请对保留原引的意见逐条 --retain 编号 理由，勿重复或越界：{required}"
         )
     plan = frozen(folder)
     if doc["base"] != plan["base"] or doc["code"] != jp_align.vol_code(plan["vol"]):
@@ -269,10 +273,17 @@ def apply(folder, token, retain=()):
         clean()
         if head() != doc["base"] or approved(folder, token) != doc:
             raise ValueError("应用时输入漂移")
+        audit.verify(folder, doc, audit_token)
         publish(stage, doc)
     save(
         folder / "applied.json",
-        encode({"approval": token, **({"retain": reasons} if reasons else {})}),
+        encode(
+            {
+                "approval": token,
+                **({"retain": reasons} if reasons else {}),
+                **({"audit": audit_token} if audit_token else {}),
+            }
+        ),
     )
     print(
         f"全树和 Git 逐行核验通过：{len(doc['rows'])} 行、{len(doc['rules'])} 条规则。"
@@ -324,8 +335,9 @@ def commit(parent, files, message):
 
 def stats(folder):
     """只输出已应用快照的统计口径。历史复盘不以当前工作树或日文替代当时的产物。"""
-    token = json.loads((folder / "applied.json").read_bytes())["approval"]
-    doc = snapshot(folder, token)
+    applied = json.loads((folder / "applied.json").read_bytes())
+    doc = snapshot(folder, applied["approval"])
+    workers, unchanged = audit.verify(folder, doc, applied.get("audit"))
     raw = (folder / "plan.json").read_bytes()
     plan = json.loads(raw)
     receipts = (folder / "accepted.json").read_bytes()
@@ -350,6 +362,7 @@ def stats(folder):
             "pack": {},
             "seal": {},
             "join": {},
+            "audit": {},
             "check": {},
             "context": {},
             "lookup": {},
@@ -372,7 +385,7 @@ def stats(folder):
                 "--index",
             ],
             "groups": {
-                "validation": ["check", "seal", "join", "preview", "delta"],
+                "validation": ["check", "seal", "join", "audit", "preview", "delta"],
                 "query": ["context", "lookup"],
             },
         },
@@ -397,7 +410,7 @@ def stats(folder):
             "packs/*/edits.tsv",
             "packs/*/decisions.json",
         ],
-        "edit_flags": ["--set", "--retry"],
+        "edit_flags": ["--set", "--retry", "--repair"],
         "artifact": {
             "code": doc["code"],
             "characters": plan["chars"],
@@ -405,7 +418,12 @@ def stats(folder):
             "packages": doc.get("packages", 0),
             **(
                 {
-                    "editors": doc["editors"],
+                    "editors": doc["editors"] + workers,
+                    **(
+                        {"audit_retained": len(unchanged)}
+                        if "audit_route" in doc
+                        else {}
+                    ),
                     "tips": len(doc["tips"]),
                     "peer_proposed": sum("new" in tip for tip in doc["tips"]),
                     "peer_added": len(doc.get("peer_added", [])),
@@ -468,11 +486,13 @@ def show_commit(folder, doc, token, message, models, full):
 
 
 def finish(folder, models, do_commit, *, full=False):
-    token = json.loads((folder / "applied.json").read_bytes())["approval"]
+    applied = json.loads((folder / "applied.json").read_bytes())
+    token = applied["approval"]
     doc = approved(folder, token)
+    workers, _ = audit.verify(folder, doc, applied.get("audit"))
     base = doc["base"]
     code = doc["code"]
-    models = list(dict.fromkeys(models + doc["models"]))
+    models = list(dict.fromkeys(models + doc["models"] + [r["model"] for r in workers]))
     if any(not m.strip() or re.search(r"[|`\r\n]", m) for m in models):
         raise ValueError("模型名无效")
     n = sum(jp_align.vol_code(h["path"]) == code for h in doc["hits"])
@@ -631,6 +651,18 @@ def has_query(args):
 
 
 def read_stage(args, folder, plan, sources):
+    if args.stage == "lookup" and args.claim is not None:
+        if not args.full or not args.scope:
+            raise ValueError("登记扩查须同时指定 --scope 和 --full")
+        _, _, packets, _ = packs.layout(folder, plan)
+        packet = packets.get(f"{args.claim:02}")
+        if packet is None:
+            raise ValueError("扩查包号越界")
+        packet.verify(folder / "packs")
+        args.scope = coordination.claim(
+            folder / "packs", packet, plan, sources, args.scope
+        )
+
     def query(state=None, decisions=None):
         used = 0
         if args.reports:
@@ -709,6 +741,7 @@ def main():
         ("pack", "从空白整卷表创建或核对独立审读包，不派发任务"),
         ("seal", "确认已完整审读并交回指定包；改动后需重新交回"),
         ("join", "仅接受全套交件，归并并联合预览，通过后移交整卷表"),
+        ("audit", "按首版交回预查意见，或收齐预查回执并按位置列出仲裁证据"),
     ):
         cmd = stages.add_parser(stage, help=help_text, description=help_text)
         cmd.add_argument("folder", type=Path, help="collect 成功的轮次目录")
@@ -721,11 +754,20 @@ def main():
             )
         elif stage == "join":
             cmd.add_argument(
+                "--repair", type=Path, help="按本轮冲突指纹一次返修并重验相关包"
+            )
+            cmd.add_argument("--audit", help="按指定路由同步生成独立终审预查任务")
+            cmd.add_argument(
                 "receipts",
                 type=Path,
                 nargs="*",
                 help="混合编辑的回执数组；收齐后冲突返修不用重传",
             )
+        elif stage == "audit":
+            cmd.add_argument(
+                "receipts", type=Path, nargs="*", help="预查回执数组，全部收齐后传入"
+            )
+            cmd.add_argument("--seal", type=int, help="只核验本人预查包并返回交件指纹")
         elif stage == "seal":
             cmd.add_argument("number", type=int, help="已审包号")
             cmd.add_argument(
@@ -865,6 +907,11 @@ def main():
             )
         elif stage == "lookup":
             cmd.add_argument(
+                "--claim",
+                type=int,
+                help="写者包号：认领 --scope 跨卷扩查；不影响本地裁决",
+            )
+            cmd.add_argument(
                 "words", nargs="*", help="本轮已索引的中文引文、词或日文锚点"
             )
         elif stage == "context":
@@ -876,6 +923,7 @@ def main():
         elif stage == "preview":
             cmd.add_argument("--since", help="与本轮已审预览指纹对比，另生成 delta.md")
         elif stage == "apply":
+            cmd.add_argument("--audit", help="已审全的预查报告对应的收件指纹")
             cmd.add_argument(
                 "--retain",
                 nargs=2,
@@ -942,7 +990,7 @@ def main():
             ):
                 raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
             if args.stage == "apply":
-                return apply(folder, args.approve, args.retain)
+                return apply(folder, args.approve, args.retain, args.audit)
             if args.stage == "finish":
                 return finish(folder, args.model, args.commit, full=args.full)
             sources = review.Sources()
@@ -952,7 +1000,35 @@ def main():
             if args.stage == "seal":
                 return packs.seal(folder, plan, sources, args.number, audit=args.peer)
             if args.stage == "join":
-                return packs.join(folder, plan, sources, args.receipts)
+                return packs.join(
+                    folder,
+                    plan,
+                    sources,
+                    args.receipts,
+                    request=args.repair,
+                    route=args.audit,
+                )
+            if args.stage == "audit":
+                token = sha((folder / "preview.json").read_bytes())
+                return audit.collect(
+                    folder,
+                    plan,
+                    sources,
+                    approved(folder, token),
+                    token,
+                    args.seal,
+                    args.receipts,
+                )
+            if (
+                args.stage in ("preview", "check", "collect")
+                and (folder / "joined.json").is_file()
+            ):
+                doc = json.loads((folder / "preview.json").read_bytes())
+                if "audit_route" in doc:
+                    ledger = folder / "audit/accepted.json"
+                    if not ledger.is_file():
+                        raise ValueError("预查未收齐，保留归并首版，只读审阅")
+                    audit.verify(folder, doc, sha(ledger.read_bytes()))
             if args.stage == "preview":
                 return batch.preview(folder, plan, args.since, sources=sources)
             budget = read_stage(args, folder, plan, sources)

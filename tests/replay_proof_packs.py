@@ -190,6 +190,54 @@ def sweep_coverage(folder, plan, state, sources):
     return seen, set(assigned), len(pages)
 
 
+def audit_coverage(folder, plan, findings, sources, first, token, original):
+    """先按首版生成并核对实际派发材料，再用终稿量覆盖；不将覆盖解释为检出。"""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(review, "ROOT", ROOT)
+        manifest, packets = run.audit.build(
+            folder,
+            plan,
+            first | {"audit_route": first.get("audit_route", "offline")},
+            token,
+            findings,
+            sources,
+        )
+    assert len(manifest["tasks"]) == len(packets)
+    main = Counter()
+    for raw, positions in packets.values():
+        refs = re.findall(r"^\* ([^\t\n]+)\t", raw.decode(), re.MULTILINE)
+        assert Counter(refs) == Counter(positions.keys())
+        main.update((p, n) for p, n, _, _ in positions.values())
+    assert all(n == 1 for n in main.values())
+    assigned = set(main)
+    initial = {(r["path"], r["line"]): r["after"] for r in first["rows"]}
+    assert initial.keys() <= assigned
+    reported = {}
+    for i, f in enumerate(findings, 1):
+        line = first["correct"].get(str(i), {}).get("line", f["line"])
+        reported[str(i)] = f"{plan['vol']}/OEBPS/Text/{f['file']}", line
+    assert set(reported.values()) <= assigned
+    tips = {t["id"]: (t["path"], t["line"]) for t in first.get("tips", [])}
+    assert set(tips.values()) <= assigned
+    final = {(r["path"], r["line"]): r["after"] for r in original["rows"]}
+    added = final.keys() - initial.keys()
+    return {
+        "packets": len(packets),
+        "positions": len(assigned),
+        "revoked": sum(
+            reported[i] in assigned
+            for i in original["rejected"].keys() - first["rejected"].keys()
+        ),
+        "withdrawn": len(initial.keys() - final.keys()),
+        "rewritten": sum(
+            initial[key] != final[key] for key in final.keys() & initial.keys()
+        ),
+        "retained": sum(tips[i] in assigned for i in original.get("retained", [])),
+        "added": len(added),
+        "added_covered": len(added & assigned),
+    }
+
+
 def handoff(folder, stage, plan, state, findings, sources, parallel, original):
     """归并时的包内稿、实际回执和审读材料须能重建原始首版，不能拿终稿倒推。"""
     stage.mkdir()
@@ -255,6 +303,9 @@ def handoff(folder, stage, plan, state, findings, sources, parallel, original):
     added = main_rows(original) - main_rows(doc)
     return {
         "handoff": token,
+        "preflight_scope": audit_coverage(
+            folder, plan, findings, sources, doc, token, original
+        ),
         "editors": len(records),
         "tips": len(tips),
         "peer_proposed": sum("new" in tip for tip in tips),
@@ -349,6 +400,13 @@ def replay(folder, fix, tmp, patch):
     if "editors" in original:
         trace = json.loads((folder / "joined.json").read_bytes())
         parallel = {key: trace[key] for key in ("editors", "tips", "receipts")}
+        if "audit_route" in trace:
+            parallel["audit_route"] = trace["audit_route"]
+            run.audit.verify(
+                folder,
+                original,
+                json.loads((folder / "applied.json").read_bytes())["audit"],
+            )
         initial = handoff(
             folder, tmp / "handoff", plan, state, findings, sources, parallel, original
         )

@@ -10,7 +10,7 @@ from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
-from agent_proofread import peer, progress, reports, scope, sheet
+from agent_proofread import audit, peer, progress, reports, scope, sheet
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -478,7 +478,7 @@ def changes(
     return hits, rows, sha(after.encode())
 
 
-def simulate(folder, doc, sources, tables, *, on_overlap=None, refs=None):
+def simulate(folder, doc, sources, tables, *, on_overlap=None, refs=None, corpus=None):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp) / "rules"
         groups, bounds, rules, files = candidates(tables, doc, stage)
@@ -510,7 +510,7 @@ def simulate(folder, doc, sources, tables, *, on_overlap=None, refs=None):
             if refs
             else None
         )
-        items, problems = ar.scan_corpus(groups, bounds, labels=labels)
+        items, problems = ar.scan_corpus(groups, bounds, labels=labels, corpus=corpus)
         fallback = check_spots(
             items,
             problems,
@@ -648,11 +648,13 @@ def preview(
             last = json.loads((folder / "preview.json").read_bytes())
             if any(
                 last.get(k) != trace.get(k)
-                for k in ("editors", "tips", "receipts", "peer_added")
+                for k in ("editors", "tips", "receipts", "peer_added", "audit_route")
             ):
                 raise ValueError("归并记录与原交件不符")
             peer.verify_receipts(folder, trace)
         if "editors" in trace:
+            if "audit_route" in trace:
+                result["audit_route"] = trace["audit_route"]
             result["editors"] = trace["editors"]
             result["receipts"] = trace["receipts"]
             result["models"] = list(
@@ -684,15 +686,24 @@ def preview(
     save(folder / "preview.json", raw)
     if receipt_dir is not None:
         return
-    guide_preview(folder, token, header, materials, since)
+    guide_preview(folder, token, header, materials, since, result)
 
 
-def guide_preview(folder, token, header, materials, since):
+def guide_preview(folder, token, header, materials, since, doc):
     print(header)
     report = "preview.md" if since is None else "delta.md"
     guide(folder / report, materials[report].decode())
     print(f"修改后 preview {folder} --since {token}")
-    print(f"确认后 apply {folder} --approve {token}")
+    suffix = ""
+    if "audit_route" in doc:
+        ledger = folder / "audit/accepted.json"
+        if not ledger.is_file():
+            print(f"预查未收齐，先审读首版。收齐后 audit {folder} 预查回执…")
+            return
+        digest = sha(ledger.read_bytes())
+        audit.verify(folder, doc, digest, show=True)
+        suffix = f" --audit {digest}"
+    print(f"确认后 apply {folder} --approve {token}{suffix}")
 
 
 def input_id(folder):
