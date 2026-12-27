@@ -37,8 +37,9 @@ def decisions(folder, plan, sources=None, *, partial=False, edited=None):
     doc = json.loads((folder / "decisions.json").read_bytes())
     if doc.keys() - {"accept", "reject", "replace", "correct", "bounds", "locate"}:
         raise ValueError("未知裁决字段")
+    sources = sources or Sources()
     tables, refs = sheet.read(
-        folder, plan, doc, findings, sources=sources or Sources(), edited=edited
+        folder, plan, doc, findings, sources=sources, edited=edited
     )
     yes, no = doc["accept"], doc["reject"]
     if (
@@ -79,7 +80,7 @@ def decisions(folder, plan, sources=None, *, partial=False, edited=None):
         ):
             raise ValueError("校正引文不能为空")
         f.update(changes)
-    vf.verify(plan["vol"], findings, JP)
+    vf.verify(plan["vol"], findings, JP, sources.aligned)
     models = list(dict.fromkeys(r["model"] for r in records))
     return findings, doc, models, tables, refs
 
@@ -221,9 +222,9 @@ def check_local(plan, findings, doc, tables, refs, sources):
         raise ValueError("本地核验失败（全语料扫描前）：\n" + "\n".join(problems))
 
 
-def check(folder, plan, *, edited=None):
+def check(folder, plan, *, edited=None, sources=None):
     """允许未裁决项，仅检查已有输入；不扫描全库、不写预览。"""
-    sources = Sources()
+    sources = sources or Sources()
     findings, doc, _, tables, refs = decisions(
         folder, plan, sources, partial=True, edited=edited
     )
@@ -477,14 +478,14 @@ def attribute(result, findings, doc, plan, sources):
             raise ValueError(f"发现 {i} 对应引文未改或来源不符，核对候选和编号")
 
 
-def preview(folder, plan, since=None):
+def preview(folder, plan, since=None, *, sources=None, require_progress=False):
     inputs = input_id(folder)
     identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
     previous = reports.snapshot(folder, since, identity) if since is not None else None
-    sources = Sources()
+    sources = sources or Sources()
     findings, doc, models, tables, refs = decisions(folder, plan, sources)
     check_local(plan, findings, doc, tables, refs, sources)
-    if (folder / "progress.json").exists():
+    if require_progress or (folder / "progress.json").exists():
         progress.load(folder, plan).require_complete()
     code = jp_align.vol_code(plan["vol"])
     result = simulate(folder, doc, sources, tables)

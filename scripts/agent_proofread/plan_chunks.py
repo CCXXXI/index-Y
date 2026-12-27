@@ -198,7 +198,13 @@ def main() -> int:
 
 
 def make_plan(
-    volume, target_chars, overlap, folder: Path | None = None, *, verify=False
+    volume,
+    target_chars,
+    overlap,
+    folder: Path | None = None,
+    *,
+    verify=False,
+    aligned=None,
 ):
     """命令行与整轮入口共用一份切块、任务和模板。复验只比对，不重写材料。"""
     if (target_chars is not None and target_chars <= 0) or overlap < 0:
@@ -206,9 +212,9 @@ def make_plan(
     vol, text_dir = resolve_text_dir(volume)
     files = content_files(text_dir)
     code = jp_align.vol_code(vol)
-    aligned_dir = (
-        jp_align.aligned_vols(ROOT.parent / "index-jp").get(code) if code else None
-    )
+    if aligned is None:
+        aligned = jp_align.aligned_vols(ROOT.parent / "index-jp") if code else {}
+    aligned_dir = aligned.get(code) if code else None
     target = target_chars or (12000 if aligned_dir else 15000)
     chunks = plan(files, target)
     if not chunks:

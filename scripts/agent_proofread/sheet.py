@@ -10,12 +10,40 @@ from agent_proofread import signals
 HEADER = "来源\t旧\t新\t引文\t理由"
 
 
+def show_index(raw):
+    """恢复物理行号；不展开简写，也不替代预览中的依据和实际落点。"""
+
+    def brief(value):
+        return value if len(value) <= 16 else value[:8] + "…" + value[-7:]
+
+    print("# edits.tsv 行号 来源 旧→新（节选）")
+    for n, line in enumerate(raw.decode("utf-8-sig").splitlines()[1:], 2):
+        key, *fields = line.split("\t")
+        if len(fields) == 4:
+            print(n, key, f"{brief(fields[0])}→{brief(fields[1])}")
+        else:
+            print(n, key)
+
+
+def check_rows(rows, parse):
+    """同一层的独立行一次报全；有错时不向后续核验提供残表。"""
+    errors = []
+    for row in rows:
+        try:
+            parse(*row)
+        except ValueError as exc:
+            errors.append(str(exc))
+    if errors:
+        raise ValueError("\n".join(errors))
+
+
 def revise(raw, changes):
     """只改指定快照的五列候选，不增删行，也不改来源、顺序、BOM 和行尾。"""
     columns = {"old": 1, "new": 2, "cite": 3, "reason": 4}
     lines = raw.decode().splitlines(keepends=True)
     seen = set()
-    for number, field, value in changes:
+
+    def change(number, field, value):
         if not re.fullmatch(r"[1-9][0-9]*", number) or not 2 <= int(number) <= len(
             lines
         ):
@@ -34,6 +62,8 @@ def revise(raw, changes):
         seen.add((number, field))
         cells[columns[field]] = value
         lines[index] = "\t".join(cells) + line[len(body) :]
+
+    check_rows(changes, change)
     return "".join(lines).encode()
 
 
@@ -140,7 +170,9 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
     if not code:
         raise ValueError("无法解析编辑表主卷码")
     drafts = None
-    for n, line in enumerate(lines[1:], 2):
+
+    def parse(n, line):
+        nonlocal drafts
         where = f"edits.tsv:{n}"
         key, *fields = line.split("\t")
         if key.startswith("?"):
@@ -148,7 +180,7 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
                 raise ValueError(f"{where} 待查位置须附说明")
             rel, number = position(plan, key[1:], where)
             choices.setdefault("pending", []).append((rel, number, fields[0]))
-            continue
+            return
         if key.startswith("!") and not fields:
             if drafts is None:
                 drafts = signals.scan(plan, sources).drafts
@@ -168,12 +200,12 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
                 origins[old] = "P"
                 refs[code, old] = f"{where} {anchor} {note}"
                 choices.setdefault("targets", {})[plan["vol"], old] = (rel, lineno)
-            continue
+            return
         if re.fullmatch(r"-[1-9][0-9]*", key) and len(fields) == 1:
             if key[1:] in choices["reject"]:
                 raise ValueError(f"{where} 重复不采：{key}")
             choices["reject"][key[1:]] = fields[0]
-            continue
+            return
         if len(fields) != 4:
             raise ValueError(f"{where} 需要五列候选，或 -编号<TAB>不采理由")
         origin, sep, section = key.partition("@")
@@ -217,6 +249,8 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
         rows.append((old, new, note))
         origins[old] = origin
         refs[section, old] = f"{where} @{address} {note}" if address else where
+
+    check_rows(enumerate(lines[1:], 2), parse)
     choices["accept"] = sorted(accepted)
     # 与分卷文件走相同的表序；表内严格保留编辑次序。
     return {k: tables[k] for k in sorted(tables, key=Path)}, refs

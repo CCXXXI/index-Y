@@ -135,7 +135,7 @@ def main() -> int:
     return 0
 
 
-def verify(vol: str, findings: list[dict], jp_root: Path) -> None:
+def verify(vol: str, findings: list[dict], jp_root: Path, aligned=None) -> None:
     code = jp_align.vol_code(vol)
     assert code is not None  # vol 来自 resolve_vol，必含卷码
     for i, finding in enumerate(findings, 1):
@@ -152,10 +152,12 @@ def verify(vol: str, findings: list[dict], jp_root: Path) -> None:
     y_dir = ROOT / "EPUB" / vol
     x_dir = ROOT / "index-X" / "EPUB" / vol
     jp = jp_corpus(jp_root, vol) if any(f.get("jp_evidence") for f in findings) else ""
+    if aligned is None:
+        aligned = jp_align.aligned_vols(jp_root)
     if jp:
         # pass 卷并入行号对齐语料（子代理行号直读引文同样逐字可验）
-        jp += "\n" + jp_align.aligned_corpus(jp_root, code)
-    aligned_dir = jp_align.aligned_vols(jp_root).get(code)
+        jp += "\n" + jp_align.aligned_corpus(jp_root, code, aligned)
+    aligned_dir = aligned.get(code)
     paired = {}
 
     line_cache: dict[str, list[str]] = {}

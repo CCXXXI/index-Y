@@ -7,9 +7,10 @@ import re
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date as day
 from pathlib import Path
+from time import perf_counter_ns
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -77,16 +78,22 @@ def prepare(args):
     plan_chunks.show(plan)
 
 
-def frozen(folder):
+def frozen(folder, sources=None):
     plan = json.loads((folder / "plan.json").read_bytes())
     if head() != plan["base"]:
         raise ValueError("校对基线已变化")
     clean()
     code = jp_align.vol_code(plan["vol"])
-    if source_id([code]) != plan["original"]:
+    sources = sources or review.Sources()
+    if source_id([code], sources) != plan["original"]:
         raise ValueError("日文原文或对齐材料已变化")
     rebuilt = plan_chunks.make_plan(
-        plan["vol"], plan["target"], plan["overlap"], folder, verify=True
+        plan["vol"],
+        plan["target"],
+        plan["overlap"],
+        folder,
+        verify=True,
+        aligned=sources.aligned,
     )
     if plan != dict(rebuilt, base=plan["base"], original=plan["original"]):
         raise ValueError("计划、模板或阅读材料漂移")
@@ -295,7 +302,8 @@ def stats(folder):
     """只输出已应用快照的统计口径。历史复盘不以当前工作树或日文替代当时的产物。"""
     token = json.loads((folder / "applied.json").read_bytes())["approval"]
     doc = snapshot(folder, token)
-    plan = json.loads((folder / "plan.json").read_bytes())
+    raw = (folder / "plan.json").read_bytes()
+    plan = json.loads(raw)
     receipts = (folder / "accepted.json").read_bytes()
     if sha(encode(plan) + receipts) != doc["identity"]:
         raise ValueError("计划或回执与批准预览不符")
@@ -309,17 +317,36 @@ def stats(folder):
     return {
         "owners": owners,
         "directory": folder.name,
+        "fingerprint": sha(raw),
         "program": Path(__file__).relative_to(ROOT).as_posix(),
         "actions": {
             "collect": {},
             "check": {},
+            "context": {},
+            "lookup": {},
             "preview": {"--since": "delta"},
             "apply": {},
             "finish": {"--commit": "commit"},
         },
+        "followups": {"check": {"--preview": "preview"}},
+        "wait": {
+            "between": ["collect", "apply"],
+            "groups": {
+                "validation": ["check", "preview", "delta"],
+                "query": ["context", "lookup"],
+            },
+        },
+        "success": {
+            "check": [
+                r"局检通过：\d+ 条候选；.*",
+                rf".*[/\\]{re.escape(folder.name)}/review\.md（未审批次 \d+；.*",
+                r"待裁决 \d+ 项；待查 \d+ 处。",
+                r"编辑表：--sheet [a-f0-9]{64}",
+            ],
+        },
         "milestones": ["collect", "preview", "apply", "commit"],
         "edits": ["edits.tsv", "decisions.json", "candidates/*.tsv"],
-        "edit_flags": ["--set"],
+        "edit_flags": ["--set", "--retry"],
         "artifact": {
             "code": doc["code"],
             "characters": plan["chars"],
@@ -454,20 +481,56 @@ def finish(folder, models, do_commit, *, full=False):
     clean()
 
 
-def check(args, folder, plan, query):
+def retry_changes(folder, token, inputs, changes, drops):
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise ValueError("草稿须为完整指纹")
+    path = folder / "drafts" / f"{token}.json"
+    if not path.is_file() or sha(data := path.read_bytes()) != token:
+        raise ValueError("草稿不存在或指纹不符")
+    draft = json.loads(data)
+    if draft["inputs"] != inputs:
+        raise ValueError("草稿基线指纹不符，请核对当前输入和编辑表行号")
+    cells = {(n, key): value for n, key, value in draft["changes"]}
+    # 允许覆盖上批的值；本批同一格不能同时撤销、重填或多次赋值。
+    fields = [(n, key) for n, key, _ in changes] + [tuple(pair) for pair in drops]
+    if len(set(fields)) != len(fields):
+        raise ValueError("重试含重复字段")
+    for n, key in drops:
+        if (n, key) not in cells:
+            raise ValueError(f"草稿中没有 edits.tsv:{n} {key}")
+        del cells[n, key]
+    cells.update({(n, key): value for n, key, value in changes})
+    return [(n, key, value) for (n, key), value in cells.items()]
+
+
+def check(args, folder, plan, query, *, sources=None):
     inputs = batch.input_id(folder)
     path = folder / "edits.tsv"
     edited = None
-    if args.changes:
+    changes = args.changes or []
+    if args.retry is not None:
+        changes = retry_changes(folder, args.retry, inputs, changes, args.drop)
+    if changes:
         original = path.read_bytes()
-        if sha(original) != args.sheet:
+        if args.retry is None and sha(original) != args.sheet:
             raise ValueError("编辑表指纹不符，请核对当前行号和内容")
-        edited = sheet.revise(original, args.changes)
-    findings, doc = batch.check(folder, plan, edited=edited)
-    state = progress.load(folder, plan)
-    state.confirm(args.done)
-    query(state, doc)
-    if args.done or args.changes:
+        edited = sheet.revise(original, changes)
+    try:
+        findings, doc = batch.check(folder, plan, edited=edited, sources=sources)
+        state = progress.load(folder, plan)
+        state.confirm(args.done)
+        query(state, doc)
+    except ValueError, SystemExit:
+        if edited is not None and inputs == batch.input_id(folder):
+            raw = encode({"inputs": inputs, "changes": changes})
+            token = sha(raw)
+            (folder / "drafts").mkdir(exist_ok=True)
+            save(folder / "drafts" / f"{token}.json", raw)
+            print(
+                f"字段未写入。复用 {len(changes)} 格：--retry {token} 后用 --set 改错格或 --drop 行号 字段 撤销，确认和查询另传。"
+            )
+        raise
+    if args.done or edited is not None:
         if batch.input_id(folder) != inputs:
             raise ValueError("局检期间输入漂移，未更新进度或编辑表")
         if edited is not None:
@@ -479,14 +542,24 @@ def check(args, folder, plan, query):
                 if edited is not None and path.read_bytes() == edited:
                     save(path, original)
                 raise
-    if args.changes:
-        print(f"已更新 {len(args.changes)} 个字段，须重新预览。")
+    if edited is not None:
+        print(f"已更新 {len(changes)} 个字段，须重新预览。")
     state.show(findings, doc)
 
 
-def read_stage(args, folder, plan):
+def has_query(args):
+    return bool(
+        args.words
+        or args.contrast
+        or args.positions
+        or args.find is not None
+        or args.rules is not None
+    )
+
+
+def read_stage(args, folder, plan, sources):
     def query(state=None, decisions=None):
-        if args.words or args.contrast or args.positions:
+        if has_query(args):
             review.query(
                 folder,
                 args.words,
@@ -494,19 +567,44 @@ def read_stage(args, folder, plan):
                 args.around,
                 args.report,
                 args.contrast,
-                seen=state.seen(plan, decisions) if state and not args.full else None,
+                seen=state.seen(plan, decisions, sources=sources)
+                if state and not args.full
+                else None,
+                sources=sources,
+                find=args.find,
+                vol=None if args.all_volumes else plan["vol"],
+                rules=args.rules,
             )
 
     if args.stage == "check":
-        return check(args, folder, plan, query)
+        return check(args, folder, plan, query, sources=sources)
     if args.stage == "collect":
-        review.collect(folder, plan, args.receipts, args.needles)
+        review.collect(folder, plan, args.receipts, args.needles, sources=sources)
     if (folder / "progress.json").exists():
         state = progress.load(folder, plan)
         if args.stage == "collect":
             review.guide_batches(folder, state.batches, state.done)
         return query(state)
     return query()
+
+
+@contextmanager
+def stage_result(folder, name, fingerprint):
+    """记录实际执行的阶段；合并命令仍只有一个外部工具窗口。"""
+    start = perf_counter_ns()
+    status = "error"
+    try:
+        yield
+        status = "ok"
+    finally:
+        elapsed = (perf_counter_ns() - start) // 1_000_000
+        # 只读查询的标准输出可直接与保存的查询正文对拍。
+        stream = sys.stderr if name in ("context", "lookup") else sys.stdout
+        print(
+            f"@stage {folder.name} {name} {status} {elapsed} {fingerprint}",
+            file=stream,
+            flush=True,
+        )
 
 
 def main():
@@ -530,6 +628,13 @@ def main():
             cmd.add_argument(
                 "--around", type=int, default=2, help="基线前后各补几行，默认 2"
             )
+            cmd.add_argument("--find", help="按正则查本卷 X/Y 基线原始行，合并命中邻文")
+            cmd.add_argument(
+                "--all-volumes", action="store_true", help="将 --find 扩至全卷"
+            )
+            cmd.add_argument(
+                "--rules", help="按正则查所有现行规则表原始行（含说明和禁用行）"
+            )
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument(
                 "--full", action="store_true", help="展开已确认读件中的重复位置"
@@ -551,6 +656,12 @@ def main():
                 )
         if stage in ("collect", "check"):
             cmd.add_argument(
+                "--inline",
+                dest="report",
+                action="store_false",
+                help="短查询直接显示，不生成查询报告",
+            )
+            cmd.add_argument(
                 "--lookup",
                 dest="words",
                 nargs="+",
@@ -567,9 +678,32 @@ def main():
             )
         elif stage == "check":
             cmd.description = (
-                "局检已写候选，列出待裁决与待查位置；不扫描全库，不生成预览。"
+                "局检已写候选，列出待裁决与待查位置；默认不扫描全库，不生成预览。"
             )
-            cmd.add_argument("--sheet", help="改字段时须指定当前 edits.tsv 的 SHA-256")
+            cmd.add_argument(
+                "--index",
+                action="store_true",
+                help="附当前编辑表的物理行号、来源和旧新节选",
+            )
+            base = cmd.add_mutually_exclusive_group()
+            base.add_argument("--sheet", help="改字段时须指定当前 edits.tsv 的 SHA-256")
+            base.add_argument(
+                "--retry", help="复用局检失败的字段草稿指纹，--set 只补改动的格子"
+            )
+            cmd.add_argument(
+                "--drop",
+                action="append",
+                default=[],
+                nargs=2,
+                metavar=("行号", "字段"),
+                help="重试时撤销草稿中的单格修改，保留基线原值",
+            )
+            cmd.add_argument(
+                "--preview",
+                action="store_true",
+                help="局检成功后接做整批预览，复用本次基线核验",
+            )
+            cmd.add_argument("--since", help="与 --preview 同用，对比指定已审预览指纹")
             cmd.add_argument(
                 "--set",
                 dest="changes",
@@ -622,25 +756,50 @@ def main():
     folder = args.folder.resolve(strict=True)
     if folder.parent != ROUNDS:
         raise ValueError("不属于本仓库的校对轮次目录")
-    if args.stage == "check" and bool(args.changes) != (args.sheet is not None):
-        p.error("--sheet 与 --set 须同时指定")
-    if args.stage in (*reading, "preview"):
-        if args.stage == "lookup" and not args.words and not args.contrast:
-            p.error("lookup 需要查询词或 --contrast")
-        plan = frozen(folder)
-        try:
-            if args.stage == "preview":
-                return batch.preview(folder, plan, args.since)
-            return read_stage(args, folder, plan)
-        finally:
-            path = folder / "edits.tsv"
-            if args.stage in ("check", "preview") and path.is_file():
-                print(f"编辑表：--sheet {sha(path.read_bytes())}")
-    if args.stage == "apply":
-        return apply(folder, args.approve)
+    if args.stage == "check":
+        if args.drop and args.retry is None:
+            p.error("--drop 须与 --retry 同用")
+        if args.retry is None and bool(args.changes) != (args.sheet is not None):
+            p.error("--sheet 与 --set 须同时指定")
+        if args.since is not None and not args.preview:
+            p.error("check --since 须同时指定 --preview")
     if args.stage == "stats":
         return print(json.dumps(stats(folder)))
-    return finish(folder, args.model, args.commit, full=args.full)
+    if args.stage in reading and args.all_volumes and args.find is None:
+        p.error("--all-volumes 须与 --find 同用")
+    if args.stage == "lookup" and not has_query(args):
+        p.error("lookup 需要查询词、--contrast、--context、--find 或 --rules")
+    name = args.stage
+    if name == "finish" and args.commit:
+        name = "commit"
+    if name == "preview" and args.since is not None:
+        name = "delta"
+    fingerprint = sha((folder / "plan.json").read_bytes())
+    try:
+        with stage_result(folder, name, fingerprint):
+            if args.stage == "apply":
+                return apply(folder, args.approve)
+            if args.stage == "finish":
+                return finish(folder, args.model, args.commit, full=args.full)
+            sources = review.Sources()
+            plan = frozen(folder, sources)
+            if args.stage == "preview":
+                return batch.preview(folder, plan, args.since, sources=sources)
+            read_stage(args, folder, plan, sources)
+        if args.stage == "check" and args.preview:
+            with stage_result(
+                folder, "delta" if args.since is not None else "preview", fingerprint
+            ):
+                batch.preview(
+                    folder, plan, args.since, sources=sources, require_progress=True
+                )
+    finally:
+        path = folder / "edits.tsv"
+        if args.stage in ("check", "preview") and path.is_file():
+            raw = path.read_bytes()
+            if args.stage == "check" and args.index:
+                sheet.show_index(raw)
+            print(f"编辑表：--sheet {sha(raw)}")
 
 
 if __name__ == "__main__":

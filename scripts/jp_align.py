@@ -82,7 +82,9 @@ def exempt_vols(jp_root: str | Path) -> set[str]:
         return {code for line in f if (code := line.partition("#")[0].strip())}
 
 
-def aligned_vols(jp_root: Path, *, required: bool = False) -> dict[str, Path]:
+def aligned_vols(
+    jp_root: Path, *, required: bool = False, pages=None
+) -> dict[str, Path]:
     """只使用有原文且单元齐全的 pass 卷；门禁不允许降级为检索。"""
     mf = jp_root / ".cache" / "bw_aligned" / "manifest.json"
     if not required and not mf.exists():
@@ -92,7 +94,8 @@ def aligned_vols(jp_root: Path, *, required: bool = False) -> dict[str, Path]:
         isinstance(record, dict) for record in m.values()
     ):
         raise ValueError(f"{mf} 格式错误，请重建对齐")
-    pages = original_pages(jp_root)
+    if pages is None:
+        pages = original_pages(jp_root)
     result = {}
     for vol, record in m.items():
         if record.get("status") != "pass":
@@ -167,9 +170,11 @@ def locate(lines: list[str], anchors: list[str]) -> int | None:
     return None
 
 
-def aligned_corpus(jp_root: Path, vol: str) -> str:
+def aligned_corpus(jp_root: Path, vol: str, aligned=None) -> str:
     """全卷对齐剥标签文本拼接（供 jp 引文逐字核验语料并入）；非 pass 卷返回 ""。"""
-    d = aligned_vols(jp_root).get(vol)
+    if aligned is None:
+        aligned = aligned_vols(jp_root)
+    d = aligned.get(vol)
     if d is None:
         return ""
     parts = []

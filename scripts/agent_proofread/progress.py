@@ -40,7 +40,7 @@ class Progress:
                 if number not in decided:
                     yield i, int(number), item
 
-    def seen(self, plan, doc=None):
+    def seen(self, plan, doc=None, *, sources=None):
         shown = self.queries.copy()
         for i in self.done:
             shown.update(self.batches[i - 1]["shown"])
@@ -51,7 +51,11 @@ class Progress:
                 findings = json.loads((self.folder / "findings.json").read_bytes())
                 try:
                     sheet.read(
-                        self.folder, plan, doc, findings, sources=review.Sources()
+                        self.folder,
+                        plan,
+                        doc,
+                        findings,
+                        sources=sources or review.Sources(),
                     )
                 except ValueError as exc:
                     print(f"编辑表未通过解析，不折叠已审证据：{exc}")

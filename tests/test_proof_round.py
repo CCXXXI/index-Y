@@ -51,6 +51,9 @@ def run(root, *args, error=None):
         assert result.returncode and error in log, log
     else:
         assert not result.returncode, log
+        if args[0] in ("context", "lookup"):
+            assert f"@stage {Path(args[1]).name} {args[0]} ok " in result.stderr
+            return result.stdout
     return log
 
 
@@ -192,11 +195,16 @@ def test_replay_round(repo):
     findings.append({**findings[0], "quote": "旧词"})
     path = folder / "one.json"
     dump(path, [a])
-    run(repo, "collect", folder, path, error="缺块")
+    partial = run(repo, "collect", folder, path, error="缺块")
     assert not (folder / "review.md").exists()
     path = folder / "two.json"
     dump(path, [b])
-    run(repo, "collect", folder, path)
+    collected = run(repo, "collect", folder, path)
+    fingerprint = sha(text(folder, "plan.json"))
+    for result, status in ((partial, "error"), (collected, "ok")):
+        [mark] = [s for s in result.splitlines() if s.startswith("@stage ")]
+        assert mark.startswith(f"@stage {folder.name} collect {status} ")
+        assert mark.split()[-1] == fingerprint
     review = (folder / "review.md").read_text(encoding="utf-8")
     for label in (
         "原文",
@@ -237,11 +245,16 @@ def test_replay_round(repo):
     assert "错字" not in report and "沿用现译" not in report and "goal" not in report
     spec = json.loads(report)
     assert spec["directory"] == folder.name
+    assert spec["fingerprint"] == fingerprint
     assert spec["owners"] == [
         r["id"] for r in json.loads(text(folder, "accepted.json"))
     ]
     assert spec["actions"]["preview"]["--since"] == "delta"
+    assert spec["followups"]["check"]["--preview"] == "preview"
+    assert "--retry" in spec["edit_flags"]
     assert spec["milestones"] == ["collect", "preview", "apply", "commit"]
+    assert spec["wait"]["between"] == ["collect", "apply"]
+    assert "delta" in spec["wait"]["groups"]["validation"]
     assert spec["artifact"]["lines"]["附带"] == {"纯问叹": 0, "其他": 1}
     assert spec["artifact"]["hits"] == 4 and spec["artifact"]["reported"] == 2
     ledger = folder / "accepted.json"
@@ -752,6 +765,176 @@ def test_edit_sheet_full_round_and_revision(repo):
     assert "上报 2 项，采纳 1 项" in git(repo, "show", "-s", "--format=%b", "HEAD^")
 
 
+def test_retry_failed_changes_and_preview_together(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    edits = folder / "edits.tsv"
+    raw = SHEET + "1\t=\t正字\t=\t订正。\nP@S1_02\t另卷\t他卷\t誤字\t补正。\n"
+    write(edits, raw)
+    run(repo, "preview", folder)
+    old = text(folder, "preview.json")
+    args = ["check", folder, "--done", "1", "--preview", "--since", sha(old)]
+    failed = run(
+        repo,
+        *args,
+        "--sheet",
+        sha(raw),
+        "--set",
+        "2",
+        "new",
+        "新字",
+        "--set",
+        "2",
+        "reason",
+        "",
+        "--set",
+        "3",
+        "cite",
+        "「誤字」",
+        error="edits.tsv:2",
+    )
+    assert "edits.tsv:3" in failed and f"@stage {folder.name} check error " in failed
+    assert f"@stage {folder.name} delta " not in failed
+    token = failed.split("--retry ")[1].split()[0]
+    assert len(token) == 64
+    again = run(
+        repo,
+        *args,
+        "--retry",
+        token,
+        "--set",
+        "2",
+        "reason",
+        "重审。",
+        error="edits.tsv:3",
+    )
+    second = again.split("--retry ")[1].split()[0]
+    assert token != second
+    assert text(folder, "edits.tsv") == raw and not (folder / "progress.json").exists()
+    assert text(folder, "preview.json") == old
+    retry = [*args, "--retry", second, "--drop", "3", "cite"]
+    draft = folder / "drafts" / f"{second}.json"
+    saved = draft.read_bytes()
+    draft.write_bytes(saved + b" ")
+    run(repo, *retry, error="草稿")
+    draft.write_bytes(saved)
+    run(repo, *retry, "--set", "3", "cite", "誤字", error="重复字段")
+    run(repo, *retry, "--drop", "3", "old", error="草稿中没有")
+    run(repo, "check", folder, "--drop", "2", "new", error="--retry")
+    run(repo, "check", folder, "--retry", "", error="草稿")
+    write(edits, raw.replace("正字", "并发变动"))
+    run(repo, *retry, error="指纹")
+    assert "并发变动" in text(folder, "edits.tsv")
+    write(edits, raw)
+    run(repo, "check", folder, "--retry", "../bad", error="草稿")
+    run(repo, *retry, "--lookup", "未登记", error="未登记")
+    assert text(folder, "edits.tsv") == raw and not (folder / "progress.json").exists()
+    log = run(repo, *retry)
+    assert (
+        f"@stage {folder.name} check ok " in log
+        and f"@stage {folder.name} delta ok " in log
+    )
+    assert text(folder, "edits.tsv") == raw.replace("正字", "新字").replace(
+        "订正。", "重审。"
+    )
+    assert "重审。" in text(folder, "delta.md")
+    assert json.loads(text(folder, "progress.json"))["done"] == [1]
+    combined = text(folder, "preview.json")
+    run(repo, "preview", folder, "--since", sha(old))
+    assert text(folder, "preview.json") == combined
+    run(repo, *retry, error="指纹")
+    run(repo, "apply", folder, "--approve", sha(old), error="指纹")
+
+
+def test_check_reports_multiple_independent_sheet_errors(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    write(
+        folder / "edits.tsv",
+        SHEET + "P@01:2\t=\t甲\t=\t改。\nP@01:3\t=错|用\t乙\t=\t改。\n-1\t不改\n",
+    )
+    log = run(repo, "check", folder, "--done", "1", error="edits.tsv:2")
+    assert "edits.tsv:3" in log and "片段" in log
+    assert not (folder / "progress.json").exists()
+    assert not (folder / "preview.json").exists()
+    write(folder / "edits.tsv", SHEET + "1\t=\t正字\t=\t改。\n")
+    run(repo, "check", folder, "--preview", error="未审批次")
+    assert not (folder / "preview.json").exists()
+
+
+def test_query_merges_search_context_and_reuses_only_confirmed_evidence(repo):
+    folder = collect_wave(repo, needles=["错字\t誤字\n"])
+    args = ["--find", "旧字|开头|另卷|共用", "--around", "0"]
+    result = run(repo, "lookup", folder, *args, "--rules", "旧词|开头")
+    assert "_common.tsv:2" in result and f"{VOL}.tsv:3" in result
+    assert "S1_01-01:2" in result and "S1_01-01:3" in result
+    assert "S1_02-01:" not in result and "JP 誤字" in result
+    assert "匹配 2 行" in result
+    all_vols = [*args, "--all-volumes", "--context", "S1_02-01:2-3"]
+    result = run(repo, "lookup", folder, "错字", *all_vols)
+    assert "匹配 4 行" in result and result.count("<p>开头错字错字旧词</p>") == 1
+    assert result.count("<p>另卷</p>") == 1 and result.count("<p>共用</p>") == 2
+    assert "见本次词查" in result
+    log = run(repo, "lookup", folder, *args, "--report")
+    [report] = folder.glob("query-*.md")
+    assert report.name in log
+    assert "开头错字" in run(repo, "lookup", folder, *args)
+    run(repo, "check", folder, "--done", report.name)
+    folded = run(repo, "lookup", folder, *args)
+    assert "开头错字" not in folded and "已审" in folded
+    assert "开头错字" in run(repo, "lookup", folder, *args, "--full")
+    inline = run(
+        repo,
+        "check",
+        folder,
+        "--inline",
+        "--find",
+        "另卷",
+        "--all-volumes",
+        "--around",
+        "0",
+    )
+    assert "<p>另卷</p>" in inline and list(folder.glob("query-*.md")) == [report]
+    progress = (folder / "progress.json").read_bytes()
+    run(repo, "check", folder, "--done", "1", "--find", "[", error="正则")
+    assert progress == (folder / "progress.json").read_bytes()
+    run(repo, "lookup", folder, "--rules", "[", error="正则")
+    run(repo, "lookup", folder, "--find", "", error="正则")
+    run(repo, "lookup", folder, "--all-volumes", error="--find")
+
+
+def test_check_index_locates_current_physical_rows_without_expanding_citations(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    rows = (
+        SHEET
+        + "1\t=\t正字\t=\t不应展开的理由。\n?01:2\t核对。\nP@S1_02\t另卷\t他卷\t誤字\t另一处。\n"
+    )
+    write(folder / "edits.tsv", rows)
+    log = run(
+        repo,
+        "check",
+        folder,
+        "--index",
+        "--sheet",
+        sha(rows),
+        "--set",
+        "2",
+        "new",
+        "新字",
+    )
+    assert "2 1 =→新字" in log and "4 P@S1_02 另卷→他卷" in log
+    assert "不应展开" not in log and "誤字" not in log and "待查 1 处" in log
+    assert "--sheet " + sha(rows.replace("正字", "新字")) in log
+    assert not (folder / "progress.json").exists()
+
+
 def test_checked_field_edits_are_bound_to_the_reviewed_sheet(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1090,7 +1273,10 @@ def test_partial_check_verifies_declared_volumes_without_cross_volume_scan(repo)
     assert not (folder / "progress.json").exists()
     # 此时只有本卷位置通过；跨卷归属仍由第一次完整预览拦下。
     write(edits, SHEET + "1\t=\t正字\t=\t订正。\nP\t共用\t共通\t共有\t同题。\n")
-    run(repo, "check", folder, "--done", "1")
+    log = run(repo, "check", folder, "--done", "1", "--preview", error="归属待裁决")
+    assert f"@stage {folder.name} check ok " in log
+    assert f"@stage {folder.name} preview error " in log
+    assert json.loads(text(folder, "progress.json"))["done"] == [1]
     run(repo, "preview", folder, error="归属待裁决")
     assert not (folder / "preview.json").exists()
 

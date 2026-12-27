@@ -65,17 +65,15 @@ def guide(path: Path, text: str):
     print(f"{path.as_posix()}（{len(text)} 字符；并读 offset:limit {ranges}）")
 
 
-def source_id(codes):
-    pages = jp_align.original_pages(JP)
-    aligned = jp_align.aligned_vols(JP)
-    exempt = jp_align.exempt_vols(JP)
+def source_id(codes, sources=None):
+    sources = sources or Sources()
     files = {}
     for code in sorted(codes):
-        if code not in pages and code not in exempt:
+        if code not in sources.pages and code not in sources.exempt:
             raise ValueError(f"{code} 缺少日文原文且未豁免")
-        paths = list(pages.get(code, []))
-        if code in aligned:
-            paths.extend(sorted(aligned[code].glob("*.xhtml")))
+        paths = list(sources.pages.get(code, []))
+        if code in sources.aligned:
+            paths.extend(sorted(sources.aligned[code].glob("*.xhtml")))
         files[code] = [
             (p.relative_to(JP).as_posix(), sha(p.read_bytes())) for p in paths
         ]
@@ -204,7 +202,7 @@ def merge(folder, plan, paths):
 class Sources:
     def __init__(self):
         self.pages = jp_align.original_pages(JP)
-        self.aligned = jp_align.aligned_vols(JP)
+        self.aligned = jp_align.aligned_vols(JP, pages=self.pages)
         self.exempt = jp_align.exempt_vols(JP)
         self.raw = {}
         self.lines = lru_cache(maxsize=64)(self._lines)
@@ -282,19 +280,64 @@ def evidence_key(rel, n, text):
     return sha(encode([rel, n, text]))
 
 
-def context(positions, around, *, stream=None, shown=None, seen=None):
+def search_pattern(value):
+    if not value:
+        raise ValueError("检索正则不能为空")
+    try:
+        return regex.compile(value)
+    except regex.error as exc:
+        raise ValueError(f"检索正则无效：{exc}") from exc
+
+
+def rule_matches(pattern, stream):
+    count = 0
+    for path in sorted((ROOT / "rules").glob("*.tsv")):
+        for n, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+            if pattern.search(line):
+                print(f"{path.name}:{n} {line}", file=stream)
+                count += 1
+    print(f"# 规则表匹配 {count} 行（含非规则行）", file=stream)
+
+
+def context(
+    positions,
+    around,
+    *,
+    stream=None,
+    shown=None,
+    seen=None,
+    sources=None,
+    find=None,
+    vol=None,
+):
     """批量回读基线的指定位置；只在实际语料中解析标识，不自行拼装路径。"""
     if around < 0:
         raise ValueError("上下文行数不能为负")
+    sources = sources or Sources()
     names = defaultdict(list)
-    for path in text_files(Y):
-        rel = path.relative_to(Y).as_posix()
-        names[rel].append(rel)
-        names[path.name].append(rel)
-        if unit := jp_align.unit_code(rel):
-            names[unit].append(rel)
-    sources = Sources()
     windows = defaultdict(set)
+    matched = set()
+    for path in text_files(Y if positions or vol is None else Y / vol):
+        rel = path.relative_to(Y).as_posix()
+        if positions:
+            names[rel].append(rel)
+            names[path.name].append(rel)
+            if unit := jp_align.unit_code(rel):
+                names[unit].append(rel)
+        if find is None or (vol is not None and Path(rel).parts[0] != vol):
+            continue
+        # 只对命中文件加载日文。两侧任一匹配就取该位置，统一合并邻文。
+        xs = (X / rel).read_text(encoding="utf8").splitlines()
+        ys = path.read_text(encoding="utf8").splitlines()
+        for n, (x, y) in enumerate(zip(xs, ys, strict=True), 1):
+            if find.search(x) or (x != y and find.search(y)):
+                matched.add((rel, n))
+                windows[rel].update(
+                    range(max(1, n - around), min(len(ys), n + around) + 1)
+                )
+    if find is not None:
+        scope = vol or "全卷"
+        print(f"# {scope} X/Y 正则匹配 {len(matched)} 行，* 标命中", file=stream)
     for pos in positions:
         name, _, span = pos.rpartition(":")
         if len(names[name]) != 1:
@@ -319,12 +362,13 @@ def context(positions, around, *, stream=None, shown=None, seen=None):
             i = n - 1
             text = parallel_text(xs[i], ys[i], jp[i] if jp else None)
             key, ref = evidence_key(rel, n, text), reference(rel, n)
+            prefix = "* " if (rel, n) in matched else ""
             if seen and key in seen:
-                print(ref, "已审（--full 展开）", file=stream)
+                print(prefix + ref, "已审（--full 展开）", file=stream)
             elif shown and key in shown:
-                print(ref, "见本次词查", file=stream)
+                print(prefix + ref, "见本次词查", file=stream)
             else:
-                print(ref, text, file=stream)
+                print(prefix + ref, text, file=stream)
                 if shown is not None:
                     shown[key] = ref
 
@@ -591,14 +635,38 @@ def lookup(folder, words, *, contrast=False, stream=None, seen=None, shown=None)
         )
 
 
-def query(folder, words, positions, around, report, contrast, *, seen=None):
+def query(
+    folder,
+    words,
+    positions,
+    around,
+    report,
+    contrast,
+    *,
+    seen=None,
+    sources=None,
+    find=None,
+    vol=None,
+    rules=None,
+):
     """一次冻结、一次合并查询。只有完整成功的长查询才落独立读件。"""
     buffer = io.StringIO()
     shown = {}
     if words or contrast:
         lookup(folder, words, contrast=contrast, stream=buffer, seen=seen, shown=shown)
-    if positions:
-        context(positions, around, stream=buffer, shown=shown, seen=seen)
+    if rules is not None:
+        rule_matches(search_pattern(rules), buffer)
+    if positions or find is not None:
+        context(
+            positions or [],
+            around,
+            stream=buffer,
+            shown=shown,
+            seen=seen,
+            sources=sources,
+            find=search_pattern(find) if find is not None else None,
+            vol=vol,
+        )
     text = buffer.getvalue()
     if not report:
         print(text, end="")
@@ -644,14 +712,14 @@ def guide_batches(folder, batches, done=()):
             print(f"批 {i} {part['file']} {ranges}")
 
 
-def collect(folder, plan, receipts, extra):
+def collect(folder, plan, receipts, extra, *, sources=None):
     findings, records = merge(folder, plan, receipts)
     identity = sha(encode(plan) + encode(records))
     save(folder / "findings.json", encode(findings))
     vol = plan["vol"]
     code = jp_align.vol_code(vol)
-    vf.verify(vol, findings, JP)
-    sources = Sources()
+    sources = sources or Sources()
+    vf.verify(vol, findings, JP, sources.aligned)
     rules = x2y.load_rule_records()
     traces = {}
     screen = signals.scan(plan, sources)
@@ -784,5 +852,6 @@ def collect(folder, plan, receipts, extra):
     print(
         f"证据 evidence.md：lookup D 词 日文 … [--context 单元码:行号 …] [--report]。\nedits.tsv 表头：{sheet.HEADER}\n"
         "本卷位置写 来源@单元尾号:行号，旧与引文可用 = 或 =首锚|尾锚，新可用 ~原片段|新片段。\n"
-        "每批写表后 check D --done 批号或查询报告名 …；带 ?单元尾号:行号 和说明的待查项须在 preview 前解决。"
+        "每批写表后 check D --done 批号或查询报告名 …；可同查 --find 正则、--rules 正则和 --context 位置 …，续读加 --index。\n"
+        "裁决齐、各批已审且 ?单元尾号:行号 待查项已解决时，末次局检可加 --preview。"
     )
