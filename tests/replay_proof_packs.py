@@ -2,6 +2,7 @@
 
 用当前实现、原收件、原审读索引和写前树拆合历史编辑表。保留原行序用于精确对拍；
 另用新包的默认顺序验证效果。分配的是回放负载，不声称恢复历史执行者或语义判断。
+混合派发另用实交稿重建初次归并预览，与事后拆分终稿分开核验。
 """
 
 import argparse
@@ -73,6 +74,7 @@ def split(folder, plan, packets, findings, sources, tmp):
     aux = {name: json.loads(encode(packs.EMPTY)) for name in packets}
     order = {}
     first = {}
+    by_key = defaultdict(list)
     shared = []
     unassigned = 0
     located = {}
@@ -110,6 +112,7 @@ def split(folder, plan, packets, findings, sources, tmp):
             tags[name].append("P")
         for name, items in tags.items():
             first.setdefault(e.section, name)
+            by_key[e.section, e.old].append(name)
             for key, (code, text) in located.items():
                 if e.section in (code, "_common") and batch.ar.re.search(e.old, text):
                     aux[name].setdefault("locate", {})[key] = controls["locate"][key]
@@ -125,8 +128,11 @@ def split(folder, plan, packets, findings, sources, tmp):
             put(owner[line[1:].split("\t")[0]], line, i)
     for tag, correction in controls.get("correct", {}).items():
         aux[owner[tag]].setdefault("correct", {})[tag] = correction
-    for name, remove in controls.get("replace", {}).items():
-        aux[first[name]]["replace"][name] = remove
+    for section, remove in controls.get("replace", {}).items():
+        for old in remove:
+            # 原键重写必须随同键候选交回（含拆开的多来源），不能交给同卷首包。
+            for name in by_key.get((section, old), [first[section]]):
+                aux[name]["replace"].setdefault(section, []).append(old)
     assert {k for a in aux.values() for k in a.get("locate", {})} == located.keys()
     parts = []
     for name, packet in reversed(packets.items()):
@@ -150,6 +156,69 @@ def split(folder, plan, packets, findings, sources, tmp):
             "explicit": sum(not e.anchor.startswith("!") for e in rows),
         },
     )
+
+
+def handoff(folder, stage, plan, state, findings, sources, parallel):
+    """归并时的包内稿、实际回执和审读材料须能重建原始首版，不能拿终稿倒推。"""
+    stage.mkdir()
+    root = folder / "packs"
+    manifest = json.loads((root / "plan.json").read_bytes())
+    packets = packs.partition(state, findings)
+    peer = packs.peer
+    template = stage / "packet.md"
+    relative = peer.TEMPLATE.relative_to(ROOT).as_posix()
+    template.write_bytes(lib.git("show", f"{plan['base']}:{relative}"))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(peer, "TEMPLATE", template)
+        patch.setattr(review, "ROOT", ROOT)
+        jobs = peer.dispatch(folder, packets, manifest["routes"])["tasks"]
+    assert jobs == manifest["tasks"] and state.digest == manifest["review"]
+    assert manifest["batches"] == {k: sha(p.material) for k, p in packets.items()}
+    inputs = packs.submitted(root, packets)
+    records = json.loads((root / "received.json").read_bytes())
+    tips = []
+    for rec, job, (p, role), editor in zip(
+        records, jobs, peer.roles(packets), parallel["editors"], strict=True
+    ):
+        assert rec["task"] == job
+        review.coverage(
+            root / p.name / "review.md",
+            range(1, len(p.material.decode().splitlines()) + 1),
+            rec["reads"],
+        )
+        token = inputs[p.name][0]
+        if role == "增量复核":
+            token, notes = peer.notes(root, p, plan, sources)
+            assert (root / p.name / "peer.json").read_bytes() == encode(token)
+            assert rec["result"] == {"seal": token}
+            tips.extend(notes)
+        assert editor == {
+            "packet": p.name,
+            "role": role,
+            "id": rec["id"],
+            "model": rec["model"],
+            "reworked": rec["result"]["seal"] != token,
+        }
+    assert tips == parallel["tips"]
+    prefill = signals.scan(plan, sources).drafts
+    parts = [
+        packs.parse(p, inputs[p.name], plan, findings, sources, prefill=prefill)
+        for p in packets.values()
+    ]
+    packs.project(folder, stage, plan, sources, parts, [], parallel=parallel)
+    assert (stage / "joined.json").read_bytes() == (folder / "joined.json").read_bytes()
+    raw = (stage / "preview.json").read_bytes()
+    token = sha(raw)
+    assert (folder / "previews" / f"{token}.json").read_bytes() == raw
+    doc = json.loads(raw)
+    return {
+        "handoff": token,
+        "editors": len(records),
+        "tips": len(tips),
+        "initial_rules": len(doc["rules"]),
+        "initial_hits": len(doc["hits"]),
+        "initial_lines": len(doc["rows"]),
+    }
 
 
 def compare(original, stage, *, ordered):
@@ -215,11 +284,15 @@ def replay(folder, fix, tmp, patch):
     state = progress.load(folder, plan)
     state.require_complete()
     packets = packs.partition(state, findings)
-    parts, order, stats = split(folder, plan, packets, findings, sources, tmp)
     parallel = {}
+    initial = {}
     if "editors" in original:
         trace = json.loads((folder / "joined.json").read_bytes())
         parallel = {key: trace[key] for key in ("editors", "tips", "receipts")}
+        initial = handoff(
+            folder, tmp / "handoff", plan, state, findings, sources, parallel
+        )
+    parts, order, stats = split(folder, plan, packets, findings, sources, tmp)
     for ordered in (True, False):
         stage = tmp / ("ordered" if ordered else "native")
         stage.mkdir()
@@ -271,6 +344,7 @@ def replay(folder, fix, tmp, patch):
         "rules": len(original["rules"]),
         "hits": len(original["hits"]),
         "lines": len(original["rows"]),
+        **initial,
         **stats,
     }
 
