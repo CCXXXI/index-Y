@@ -509,7 +509,11 @@ def test_checked_revision_preserves_concurrent_edits_and_rolls_back_save_error(
     path = tmp_path / "edits.tsv"
     raw = (batch.sheet.HEADER + "\nP\t旧\t新\t原文\t理由\n").encode()
     args = SimpleNamespace(
-        changes=[("2", "new", "订正")], sheet=runner.sha(raw), retry=None, done=["1"]
+        changes=[("2", "new", "订正")],
+        sheet=runner.sha(raw),
+        retry=None,
+        done=["1"],
+        received=[],
     )
     path.write_bytes(raw)
     monkeypatch.setattr(batch, "input_id", lambda _: runner.sha(path.read_bytes()))

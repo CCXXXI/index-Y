@@ -1,6 +1,7 @@
 """通读校对：prepare → 分派 → collect → 按批审定与 check → preview → 终审 → apply → finish。"""
 
 import argparse
+import io
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from time import perf_counter_ns
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
-from agent_proofread import batch, plan_chunks, progress, review, sheet
+from agent_proofread import batch, plan_chunks, progress, review, scope, sheet
 from agent_proofread.apply_rules import HEADER
 from agent_proofread.review import encode, save, sha, source_id
 from sync import lib_triage as lib
@@ -315,6 +316,7 @@ def stats(folder):
         or len(owners) != len(plan["tasks"])
     ):
         raise ValueError("回执身份重复或不全")
+    strip = str.maketrans("", "", "？！。，：；、…—「」『』（）")
     return {
         "owners": owners,
         "directory": folder.name,
@@ -332,8 +334,17 @@ def stats(folder):
         "followups": {"check": {"--preview": "preview"}},
         "wait": {
             "between": ["collect", "apply"],
-            "query_files": ["query-*.md"],
-            "query_flags": ["--lookup", "--context", "--find", "--rules", "--contrast"],
+            "query_files": ["query-*.md", "recall-*.txt"],
+            "query_flags": [
+                "--lookup",
+                "--context",
+                "--find",
+                "--rules",
+                "--contrast",
+                "--scope",
+                "--reports",
+                "--index",
+            ],
             "groups": {
                 "validation": ["check", "preview", "delta"],
                 "query": ["context", "lookup"],
@@ -360,6 +371,11 @@ def stats(folder):
             "rules": len(doc["rules"]),
             "hits": len(doc["hits"]),
             "lines": batch.line_counts(doc),
+            "main_nonpunct_lines": sum(
+                row["before"].translate(strip) != row["after"].translate(strip)
+                for row in doc["rows"]
+                if jp_align.vol_code(row["path"]) == doc["code"]
+            ),
         },
     }
 
@@ -523,7 +539,9 @@ def check(args, folder, plan, query, *, sources=None):
         findings, doc = batch.check(folder, plan, edited=edited, sources=sources)
         state = progress.load(folder, plan)
         state.confirm(args.done)
-        query(state, doc)
+        if args.received:
+            state.receive(args.received)
+        remaining = query(state, doc)
     except ValueError, SystemExit:
         if edited is not None and inputs == batch.input_id(folder):
             raw = encode({"inputs": inputs, "changes": changes})
@@ -534,12 +552,12 @@ def check(args, folder, plan, query, *, sources=None):
                 f"字段未写入。复用 {len(changes)} 格：--retry {token} 后用 --set 改错格或 --drop 行号 字段 撤销，确认和查询另传。"
             )
         raise
-    if args.done or edited is not None:
+    if args.done or args.received or edited is not None:
         if batch.input_id(folder) != inputs:
             raise ValueError("局检期间输入漂移，未更新进度或编辑表")
         if edited is not None:
             save(path, edited)
-        if args.done:
+        if args.done or args.received:
             try:
                 state.save()
             except OSError:
@@ -549,6 +567,7 @@ def check(args, folder, plan, query, *, sources=None):
     if edited is not None:
         print(f"已更新 {len(changes)} 个字段，须重新预览。")
     state.show(findings, doc, advancing=args.next)
+    return remaining
 
 
 def has_query(args):
@@ -558,14 +577,17 @@ def has_query(args):
         or args.positions
         or args.find is not None
         or args.rules is not None
+        or args.scope
     )
 
 
 def read_stage(args, folder, plan, sources):
     def query(state=None, decisions=None):
         used = 0
+        if args.reports:
+            used = review.recall(folder, args.reports, args.around)
         if has_query(args):
-            used = review.query(
+            used += review.query(
                 folder,
                 args.words,
                 args.positions,
@@ -579,19 +601,29 @@ def read_stage(args, folder, plan, sources):
                 find=args.find,
                 vol=None if args.all_volumes else plan["vol"],
                 rules=args.rules,
+                scopes=args.scope,
+                budget=review.INLINE_BYTES - used,
             )
         if args.next and state is not None:
-            state.show_next(review.INLINE_BYTES - used)
+            return state.show_next(review.INLINE_BYTES - used)
+        return review.INLINE_BYTES - used
 
     if args.stage == "check":
         return check(args, folder, plan, query, sources=sources)
     if args.stage == "collect":
-        review.collect(folder, plan, args.receipts, args.needles, sources=sources)
+        review.collect(
+            folder,
+            plan,
+            args.receipts,
+            args.needles,
+            sources=sources,
+            scope_words=scope.requested(args.scope or []),
+        )
     resume = (folder / "progress.json").exists()
     if resume or args.next:
         state = progress.load(folder, plan)
         if resume and args.stage == "collect":
-            review.guide_batches(folder, state.batches, state.done)
+            review.guide_batches(folder, state.batches, state.done, state.received)
         return query(state)
     return query()
 
@@ -654,6 +686,17 @@ def main():
             cmd.add_argument(
                 "--rules", help="按正则查所有现行规则表原始行（含说明和禁用行）"
             )
+            cmd.add_argument(
+                "--scope",
+                nargs="+",
+                action="append",
+                help="旧串 [日文锚点 …]，可重复；按 X 字面落点核对跨卷、同行锚点和长串",
+            )
+            cmd.add_argument(
+                "--reports",
+                nargs="+",
+                help="正则 [query-*.md 文件名 …]，回查本轮既有报告，合并 --around 行邻文",
+            )
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument(
                 "--full", action="store_true", help="展开已确认读件中的重复位置"
@@ -671,7 +714,7 @@ def main():
             cmd.add_argument(
                 "--next",
                 action="store_true",
-                help="按剩余直出容量附后续未审批次，不自动确认",
+                help="按剩余直出容量附后续未取回批次，不自动确认",
             )
             cmd.add_argument(
                 "--lookup",
@@ -694,8 +737,17 @@ def main():
             )
             cmd.add_argument(
                 "--index",
-                action="store_true",
-                help="附当前编辑表的物理行号、来源和旧新节选",
+                nargs="?",
+                const=True,
+                metavar="正则",
+                help="附当前编辑表行号与节选；给出正则只返回匹配的原行",
+            )
+            cmd.add_argument(
+                "--received",
+                nargs="+",
+                action="extend",
+                default=[],
+                help="登记已完整取回的批号或起批-末批，仅跳过 --next，不替代 --done",
             )
             base = cmd.add_mutually_exclusive_group()
             base.add_argument("--sheet", help="改字段时须指定当前 edits.tsv 的 SHA-256")
@@ -769,6 +821,8 @@ def main():
     if folder.parent != ROUNDS:
         raise ValueError("不属于本仓库的校对轮次目录")
     if args.stage == "check":
+        if isinstance(args.index, str):
+            args.index = review.search_pattern(args.index)
         if args.drop and args.retry is None:
             p.error("--drop 须与 --retry 同用")
         if args.retry is None and bool(args.changes) != (args.sheet is not None):
@@ -779,14 +833,17 @@ def main():
         return print(json.dumps(stats(folder)))
     if args.stage in reading and args.all_volumes and args.find is None:
         p.error("--all-volumes 须与 --find 同用")
-    if args.stage == "lookup" and not has_query(args):
-        p.error("lookup 需要查询词、--contrast、--context、--find 或 --rules")
+    if args.stage == "lookup" and not (has_query(args) or args.reports):
+        p.error(
+            "lookup 需要查询词、--contrast、--context、--find、--rules、--scope 或 --reports"
+        )
     name = args.stage
     if name == "finish" and args.commit:
         name = "commit"
     if name == "preview" and args.since is not None:
         name = "delta"
     fingerprint = sha((folder / "plan.json").read_bytes())
+    budget = review.INLINE_BYTES
     try:
         with stage_result(folder, name, fingerprint):
             if args.stage == "apply":
@@ -797,7 +854,7 @@ def main():
             plan = frozen(folder, sources)
             if args.stage == "preview":
                 return batch.preview(folder, plan, args.since, sources=sources)
-            read_stage(args, folder, plan, sources)
+            budget = read_stage(args, folder, plan, sources)
         if args.stage == "check" and args.preview:
             with stage_result(
                 folder, "delta" if args.since is not None else "preview", fingerprint
@@ -810,7 +867,9 @@ def main():
         if args.stage in ("check", "preview") and path.is_file():
             raw = path.read_bytes()
             if args.stage == "check" and args.index:
-                sheet.show_index(raw)
+                output = io.StringIO()
+                sheet.show_index(raw, args.index, stream=output)
+                review.deliver_recall(folder, output.getvalue(), budget)
             print(f"编辑表：--sheet {sha(raw)}")
 
 

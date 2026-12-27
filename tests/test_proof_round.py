@@ -255,11 +255,14 @@ def test_replay_round(repo):
     assert spec["milestones"] == ["collect", "preview", "apply", "commit"]
     assert spec["wait"]["between"] == ["collect", "apply"]
     assert "delta" in spec["wait"]["groups"]["validation"]
-    assert spec["wait"]["query_files"] == ["query-*.md"]
-    assert "--find" in spec["wait"]["query_flags"]
+    assert spec["wait"]["query_files"] == ["query-*.md", "recall-*.txt"]
+    assert {"--find", "--scope", "--index", "--reports"} <= set(
+        spec["wait"]["query_flags"]
+    )
     assert spec["artifact"]["worker_findings"] == [3, 0]  # 归并前按回执顺序
     assert spec["artifact"]["lines"]["附带"] == {"纯问叹": 0, "其他": 1}
     assert spec["artifact"]["hits"] == 4 and spec["artifact"]["reported"] == 2
+    assert spec["artifact"]["main_nonpunct_lines"] == 2
     ledger = folder / "accepted.json"
     original = ledger.read_bytes()
     ledger.write_bytes(original + b" ")
@@ -945,6 +948,109 @@ def test_next_returns_whole_unconfirmed_batches_and_does_not_acknowledge(repo):
     assert text(folder, "review.md") not in log
 
 
+def test_received_is_a_resumption_hint_not_review_or_acceptance(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave, "--next")
+    write(folder / "edits.tsv", SHEET + "1\t=\t正字\t=\t修订。\n")
+    args = ["check", folder, "--received", "1", "--next"]
+    run(repo, *args, "--lookup", "未登记", error="未登记词")
+    run(repo, *args, "--received", "1-2", error="批次")
+    assert not (folder / "progress.json").exists()
+    for log in (run(repo, *args), run(repo, "check", folder, "--next")):
+        assert "已取回未确认 1" in log and "未审批次 1" in log
+        assert "批 1 " in log and "直出结束" not in log
+    assert "错字错字" in run(repo, "lookup", folder, "错字")
+    run(repo, "preview", folder, error="未审批次")
+    log = run(repo, "check", folder, "--done", "1", "--preview")
+    assert "未审批次 0" in log and "已取回未确认 1" not in log
+    assert "错字错字" not in run(repo, "lookup", folder, "错字")
+
+
+def test_scope_before_edit_and_advisories_do_not_approve_or_replace_preview(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    terms = folder / "terms.txt"
+    write(terms, "共用\t誤字\n旧字\t誤字\n")
+    log = run(
+        repo,
+        "collect",
+        folder,
+        wave,
+        "--needles",
+        terms,
+        "--scope",
+        "共用",
+        "共有",
+        "誤字",
+        "--scope",
+        "旧字",
+    )
+    assert "共用：X 2 处 / 2 卷" in log and "同行含 共有" in log
+    assert "共用：跨 2 卷，同行未见登记锚点 2 处" in log
+    assert "S1_01-01:3" in log and "S1_02-01:3" in log
+    assert "旧字：X 1 处" in log and "_common.tsv:2" in log
+    log = run(repo, "lookup", folder, "--scope", "另卷", "共有", "--scope", "另卷共用")
+    assert "另卷：X 1 处" in log and "同行未见锚点" in log and "S1_02-01:2" in log
+    assert "另卷共用：X 0 处" in log
+    edits = folder / "edits.tsv"
+    write(edits, SHEET + "1\t=\t正字\t=\t订正。\nP\t共用\t公用\t共有\t同题。\n")
+    log = run(repo, "check", folder, "--done", "1")
+    assert (
+        "局检通过" in log
+        and "edits.tsv:3" in log
+        and "跨卷" in log
+        and "S1_02-01:3" in log
+    )
+    write(
+        edits,
+        SHEET
+        + "1\t=\t正字\t=\t订正。\nP@_common\t共用\t公用\t誤字\t引文不合。\nP@S1_02\t<p>共用</p>\t<p>共通</p>\t共有\t长串。\n",
+    )
+    log = run(repo, "check", folder)
+    assert "局检通过" in log and "候选交叠" in log
+    assert "edits.tsv:3" in log and "edits.tsv:4" in log and "日文依据" in log
+    log = run(repo, "preview", folder, error="前置核验失败")
+    assert "显式候选 3 条，预填 0 条" in log
+    assert (
+        "候选交叠" in log
+        and "日文依据" in log
+        and not (folder / "preview.json").exists()
+    )
+
+
+def test_recover_specific_rows_and_query_windows_without_marking_or_recursion(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave, "--context", "S1_02-01:2-3", "--around", "0")
+    [report] = folder.glob("query-*.md")
+    rows = SHEET + "1\t=\t正字\t=\t要找的理由。\nP\t共用\t公用\t共有\t另一项。\n"
+    write(folder / "edits.tsv", rows)
+    args = ["--reports", "另卷|JP 誤字", "--around", "1"]
+    log = run(repo, "check", folder, "--index", "要找|不在表中", *args)
+    assert "edits.tsv:2 " + rows.splitlines()[1] in log and "另一项" not in log
+    assert "--sheet " + sha(rows) in log
+    lineno = next(
+        i
+        for i, s in enumerate(text(folder, report.name).splitlines(), 1)
+        if "另卷" in s
+    )
+    assert f"{report.name}:{lineno} " in log and log.count("JP 誤字") == 1
+    assert "JP 共有" not in log and list(folder.glob("query-*.md")) == [report]
+    assert not (folder / "progress.json").exists()
+    assert "另卷" in run(
+        repo, "lookup", folder, "--reports", "另卷", report.name, "--full"
+    )
+    run(repo, "check", folder, "--done", "1", "--index", "[", error="正则")
+    run(repo, "lookup", folder, "--reports", "词", "../" + report.name, error="报告名")
+    report.write_bytes(report.read_bytes() + b"x")
+    run(repo, "check", folder, "--done", "1", *args, error="漂移")
+    assert not (folder / "progress.json").exists()
+
+
 def test_next_budget_and_partial_resume_through_cli(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
@@ -1136,6 +1242,7 @@ def test_explicit_punctuation_selection_and_drift(repo):
     token = sha(text(folder, "preview.json"))
     doc = json.loads(text(folder, "preview.json"))
     assert "offset:limit" in log and "主审补正 2" in log
+    assert "显式候选 1 条，预填 2 条" in log
     assert [r["origin"] for r in doc["rules"]] == [["1"], ["P"], ["P"]]
     assert [r["new"] for r in doc["rules"][1:]] == [
         "<p>走！！</p>",

@@ -10,19 +10,27 @@ from agent_proofread import signals
 HEADER = "来源\t旧\t新\t引文\t理由"
 
 
-def show_index(raw):
+def show_index(raw, pattern=True, *, stream=None):
     """恢复物理行号；不展开简写，也不替代预览中的依据和实际落点。"""
+
+    lines = raw.decode("utf-8-sig").splitlines()
+    if pattern is not True:
+        matches = [(n, s) for n, s in enumerate(lines, 1) if pattern.search(s)]
+        print(f"# edits.tsv 匹配 {len(matches)} 行（当前原表）", file=stream)
+        for n, s in matches:
+            print(f"edits.tsv:{n} {s}", file=stream)
+        return
 
     def brief(value):
         return value if len(value) <= 16 else value[:8] + "…" + value[-7:]
 
-    print("# edits.tsv 行号 来源 旧→新（节选）")
-    for n, line in enumerate(raw.decode("utf-8-sig").splitlines()[1:], 2):
+    print("# edits.tsv 行号 来源 旧→新（节选）", file=stream)
+    for n, line in enumerate(lines[1:], 2):
         key, *fields = line.split("\t")
         if len(fields) == 4:
-            print(n, key, f"{brief(fields[0])}→{brief(fields[1])}")
+            print(n, key, f"{brief(fields[0])}→{brief(fields[1])}", file=stream)
         else:
-            print(n, key)
+            print(n, key, file=stream)
 
 
 def check_rows(rows, parse):
@@ -170,6 +178,7 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
     if not code:
         raise ValueError("无法解析编辑表主卷码")
     drafts = None
+    choices["prefilled"] = 0
 
     def parse(n, line):
         nonlocal drafts
@@ -197,6 +206,7 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
                 rows, origins = tables.setdefault(code, ([], {}))
                 note = f"原文「{cite}」；{signals.REASON}"
                 rows.append((old, new, note))
+                choices["prefilled"] += 1
                 origins[old] = "P"
                 refs[code, old] = f"{where} {anchor} {note}"
                 choices.setdefault("targets", {})[plan["vol"], old] = (rel, lineno)

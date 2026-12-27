@@ -248,6 +248,96 @@ def test_contrast_only_folds_unambiguous_literal_cooccurrences(
         assert capsys.readouterr().out == ""
 
 
+def test_count_plain_paragraphs_like_literal_substrings(corpus):
+    review, _, _ = corpus
+    root = review.X
+    extra = root / "extra.opf"
+    extra.write_text(
+        "<p>甲</p><p>甲</p>\n<p><p>乙</p></p>\n<p>甲<ruby>标</ruby></p><p></p>",
+        encoding="utf8",
+    )
+    words = [
+        "甲",
+        "甲</p>",
+        "<p>甲</p>",
+        "<p>乙</p>",
+        "<p>甲<ruby>标</ruby></p>",
+        "<p></p>",
+        "<p>不存在</p>",
+        CROSS,
+    ]
+    expected = {w: {} for w in words}
+    for path in review.text_files(root):
+        text = path.read_text(encoding="utf8")
+        for word in words:
+            if count := text.count(word):
+                expected[word][path.relative_to(root).as_posix()] = count
+    assert (
+        review.locator.corpus_counts(
+            root, [review.locator.Needle(w, None) for w in words]
+        )
+        == expected
+    )
+
+
+def test_scope_reuses_x_files_groups_anchors_and_batches_new_literals(
+    corpus, monkeypatch, capsys
+):
+    review, sources, folder = corpus
+    monkeypatch.setattr(review.scope.ar, "RULES_DIR", folder)
+    sources.exempt = set()
+    extra = write_needles(folder, "词甲\t共有\n词甲\t誤字\n无直读\n")
+    review.concordance(folder, sources, [], [extra], VOL, scope_words=["界尾"])
+    original = review.locator.corpus_counts
+    calls = []
+
+    def counted(root, needles):
+        calls.append((root, [item.cn for item in needles]))
+        return original(root, needles)
+
+    monkeypatch.setattr(review.locator, "corpus_counts", counted)
+    capsys.readouterr()
+    args = (folder, [], [], 0, None, False)
+    review.query(*args, scopes=[["词甲"], ["无直读"], ["界尾"]], sources=sources)
+    log = capsys.readouterr().out
+    assert not calls and "同行含 共有、誤字" in log and "无直读：S1_03-01:1" in log
+    review.query(*args, scopes=[["词甲"], ["词甲与词乙"], ["错"]], sources=sources)
+    log = capsys.readouterr().out
+    assert calls == [(review.X, ["词甲与词乙", "错"])]
+    assert "同查「词甲与词乙」" in log and "S1_01-01:1×3" in log
+    assert list(review.scope.covered("甲乙甲", "甲", {"甲乙": ["长串"]})) == [
+        "长串@列1"
+    ]
+    assert not list(review.scope.covered("甲甲甲", "甲甲", {"甲甲甲乙": ["邻行"]}))
+    with pytest.raises(ValueError, match="越界"):
+        review.scope.checked_path(review.X, "../y/" + REL1)
+    with pytest.raises(ValueError, match="单行"):
+        review.query(*args, scopes=[["词甲\n"]], sources=sources)
+    assert len(calls) == 1
+
+
+def test_recall_merges_windows_binds_digest_and_never_feeds_itself(
+    corpus, monkeypatch, capsys
+):
+    review, _, folder = corpus
+    folder.mkdir()
+    index = folder / "review.json"
+    index.write_bytes(b"{}")
+    review.deliver_query(folder, "一\n二\n三\n四\n五\n", {}, True)
+    [report] = folder.glob("query-*.md")
+    capsys.readouterr()
+    monkeypatch.setattr(review, "INLINE_BYTES", 8)
+    assert review.recall(folder, ["二|三", report.name, report.name], 1) == 0
+    [saved] = folder.glob("recall-*.txt")
+    lines = saved.read_text(encoding="utf8").splitlines()
+    assert len(lines) == 5 and "匹配 2 行" in lines[-1]
+    assert [line.split()[-1] for line in lines[:-1]] == list("一二三四")
+    assert sorted(folder.glob("query-*.md")) == [report]
+    index.write_bytes(b'{"other":true}')
+    with pytest.raises(ValueError, match="漂移"):
+        review.recall(folder, ["二"], 0)
+
+
 def test_recollect_drops_stale_reverse_hits(corpus, tmp_path):
     review, sources, folder = corpus
     extra = write_needles(tmp_path / "n", "无中译\t別訳\n")
@@ -373,6 +463,7 @@ def test_collect_shares_signal_context_and_only_offers_safe_drafts(corpus, monke
     for i in (1, 4):
         assert report.count(f"!S1_01-01:{i}") == 1
     assert "!S1_01-01:2" not in report and "多处" in report
+    assert "X 整段跨 2 卷" in report
     assert "!S1_01-01:3" not in report and xs[2] in report
     for row in ys:
         assert report.count(row) == 1
@@ -533,6 +624,17 @@ def test_partial_chapter_confirmation_keeps_owner_groups_and_pending(
     capsys.readouterr()
     state.show_next(0)
     assert "复核" not in capsys.readouterr().out
+    state.receive(["1-2", str(len(parts))])
+    state.save()
+    state = progress.load(folder, plan)
+    assert state.received == {2, len(parts)} and state.done == {1}
+    assert not state.seen(plan, doc).intersection(parts[1]["shown"])
+    state.show_next(len(baseline))
+    log = capsys.readouterr().out
+    assert "读完后 --done 2" not in log and f"读完后 --done {len(parts)}" not in log
+    with pytest.raises(ValueError, match="批次"):
+        state.receive(["2-1"])
+    state.received.clear()
     state.show_next(len(baseline))
     text = capsys.readouterr().out
     assert "复核1\n" not in text and "复核14" in text and "见第 1 项" not in text

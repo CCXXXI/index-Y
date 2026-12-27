@@ -11,7 +11,7 @@ from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
-from agent_proofread import progress, reports, sheet
+from agent_proofread import progress, reports, scope, sheet
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -20,6 +20,7 @@ from agent_proofread.review import (
     X,
     Y,
     encode,
+    evidence,
     guide,
     merge,
     save,
@@ -231,6 +232,7 @@ def check(folder, plan, *, edited=None, sources=None):
     check_local(plan, findings, doc, tables, refs, sources)
     groups, bounds, _, _ = candidates(tables, doc)
     problems = []
+    known = {}
     for vol, rows in groups.items():
         if vol == "*":
             continue  # 通用段没有指定卷，不能预设命中范围。
@@ -239,10 +241,76 @@ def check(folder, plan, *, edited=None, sources=None):
         items, errors = ar.scan_files(local, bounds, files)
         problems.extend(errors)
         check_spots(items, problems, rule_keys(local), sources, doc, refs=refs)
+        known.update(
+            {
+                path.relative_to(X).as_posix(): (raw, spots)
+                for _, path, raw, spots in items
+                if spots
+            }
+        )
     if problems:
         raise ValueError("分卷局检失败：\n" + "\n".join(problems))
+    if groups:
+        advise(folder, known, groups, bounds, sources, doc, refs)
     print(f"局检通过：{len(refs)} 条候选；通用段落点、跨卷归属和双模拟留待 preview。")
     return findings, doc
+
+
+def advise(folder, known, groups, bounds, sources, doc, refs):
+    """复用局检命中文件和收件索引，仅报能定位的风险；未见不证明无冲突。"""
+    keys = rule_keys(groups)
+    literals = [key for key in keys if key not in bounds and ar.is_literal(key[1])]
+    indexed = (
+        evidence(folder)[0].get("x_files", {})
+        if (folder / "evidence.json").exists()
+        else {}
+    )
+    # 分卷长串的实命中也能给未登记短串定位。不要把所有词再扫一遍所有命中文件。
+    located = defaultdict(set)
+    for rel, (_, spots) in known.items():
+        for key in spots:
+            located[bounds.get(key, key[1])].add(rel)
+    warnings = []
+    common = defaultdict(dict)
+    for key in literals:
+        section, old = key
+        files = set(indexed.get(old, ()))
+        if old not in indexed:
+            files.update(indexed.get(f"<p>{old}</p>", ()))
+            if section == "*":
+                files.update(known)
+            else:
+                for longer, paths in located.items():
+                    if old in longer:
+                        files.update(paths)
+        foreign = {}
+        for rel in sorted(files):
+            vol = rel.partition("/")[0]
+            if section == vol or vol in foreign:
+                continue
+            if rel not in known:
+                path = scope.checked_path(X, rel)
+                known[rel] = path.read_text(encoding="utf8"), {}
+            raw, _ = known[rel]
+            pos = raw.find(old)
+            if pos < 0:
+                continue
+            if section == "*":
+                common[rel][key] = [m.span() for m in re.finditer(re.escape(old), raw)]
+            else:
+                foreign[vol] = scope.reference(rel, raw.count("\n", 0, pos) + 1)
+        if foreign:
+            warnings.append(
+                f"{refs[jp_align.vol_code(section), old]} 跨卷命中：{old}；各卷示例 {'、'.join(foreign.values())}"
+            )
+    shared = [
+        (rel.partition("/")[0], X / rel, known[rel][0], known[rel][1] | matches)
+        for rel, matches in common.items()
+    ]
+    check_spots(shared, warnings, keys, sources, doc, refs=refs)
+    if warnings:
+        print("范围提示（仅据已定位的 X；须核对引文、扩大旧串或定界，不自动改归属）：")
+        print(*warnings, sep="\n")
 
 
 def rule_keys(groups):
@@ -258,6 +326,12 @@ def check_spots(items, problems, keys, sources, doc, *, refs=None):
     locate = doc.get("locate", {})
     targets = doc.get("targets", {})
     fallback = defaultdict(dict)
+
+    def label(key):
+        section, old = key
+        name = "_common" if section == "*" else jp_align.vol_code(section)
+        return refs[name, old] if refs else old
+
     for vol, path, raw, spots in items:
         if not spots:
             continue
@@ -270,7 +344,7 @@ def check_spots(items, problems, keys, sources, doc, *, refs=None):
         for (_, end, left), (start, _, right) in pairwise(spans):
             if start < end:
                 line = raw.count("\n", 0, start) + 1
-                labels = [refs[code, k[1]] if refs else k[1] for k in (left, right)]
+                labels = [label(k) for k in (left, right)]
                 problems.append(f"{rel}:{line} 候选交叠：{' / '.join(labels)}")
         for key, positions in spots.items():
             note = keys[key][2]
@@ -291,7 +365,8 @@ def check_spots(items, problems, keys, sources, doc, *, refs=None):
                         page,
                     )
                 except ValueError as exc:
-                    problems.append(f"{exc}（旧串：{key[1]}）")
+                    source = f"{label(key)} " if refs else ""
+                    problems.append(f"{source}{exc}（旧串：{key[1]}）")
                     continue
                 if refs is None and (page is not None or jp is None):
                     for cite in cites:
@@ -484,6 +559,9 @@ def preview(folder, plan, since=None, *, sources=None, require_progress=False):
     previous = reports.snapshot(folder, since, identity) if since is not None else None
     sources = sources or Sources()
     findings, doc, models, tables, refs = decisions(folder, plan, sources)
+    total = sum(len(rows) for rows, _ in tables.values())
+    prefilled = doc.get("prefilled", 0)
+    print(f"预览输入：显式候选 {total - prefilled} 条，预填 {prefilled} 条。")
     check_local(plan, findings, doc, tables, refs, sources)
     if require_progress or (folder / "progress.json").exists():
         progress.load(folder, plan).require_complete()

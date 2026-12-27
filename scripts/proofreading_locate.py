@@ -21,6 +21,7 @@ import argparse
 import html
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
@@ -73,11 +74,20 @@ def find_contexts(text: str, needle: str, width: int = CONTEXT_CHARS) -> list[st
 def corpus_counts(root: Path, needles: list[Needle]) -> dict[str, dict[str, int]]:
     """单遍扫描 root 下全语料，返回 {cn: {卷/文件: 次数}}（只保留有命中的条目）。"""
     counts: dict[str, dict[str, int]] = {n.cn: {} for n in needles}
+    # 不含内嵌标记的完整 p 互不相交，一次提取后按原串查表；其余仍独立计数。
+    para = re.compile(r"<p>[^<>]*</p>")
+    paragraphs = {word for word in counts if para.fullmatch(word)}
+    fragments = counts.keys() - paragraphs
     for f in tqdm(text_files(root), desc="scan"):
         text = f.read_text(encoding="utf-8")
-        for n in needles:
-            if c := text.count(n.cn):
-                counts[n.cn][f.relative_to(root).as_posix()] = c
+        rel = f.relative_to(root).as_posix()
+        if paragraphs:
+            hits = Counter(p for p in para.findall(text) if p in paragraphs)
+            for word, c in hits.items():
+                counts[word][rel] = c
+        for word in fragments:
+            if c := text.count(word):
+                counts[word][rel] = c
     return counts
 
 

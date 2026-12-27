@@ -15,8 +15,9 @@ import jp_align
 import jsonschema
 import proofreading_locate as locator
 import regex
-from agent_proofread import sheet, signals
+from agent_proofread import scope, sheet, signals
 from agent_proofread import verify_findings as vf
+from agent_proofread.scope import reference
 from sync import x2y
 from sync.epub_text import text_files
 
@@ -275,10 +276,6 @@ def parallel_text(x, y, jp):
     ) + f"Y {y}\nJP {jp if jp is not None else '无直读，回定位器'}"
 
 
-def reference(rel, n):
-    return f"{jp_align.unit_code(rel) or rel}:{n}"
-
-
 def evidence_key(rel, n, text):
     """不依赖查询序号、词表或卷内重名的单元码；仅同一位置同一读件可复用。"""
     return sha(encode([rel, n, text]))
@@ -405,7 +402,7 @@ def _page_windows(text: str, words: list[str]):
     return merged, counts
 
 
-def concordance(folder, sources, fields, extra, vol, *, screen=None):
+def concordance(folder, sources, fields, extra, vol, *, screen=None, scope_words=()):
     """两种查询共用一份按物理位置排列的正文。JSON 只定位行段，不再存第二份材料。"""
     code = jp_align.vol_code(vol)
     words = dict.fromkeys(f["quote"] for f in fields)
@@ -416,14 +413,21 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
             if needle.jp:
                 anchors[needle.jp][needle.cn] = None
     keys = [locator.Needle(k, None) for k in words]
-    # 预填键只借用本次 X 计数，不增加一次全库扫描，也不污染按词证据索引。
-    x_keys = keys.copy()
-    if screen and screen.drafts:
-        check = {old for _, _, old, _, _ in screen.drafts.values()} - words.keys()
-        x_keys.extend(locator.Needle(old, None) for old in sorted(check))
+    # 补查整段和预填共用本次 X 扫描，不把补查正文加入中日词表。
+    indexed = words.keys() | set(scope_words)
+    paragraphs = {}
+    if screen:
+        paragraphs = {(rel, n): sources.lines(rel)[0][n - 1] for rel, n in screen.hints}
+    x_keys = [
+        locator.Needle(w, None) for w in sorted(indexed | set(paragraphs.values())) if w
+    ]
     left = locator.corpus_counts(X, x_keys) if x_keys else {}
     if screen:
         screen.restrict(left)
+        for pos, old in paragraphs.items():
+            vols = {rel.partition("/")[0] for rel in left.get(old, {})}
+            if len(vols) > 1:
+                screen.hints[pos] += f"（X 整段跨 {len(vols)} 卷，分卷须定界）"
     counts = {}
     files = defaultdict(list)
     if keys:
@@ -451,6 +455,14 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
     )
     local, other, pages = Counter(), Counter(), Counter()
     paired = {jp: {cn: [] for cn in names} for jp, names in anchors.items()}
+    # 只提示有差异或缺直读的跨卷词；不把 Y 独有词计入规则旧串范围。
+    cross = {}
+    for jp, names in anchors.items():
+        for word in names:
+            volumes = {rel.partition("/")[0] for rel in left[word]}
+            if len(volumes) > 1:
+                cross.setdefault(word, (len(volumes), set()))[1].add(jp)
+    absent, unknown = Counter(), Counter()
 
     def append(label, evidence, cn, jp, *, rel, number, page=None):
         i = len(positions)
@@ -493,6 +505,12 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
             matches = [w for w in active if line and w in line]
             if not cn and not matches:
                 continue
+            for word in cn:
+                if word in cross and word in x:
+                    if not line:
+                        unknown[word] += x.count(word)
+                    elif cross[word][1].isdisjoint(matches):
+                        absent[word] += x.count(word)
             if first:
                 body.append(f"## {rel}")
                 first = False
@@ -514,6 +532,12 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
                 matches,
                 rel=rel,
                 number=n,
+            )
+
+    for word, (num, _) in cross.items():
+        if absent[word] or unknown[word]:
+            print(
+                f"X {word}：跨 {num} 卷，同行未见登记锚点 {absent[word]} 处、无直读 {unknown[word]} 处；用 --scope 查位置。"
             )
 
     if anchors:
@@ -568,20 +592,38 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
                 "spans": spans,
                 "paired": paired,
                 "labels": labels,
+                "x_files": {
+                    w: matches
+                    for w, matches in left.items()
+                    if w in indexed or len(matches) > 1
+                },
             }
         ),
     )
     return counts
 
 
-def lookup(
-    folder, words, *, contrast=False, stream=None, seen=None, shown=None, mark=None
-):
-    """一次读取多个词的全部证据，按位置去重。"""
+def evidence(folder):
     doc = json.loads((folder / "evidence.json").read_bytes())
     raw = (folder / "evidence.md").read_bytes()
     if sha(raw) != doc["sha"]:
         raise ValueError("证据和索引不一致，请重新 collect")
+    return doc, raw
+
+
+def lookup(
+    folder,
+    words,
+    *,
+    contrast=False,
+    stream=None,
+    seen=None,
+    shown=None,
+    mark=None,
+    indexed=None,
+):
+    """一次读取多个词的全部证据，按位置去重。"""
+    doc, raw = indexed or evidence(folder)
     if contrast and not words:
         words = [
             part
@@ -653,6 +695,58 @@ def lookup(
         )
 
 
+def read_query(folder, name, digest):
+    if not regex.fullmatch(r"query-[a-z0-9_]+\.md", name):
+        raise ValueError(f"无效查询报告名：{name}")
+    path = folder / name
+    meta = json.loads(path.with_suffix(".json").read_bytes())
+    raw = path.read_bytes()
+    if meta["review"] != digest or meta["sha"] != sha(raw):
+        raise ValueError(f"{name} 查询报告漂移或不属于本轮")
+    return raw, meta
+
+
+def recall(folder, args, around):
+    """只搜本轮原报告。回查片段不另存为可确认的报告，避免递归命中。"""
+    if around < 0:
+        raise ValueError("上下文行数不能为负")
+    expr, *names = args
+    pattern = search_pattern(expr)
+    digest = sha((folder / "review.json").read_bytes())
+    if not names:
+        names = sorted(p.name for p in folder.glob("query-*.md"))
+    output = io.StringIO()
+    total = 0
+    for name in dict.fromkeys(names):
+        raw, _ = read_query(folder, name, digest)
+        lines = raw.decode().splitlines()
+        matches = {i for i, line in enumerate(lines) if pattern.search(line)}
+        total += len(matches)
+        stop = 0
+        for n in sorted(matches):
+            end = min(len(lines), n + around + 1)
+            for i in range(max(stop, n - around), end):
+                prefix = "* " if i in matches else "  "
+                print(f"{prefix}{name}:{i + 1} {lines[i]}", file=output)
+            stop = end
+    print(f"# 既有查询报告匹配 {total} 行，* 标命中（不确认原报告）", file=output)
+    return deliver_recall(folder, output.getvalue(), INLINE_BYTES)
+
+
+def deliver_recall(folder, text, budget):
+    """旧报告、编辑表回查不混进可确认的查询报告。"""
+    raw = text.encode()
+    if len(raw) <= budget:
+        print(text, end="")
+        return len(raw)
+    with tempfile.NamedTemporaryFile(
+        dir=folder, prefix="recall-", suffix=".txt", delete=False
+    ) as f:
+        f.write(raw)
+    guide(Path(f.name), text)
+    return 0
+
+
 def query(
     folder,
     words,
@@ -666,6 +760,8 @@ def query(
     find=None,
     vol=None,
     rules=None,
+    scopes=None,
+    budget=None,
 ):
     """一次冻结、一次合并查询。全部成功后才交付读件。"""
     buffer = io.StringIO()
@@ -677,6 +773,11 @@ def query(
         if not sections or sections[-1][1] != label:
             sections.append((buffer.tell(), label))
 
+    indexed = None
+    if scopes:
+        indexed = evidence(folder)
+        mark("旧串范围")
+        scope.describe(scopes, indexed[0], sources or Sources(), X, buffer)
     if words or contrast:
         mark("词查索引")
         lookup(
@@ -687,6 +788,7 @@ def query(
             seen=seen,
             shown=shown,
             mark=mark,
+            indexed=indexed,
         )
     if rules is not None:
         mark("规则")
@@ -704,13 +806,17 @@ def query(
             vol=vol,
             mark=mark,
         )
-    return deliver_query(folder, buffer.getvalue(), shown, report, sections)
+    return deliver_query(
+        folder, buffer.getvalue(), shown, report, sections, budget=budget
+    )
 
 
-def deliver_query(folder, text, shown, report, sections=()):
+def deliver_query(folder, text, shown, report, sections=(), *, budget=None):
     """返回已直出的正文占用。默认短查直出、长查落盘；显式保留报告时短查仍可当场读完。"""
     raw = text.encode()
-    if report is False or (report is None and len(raw) <= INLINE_BYTES):
+    if budget is None:
+        budget = INLINE_BYTES
+    if report is False or (report is None and len(raw) <= budget):
         print(text, end="")
         return len(raw)
     if not raw:
@@ -728,7 +834,7 @@ def deliver_query(folder, text, shown, report, sections=()):
                 {"review": sha(index.read_bytes()), "sha": sha(raw), "shown": shown}
             ),
         )
-    if len(raw) > INLINE_BYTES:
+    if len(raw) > budget:
         guide(path, text)
         start = 1
         for (a, name), (b, _) in pairwise([*sections, (len(text), "")]):
@@ -754,14 +860,15 @@ def review_flags(f):
     return [f"{k}={f[k]}" for k, v in normal.items() if k in f and f[k] != v]
 
 
-def guide_batches(folder, batches, done=()):
+def guide_batches(folder, batches, done=(), received=()):
     print(
-        f"{(folder / 'review.md').as_posix()}（未审批次 {len(batches) - len(done)}；批内并读 offset:limit）"
+        f"{(folder / 'review.md').as_posix()}（未审批次 {len(batches) - len(done)}；其中已取回未确认 {len(received)}；批内并读 offset:limit）"
     )
     for i, part in enumerate(batches, 1):
         if i not in done:
             ranges = " ".join(f"{start}:{count}" for start, count in part["pages"])
-            print(f"批 {i} {part['file']} {ranges}")
+            status = " 已取回，仍须 --done" if i in received else ""
+            print(f"批 {i} {part['file']} {ranges}{status}")
 
 
 def split_blocks(blocks, joined):
@@ -777,7 +884,7 @@ def split_blocks(blocks, joined):
     yield blocks[first:]
 
 
-def collect(folder, plan, receipts, extra, *, sources=None):
+def collect(folder, plan, receipts, extra, *, sources=None, scope_words=()):
     findings, records = merge(folder, plan, receipts)
     identity = sha(encode(plan) + encode(records))
     save(folder / "findings.json", encode(findings))
@@ -788,7 +895,9 @@ def collect(folder, plan, receipts, extra, *, sources=None):
     rules = x2y.load_rule_records()
     traces = {}
     screen = signals.scan(plan, sources)
-    counts = concordance(folder, sources, findings, extra, vol, screen=screen)
+    counts = concordance(
+        folder, sources, findings, extra, vol, screen=screen, scope_words=scope_words
+    )
     signals.generate(folder, plan, sources, screen=screen)
     lines = [
         f"# {code} 复核：{len(findings)} 项；同文件上下文按行共享，省略 X 表示 X=Y。引文核验只列异常及未知项；不等于语义正确。",
@@ -929,6 +1038,7 @@ def collect(folder, plan, receipts, extra, *, sources=None):
         f"证据 evidence.md：lookup D 词 日文 … [--context 单元码:行号 …] [--report]。\nedits.tsv 表头：{sheet.HEADER}\n"
         "本卷位置写 来源@单元尾号:行号，旧与引文可用 = 或 =首锚|尾锚，新可用 ~原片段|新片段。\n"
         "写表后 check D --done 已读批号或查询报告名 … --next 附后续整批；可同查 --find 正则、--rules 正则和 --context 位置 …。\n"
-        "长章可分批确认；直出已读全不必再读文件。恢复候选位置用 check D --index。\n"
+        "整批取回尚未审完可随局检加 --received 起批-末批，--next 跳过但不算已审。\n"
+        "拟写前查 --scope 旧串 [日文锚点 …]（可重复）；回查 --reports 正则 [报告名 …] 或 check D --index [正则]。\n"
         "裁决齐、各批已审且 ?单元尾号:行号 待查项已解决时，末次局检可加 --preview。"
     )
