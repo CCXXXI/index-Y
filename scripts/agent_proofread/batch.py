@@ -5,7 +5,6 @@ import re
 import shutil
 import tempfile
 from collections import Counter, defaultdict
-from itertools import pairwise
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -31,8 +30,11 @@ from sync import x2y
 from sync.epub_text import text_files
 
 
-def decisions(folder, plan, sources=None, *, partial=False, edited=None):
-    findings, records = merge(folder, plan, [])
+def decisions(
+    folder, plan, sources=None, receipt_dir=None, *, partial=False, edited=None
+):
+    # 归并先在临时目录验整卷；阅读回执仍按派发时的绝对路径验收。
+    findings, records = merge(receipt_dir or folder, plan, [])
     if json.loads((folder / "findings.json").read_bytes()) != findings:
         raise ValueError("发现清单与验收结果不符，请重新 collect")
     doc = json.loads((folder / "decisions.json").read_bytes())
@@ -42,6 +44,13 @@ def decisions(folder, plan, sources=None, *, partial=False, edited=None):
     tables, refs = sheet.read(
         folder, plan, doc, findings, sources=sources, edited=edited
     )
+    validate_decisions(plan, findings, doc, partial=partial)
+    vf.verify(plan["vol"], findings, JP, sources.aligned)
+    models = list(dict.fromkeys(r["model"] for r in records))
+    return findings, doc, models, tables, refs
+
+
+def validate_decisions(plan, findings, doc, *, partial):
     yes, no = doc["accept"], doc["reject"]
     if (
         not isinstance(yes, list)
@@ -81,9 +90,6 @@ def decisions(folder, plan, sources=None, *, partial=False, edited=None):
         ):
             raise ValueError("校正引文不能为空")
         f.update(changes)
-    vf.verify(plan["vol"], findings, JP, sources.aligned)
-    models = list(dict.fromkeys(r["model"] for r in records))
-    return findings, doc, models, tables, refs
 
 
 def candidates(tables, doc, stage=None):
@@ -229,6 +235,11 @@ def check(folder, plan, *, edited=None, sources=None):
     findings, doc, _, tables, refs = decisions(
         folder, plan, sources, partial=True, edited=edited
     )
+    check_tables(folder, plan, findings, doc, tables, refs, sources)
+    return findings, doc
+
+
+def check_tables(folder, plan, findings, doc, tables, refs, sources):
     check_local(plan, findings, doc, tables, refs, sources)
     groups, bounds, _, _ = candidates(tables, doc)
     problems = []
@@ -253,7 +264,6 @@ def check(folder, plan, *, edited=None, sources=None):
     if groups:
         advise(folder, known, groups, bounds, sources, doc, refs)
     print(f"局检通过：{len(refs)} 条候选；通用段落点、跨卷归属和双模拟留待 preview。")
-    return findings, doc
 
 
 def advise(folder, known, groups, bounds, sources, doc, refs):
@@ -321,7 +331,7 @@ def rule_keys(groups):
     return keys
 
 
-def check_spots(items, problems, keys, sources, doc, *, refs=None):
+def check_spots(items, problems, keys, sources, doc, *, refs=None, on_overlap=None):
     """以扫描所得真实区间核对交叠和逐行依据；不从修订理由中另取引文。"""
     locate = doc.get("locate", {})
     targets = doc.get("targets", {})
@@ -341,11 +351,22 @@ def check_spots(items, problems, keys, sources, doc, *, refs=None):
         spans = sorted(
             (a, b, key) for key, matches in spots.items() for a, b in matches
         )
-        for (_, end, left), (start, _, right) in pairwise(spans):
-            if start < end:
+        # 按交叠连通区间分组；长串内的多个不相邻短串也属同一仲裁组。
+        i = 0
+        while i < len(spans):
+            start, end, _ = spans[i]
+            j = i + 1
+            while j < len(spans) and spans[j][0] < end:
+                end = max(end, spans[j][1])
+                j += 1
+            if j > i + 1:
                 line = raw.count("\n", 0, start) + 1
-                labels = [label(k) for k in (left, right)]
-                problems.append(f"{rel}:{line} 候选交叠：{' / '.join(labels)}")
+                place = f"{rel}:{line}"
+                group = list(dict.fromkeys(key for _, _, key in spans[i:j]))
+                problems.append(f"{place} 候选交叠：{' / '.join(map(label, group))}")
+                if on_overlap:
+                    on_overlap(place, group)
+            i = j
         for key, positions in spots.items():
             note = keys[key][2]
             if key in targets and (
@@ -453,7 +474,7 @@ def changes(
     return hits, rows, sha(after.encode())
 
 
-def simulate(folder, doc, sources, tables):
+def simulate(folder, doc, sources, tables, *, on_overlap=None):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         stage = Path(tmp) / "rules"
         groups, bounds, rules, files = candidates(tables, doc, stage)
@@ -476,7 +497,9 @@ def simulate(folder, doc, sources, tables):
             return seqs[vol]
 
         items, problems = ar.scan_corpus(groups, bounds)
-        fallback = check_spots(items, problems, keys, sources, doc)
+        fallback = check_spots(
+            items, problems, keys, sources, doc, on_overlap=on_overlap
+        )
         if problems:
             raise ValueError("前置核验失败（回放前）：\n" + "\n".join(problems))
         for vol, path, raw, spots in items:
@@ -553,12 +576,21 @@ def attribute(result, findings, doc, plan, sources):
             raise ValueError(f"发现 {i} 对应引文未改或来源不符，核对候选和编号")
 
 
-def preview(folder, plan, since=None, *, sources=None, require_progress=False):
+def preview(
+    folder,
+    plan,
+    since=None,
+    *,
+    sources=None,
+    require_progress=False,
+    receipt_dir=None,
+    on_overlap=None,
+):
     inputs = input_id(folder)
     identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
     previous = reports.snapshot(folder, since, identity) if since is not None else None
     sources = sources or Sources()
-    findings, doc, models, tables, refs = decisions(folder, plan, sources)
+    findings, doc, models, tables, refs = decisions(folder, plan, sources, receipt_dir)
     total = sum(len(rows) for rows, _ in tables.values())
     prefilled = doc.get("prefilled", 0)
     print(f"预览输入：显式候选 {total - prefilled} 条，预填 {prefilled} 条。")
@@ -566,7 +598,7 @@ def preview(folder, plan, since=None, *, sources=None, require_progress=False):
     if require_progress or (folder / "progress.json").exists():
         progress.load(folder, plan).require_complete()
     code = jp_align.vol_code(plan["vol"])
-    result = simulate(folder, doc, sources, tables)
+    result = simulate(folder, doc, sources, tables, on_overlap=on_overlap)
     result.update(
         identity=identity,
         code=code,
@@ -590,6 +622,10 @@ def preview(folder, plan, since=None, *, sources=None, require_progress=False):
     if inputs != input_id(folder) or source_id([code]) != plan["original"]:
         raise ValueError("预览期间材料或原文漂移")
     result["inputs"] = inputs
+    if (folder / "joined.json").exists():
+        result["packages"] = len(
+            json.loads((folder / "joined.json").read_bytes())["seals"]
+        )
     result["reports"] = {name: sha(data) for name, data in materials.items()}
     raw = encode(result)
     token = sha(raw)
@@ -600,6 +636,12 @@ def preview(folder, plan, since=None, *, sources=None, require_progress=False):
         (folder / "delta.md").unlink(missing_ok=True)
     save(folder / "previews" / f"{token}.json", raw)
     save(folder / "preview.json", raw)
+    if receipt_dir is not None:
+        return
+    guide_preview(folder, token, header, materials, since)
+
+
+def guide_preview(folder, token, header, materials, since):
     print(header)
     report = "preview.md" if since is None else "delta.md"
     guide(folder / report, materials[report].decode())
@@ -609,6 +651,8 @@ def preview(folder, plan, since=None, *, sources=None, require_progress=False):
 
 def input_id(folder):
     files = ["plan.json", "accepted.json", "findings.json", "decisions.json"]
+    if (folder / "joined.json").exists():
+        files.append("joined.json")
     if (folder / "edits.tsv").exists():
         files.append("edits.tsv")
     if (folder / "progress.json").exists():

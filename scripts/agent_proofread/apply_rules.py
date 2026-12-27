@@ -77,6 +77,17 @@ def final_form(new: str, common: list[tuple[str, str]]) -> str:
     return new
 
 
+class TriggerMismatch(SystemExit):
+    """保留原退出语义，供分包归并从本次投射的实触发中诊断顺序依赖。"""
+
+    def __init__(self, path, key, original, prior):
+        super().__init__(f"{path.name}: {key[1]} 实际触发位置与 X 不一致")
+        self.path = path
+        self.key = key
+        self.original = original
+        self.prior = prior
+
+
 def project_spans(path, original, seq, spans, *, baseline=False):
     """将每个 X 区间映射到真实管道终态。基线内原有改写可以落在区间内。"""
     content = original
@@ -103,7 +114,8 @@ def project_spans(path, original, seq, spans, *, baseline=False):
         content = pattern.sub(replace, content)
         if check_key:
             if [(a, b) for a, b, _ in edits] != spans[key]:
-                sys.exit(f"{path.name}: {old_text} 实际触发位置与 X 不一致")
+                prior = [k for k, _ in active if k in fired and k[0] == section]
+                raise TriggerMismatch(path, key, original, prior)
             fired.add(key)
         if not edits or not active:
             continue

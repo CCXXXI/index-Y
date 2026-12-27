@@ -1,0 +1,279 @@
+"""显式离线回放：uv run python tests/replay_proof_packs.py <原轮次目录> <校正提交>。
+
+用当前实现、原收件、原审读索引和写前树拆合历史编辑表。保留原行序用于精确对拍；
+另用新包的默认顺序验证效果。分配的是回放负载，不声称恢复历史执行者或语义判断。
+"""
+
+import argparse
+import io
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from contextlib import closing, redirect_stdout
+from importlib import import_module
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+run = import_module("agent_proofread.run")
+batch, packs, review, progress = run.batch, run.packs, run.review, run.progress
+plan_chunks, sheet, signals = run.plan_chunks, run.sheet, review.signals
+encode, sha = review.encode, review.sha
+lib, x2y = run.lib, run.x2y
+
+
+def rule_tree(rev):
+    entries = lib.git("ls-tree", "-rz", rev, "--", "rules").decode().split("\0")[:-1]
+    result = {}
+    for ent in entries:
+        meta, path = ent.split("\t", 1)
+        assert meta.startswith("100644 blob ") and Path(path).parent == Path("rules")
+        result[path] = meta.split()[2]
+    assert result
+    return result
+
+
+def baseline(root, base, pin, patch):
+    # 固定 X 只读。对照树单独生成，绝不以当前已校 Y 或规则作写前基线。
+    lib.assert_x_clean(pin)
+    (root / "rules").mkdir()
+    with closing(lib.CatFile()) as blobs:
+        for path, oid in rule_tree(base).items():
+            (root / path).write_bytes(blobs.read(oid))
+    x2y.render(root / "rules", root / "EPUB")
+    lib.check_rendered_tree(base, pin, lib.rendered_blobs(root / "EPUB"), [])
+    x = root / "index-X/EPUB"
+    shutil.copytree(review.X, x, copy_function=os.link)
+    for module in (plan_chunks, batch.vf, batch, batch.ar, review):
+        patch.setattr(module, "ROOT", root)
+    for module in (batch, review):
+        patch.setattr(module, "X", x)
+        patch.setattr(module, "Y", root / "EPUB")
+    patch.setattr(x2y, "RULES_DIR", root / "rules")
+
+
+def split(folder, plan, packets, findings, sources, tmp):
+    """仅以写前索引和输入表拆件，不读批准版的规则、命中或排序。"""
+    owner = {key: p.name for p in packets.values() for key in p.ids}
+    shown = {s: p.name for p in packets.values() for s in p.shown}
+    edits = (folder / "edits.tsv").read_bytes()
+    lines = edits.decode("utf-8-sig").splitlines()
+    controls = json.loads((folder / "decisions.json").read_bytes())
+    prefill = signals.scan(plan, sources).drafts
+    rows = sheet.entries(
+        edits, plan, {**controls, "reject": {}}, findings, sources, prefill=prefill
+    )
+    local = {name: [sheet.HEADER] for name in packets}
+    aux = {name: json.loads(encode(packs.EMPTY)) for name in packets}
+    order = {}
+    first = {}
+    shared = []
+    unassigned = 0
+    located = {}
+    for key in controls.get("locate", {}):
+        file, n = key.rsplit(":", 1)
+        [path] = review.X.rglob(file)
+        located[key] = (
+            batch.jp_align.vol_code(path.relative_to(review.X).as_posix()),
+            path.read_text(encoding="utf8").splitlines()[int(n) - 1],
+        )
+
+    def put(name, line, rank):
+        local[name].append(line)
+        order[f"{name}:{len(local[name])}"] = rank
+
+    for i, e in enumerate(rows):
+        line = lines[e.line - 1]
+        tags = defaultdict(list)
+        for t in e.origin.split(","):
+            if t != "P":
+                tags[owner[t]].append(t)
+        if len(tags) > 1:
+            shared.append(list(tags))
+        if "P" in e.origin.split(","):
+            if tags:
+                name = next(iter(tags))
+            elif e.anchor.startswith("!"):
+                name = shown[e.anchor[1:]]
+            elif e.anchor and (ref := f"{e.section}-{e.anchor[1:]}") in shown:
+                name = shown[ref]
+            else:
+                # 未记批号的 P 没有唯一历史归属，轮转分摊，不倒推语义来源。
+                name = list(packets)[unassigned % len(packets)]
+                unassigned += 1
+            tags[name].append("P")
+        for name, items in tags.items():
+            first.setdefault(e.section, name)
+            for key, (code, text) in located.items():
+                if e.section in (code, "_common") and batch.ar.re.search(e.old, text):
+                    aux[name].setdefault("locate", {})[key] = controls["locate"][key]
+            if e.old in controls.get("bounds", {}):
+                aux[name].setdefault("bounds", {})[e.old] = controls["bounds"][e.old]
+            if e.anchor.startswith("!"):
+                text = e.anchor
+            else:
+                text = ",".join(items) + line[len(e.origin) :]
+            put(name, text, i)
+    for i, line in enumerate(lines[1:], len(rows)):
+        if line.startswith("-"):
+            put(owner[line[1:].split("\t")[0]], line, i)
+    for tag, correction in controls.get("correct", {}).items():
+        aux[owner[tag]].setdefault("correct", {})[tag] = correction
+    for name, remove in controls.get("replace", {}).items():
+        aux[first[name]]["replace"][name] = remove
+    assert {k for a in aux.values() for k in a.get("locate", {})} == located.keys()
+    parts = []
+    for name, packet in reversed(packets.items()):
+        path = tmp / name
+        path.mkdir()
+        (path / "review.md").write_bytes(packet.material)
+        (path / "edits.tsv").write_bytes(("\n".join(local[name]) + "\n").encode())
+        (path / "decisions.json").write_bytes(encode(aux[name]))
+        part = packs.parse(
+            packet, packet.read(tmp), plan, findings, sources, prefill=prefill
+        )
+        with redirect_stdout(io.StringIO()):
+            packs.check_part(folder, plan, sources, findings, part, prefill=prefill)
+        parts.append(part)
+    return (
+        parts,
+        order,
+        {
+            "split_origins": shared,
+            "unassigned_P": unassigned,
+            "explicit": sum(not e.anchor.startswith("!") for e in rows),
+        },
+    )
+
+
+def compare(original, stage, *, ordered):
+    result = json.loads((stage / "preview.json").read_bytes())
+    for key in original.keys() - {"inputs", "reports", "rules", "hits", "files"}:
+        assert result[key] == original[key], key
+    if ordered:
+        for key in ("rules", "hits", "files"):
+            assert result[key] == original[key], key
+    else:
+        # 同一规则可能因批次顺序不同而改号。比较全部规则和每个实际命中的关联内容。
+        def signatures(doc):
+            rules = [encode(r) for r in doc["rules"]]
+            hits = [
+                encode({**h, "rule": sha(rules[h["rule"] - 1])}) for h in doc["hits"]
+            ]
+            return (
+                Counter(rules),
+                Counter(hits),
+                {n: d for n, d in doc["files"].items() if n.startswith("EPUB/")},
+            )
+
+        assert signatures(result) == signatures(original)
+    return result
+
+
+def replay(folder, fix, tmp, patch):
+    assert folder.parent == run.ROUNDS and re.fullmatch("[0-9a-f]{7,40}", fix)
+    plan = json.loads((folder / "plan.json").read_bytes())
+    token = json.loads((folder / "applied.json").read_bytes())["approval"]
+    original = run.approved(folder, token)
+    base = plan["base"]
+    assert (
+        original["base"]
+        == base
+        == lib.git("show", "-s", "--format=%P", fix).decode().strip()
+    )
+    assert (
+        sha(encode(plan) + (folder / "accepted.json").read_bytes())
+        == original["identity"]
+    )
+    pin = lib.git("rev-parse", f"{base}:index-X").decode().strip()
+    baseline(tmp, base, pin, patch)
+    sources = review.Sources()
+    actual = plan_chunks.make_plan(
+        plan["vol"],
+        plan["target"],
+        plan["overlap"],
+        folder,
+        verify=True,
+        aligned=sources.aligned,
+    )
+    assert (
+        dict(actual, base=base, original=review.source_id([original["code"]], sources))
+        == plan
+    )
+    findings, records = review.merge(folder, plan, [])
+    assert findings == json.loads((folder / "findings.json").read_bytes())
+    state = progress.load(folder, plan)
+    state.require_complete()
+    packets = packs.partition(state, findings)
+    parts, order, stats = split(folder, plan, packets, findings, sources, tmp)
+    for ordered in (True, False):
+        stage = tmp / ("ordered" if ordered else "native")
+        stage.mkdir()
+        packs.project(
+            folder, stage, plan, sources, parts, [], order=order if ordered else None
+        )
+        assert progress.load(stage, plan).done == state.done
+        result = compare(original, stage, ordered=ordered)
+        assert result["packages"] == len(parts)
+        _, doc, _, tables, _ = batch.decisions(stage, plan, sources, folder)
+        rules = stage / "rules"
+        batch.candidates(tables, doc, rules)
+        if ordered:
+            paths = sorted(rules.iterdir())
+            hashes = lib.hash_paths(
+                lib.git, [p.as_posix() for p in paths], "--no-filters"
+            )
+            assert {
+                f"rules/{p.name}": oid for p, oid in zip(paths, hashes, strict=True)
+            } == rule_tree(fix)
+        x2y.render(rules, stage / "EPUB")
+        blobs = lib.rendered_blobs(stage / "EPUB")
+        lib.check_rendered_tree(fix, pin, blobs, [])
+        for name, digest in result["files"].items():
+            assert sha((stage / name).read_bytes()) == digest, name
+        stats["epub_files"] = len(blobs)
+        stats["native_order_changed"] = result["rules"] != original["rules"]
+        stats["dependencies"] = json.loads((stage / "joined.json").read_bytes())[
+            "dependencies"
+        ]
+    assert run.approved(folder, token) == original
+    return {
+        "code": original["code"],
+        "base": base,
+        "fix": fix,
+        "approval": token,
+        "readers": len(records),
+        "packets": len(parts),
+        "supplemental": sum(not p.ids for p in packets.values()),
+        "positions": sum(len(p.shown) for p in packets.values()),
+        "findings": len(findings),
+        "rules": len(original["rules"]),
+        "hits": len(original["hits"]),
+        "lines": len(original["rows"]),
+        **stats,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("fix")
+    args = parser.parse_args()
+    if not __debug__ or Path.cwd() != ROOT or Path(lib.repo_root()).resolve() != ROOT:
+        parser.error("须在仓库根目录启用断言运行")
+    with (
+        tempfile.TemporaryDirectory(dir=run.ROUNDS.parent) as tmp,
+        pytest.MonkeyPatch.context() as patch,
+    ):
+        result = replay(args.folder.resolve(strict=True), args.fix, Path(tmp), patch)
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

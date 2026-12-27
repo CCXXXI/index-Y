@@ -1,6 +1,7 @@
 """主审输入：把一张编辑表或分卷候选读成同一批规则，保留实际编写位置。"""
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import jp_align
@@ -152,6 +153,36 @@ def expand(plan, choices, sources, address, fields, where):
     return old, new, cite, reason
 
 
+@dataclass(frozen=True)
+class Entry:
+    """一条展开后的候选，保留编辑物理行；同一行可逐个展开多个 ! 位置。"""
+
+    line: int
+    section: str
+    origin: str
+    old: str
+    new: str
+    cite: str
+    reason: str
+    anchor: str = ""
+
+    @property
+    def note(self):
+        return f"原文「{self.cite}」；{self.reason}" if self.cite else self.reason
+
+
+def tables_for(entries):
+    tables, refs = {}, {}
+    for e in entries:
+        rows, origins = tables.setdefault(e.section, ([], {}))
+        rows.append((e.old, e.new, e.note))
+        origins[e.old] = e.origin
+        where = f"edits.tsv:{e.line}"
+        refs[e.section, e.old] = f"{where} {e.anchor} {e.note}" if e.anchor else where
+    # 与分卷文件走相同的表序；表内严格保留编辑次序。
+    return {k: tables[k] for k in sorted(tables, key=Path)}, refs
+
+
 def read(folder, plan, choices, findings, *, sources=None, edited=None):
     """短表以显式来源报采纳，不从建议或未拒绝编号推断。绝不回写另一种输入。"""
     sheet = folder / "edits.tsv"
@@ -170,6 +201,11 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
     if paths or choices["accept"] != [] or choices["reject"] != {}:
         raise ValueError("edits.tsv 不可与分卷候选或手填 accept/reject 混用")
     raw = sheet.read_bytes() if edited is None else edited
+    return tables_for(entries(raw, plan, choices, findings, sources))
+
+
+def entries(raw, plan, choices, findings, sources, *, prefill=None):
+    result = []
     lines = raw.decode("utf-8-sig").splitlines()
     if not lines or lines[0] != HEADER:
         raise ValueError(f"edits.tsv:1 须为 {HEADER}")
@@ -192,7 +228,11 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
             return
         if key.startswith("!") and not fields:
             if drafts is None:
-                drafts = signals.scan(plan, sources).drafts
+                drafts = (
+                    signals.scan(plan, sources).drafts
+                    if prefill is None
+                    else prefill.copy()
+                )
             unit, _, numbers = key.partition(":")
             for number in numbers.split(","):
                 anchor = f"{unit}:{number}"
@@ -203,12 +243,10 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
                     "locate", {}
                 ) or old in choices.get("bounds", {}):
                     raise ValueError(f"{where} 错位或定界须改用显式候选：{anchor}")
-                rows, origins = tables.setdefault(code, ([], {}))
-                note = f"原文「{cite}」；{signals.REASON}"
-                rows.append((old, new, note))
+                result.append(
+                    Entry(n, code, "P", old, new, cite, signals.REASON, anchor)
+                )
                 choices["prefilled"] += 1
-                origins[old] = "P"
-                refs[code, old] = f"{where} {anchor} {note}"
                 choices.setdefault("targets", {})[plan["vol"], old] = (rel, lineno)
             return
         if re.fullmatch(r"-[1-9][0-9]*", key) and len(fields) == 1:
@@ -254,13 +292,19 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
             cite and not re.fullmatch(r"[^「」；]+(?:」「[^「」；]+)*", cite)
         ):
             raise ValueError(f"{where} 缺少理由或引文格式错误，多段用 」「 分隔")
-        note = f"原文「{cite}」；{reason}" if cite else reason
-        rows, origins = tables.setdefault(section, ([], {}))
-        rows.append((old, new, note))
-        origins[old] = origin
-        refs[section, old] = f"{where} @{address} {note}" if address else where
+        result.append(
+            Entry(
+                n,
+                section,
+                origin,
+                old,
+                new,
+                cite,
+                reason,
+                f"@{address}" if address else "",
+            )
+        )
 
     check_rows(enumerate(lines[1:], 2), parse)
     choices["accept"] = sorted(accepted)
-    # 与分卷文件走相同的表序；表内严格保留编辑次序。
-    return {k: tables[k] for k in sorted(tables, key=Path)}, refs
+    return result

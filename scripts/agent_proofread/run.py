@@ -16,7 +16,7 @@ from time import perf_counter_ns
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
-from agent_proofread import batch, plan_chunks, progress, review, scope, sheet
+from agent_proofread import batch, packs, plan_chunks, progress, review, scope, sheet
 from agent_proofread.apply_rules import HEADER
 from agent_proofread.review import encode, save, sha, source_id
 from sync import lib_triage as lib
@@ -324,6 +324,9 @@ def stats(folder):
         "program": Path(__file__).relative_to(ROOT).as_posix(),
         "actions": {
             "collect": {},
+            "pack": {},
+            "seal": {},
+            "join": {},
             "check": {},
             "context": {},
             "lookup": {},
@@ -346,7 +349,7 @@ def stats(folder):
                 "--index",
             ],
             "groups": {
-                "validation": ["check", "preview", "delta"],
+                "validation": ["check", "seal", "join", "preview", "delta"],
                 "query": ["context", "lookup"],
             },
         },
@@ -358,13 +361,25 @@ def stats(folder):
                 r"编辑表：--sheet [a-f0-9]{64}",
             ],
         },
-        "milestones": ["collect", "preview", "apply", "commit"],
-        "edits": ["edits.tsv", "decisions.json", "candidates/*.tsv"],
+        "milestones": [
+            "collect",
+            "join" if "packages" in doc else "preview",
+            "apply",
+            "commit",
+        ],
+        "edits": [
+            "edits.tsv",
+            "decisions.json",
+            "candidates/*.tsv",
+            "packs/*/edits.tsv",
+            "packs/*/decisions.json",
+        ],
         "edit_flags": ["--set", "--retry"],
         "artifact": {
             "code": doc["code"],
             "characters": plan["chars"],
             "workers": len(owners),
+            "packages": doc.get("packages", 0),
             "worker_findings": [len(r["result"]["findings"]) for r in records],
             "reported": doc["accepted"] + len(doc["rejected"]),
             "accepted": doc["accepted"],
@@ -655,6 +670,15 @@ def main():
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
     reading = ("collect", "check", "lookup", "context")
+    for stage, help_text in (
+        ("pack", "从空白整卷表创建或核对独立审读包，不派发任务"),
+        ("seal", "确认已完整审读并交回指定包；改动后需重新交回"),
+        ("join", "仅接受全套交件，归并并联合预览，通过后移交整卷表"),
+    ):
+        cmd = stages.add_parser(stage, help=help_text, description=help_text)
+        cmd.add_argument("folder", type=Path, help="collect 成功的轮次目录")
+        if stage == "seal":
+            cmd.add_argument("number", type=int, help="已审包号")
     for stage in (*reading, "preview", "apply", "finish", "stats"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
@@ -846,12 +870,24 @@ def main():
     budget = review.INLINE_BYTES
     try:
         with stage_result(folder, name, fingerprint):
+            if (
+                (folder / "packs").exists()
+                and not (folder / "joined.json").exists()
+                and args.stage not in ("pack", "seal", "join", "context", "lookup")
+            ):
+                raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
             if args.stage == "apply":
                 return apply(folder, args.approve)
             if args.stage == "finish":
                 return finish(folder, args.model, args.commit, full=args.full)
             sources = review.Sources()
             plan = frozen(folder, sources)
+            if args.stage == "pack":
+                return packs.pack(folder, plan)
+            if args.stage == "seal":
+                return packs.seal(folder, plan, sources, args.number)
+            if args.stage == "join":
+                return packs.join(folder, plan, sources)
             if args.stage == "preview":
                 return batch.preview(folder, plan, args.since, sources=sources)
             budget = read_stage(args, folder, plan, sources)
@@ -864,7 +900,7 @@ def main():
                 )
     finally:
         path = folder / "edits.tsv"
-        if args.stage in ("check", "preview") and path.is_file():
+        if args.stage in ("check", "preview", "join") and path.is_file():
             raw = path.read_bytes()
             if args.stage == "check" and args.index:
                 output = io.StringIO()
