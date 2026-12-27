@@ -247,6 +247,30 @@ def test_partition_rejects_duplicate_id_and_page_hole(api):
         api.partition(state, [{"file": "f"}, {"file": "f"}])
 
 
+@pytest.mark.parametrize("ordered", [True, False])
+def test_replay_matches_removals_per_section_not_packet_order(tmp_path, ordered):
+    compare = import_module("replay_proof_packs").compare
+    original = {
+        "rules": [{"old": "甲"}, {"old": "乙"}],
+        "hits": [{"rule": 1, "line": 2}],
+        "files": {},
+        "replace": {"S1_01": ["甲", "乙"], "S1_02": ["丙"]},
+    }
+    path = tmp_path / "preview.json"
+    reversed_keys = {"S1_01": ["乙", "甲"], "S1_02": ["丙"]}
+    rt.dump(path, dict(original, replace=reversed_keys))
+    compare(original, tmp_path, ordered=ordered)
+    for change in (
+        {"replace": {"S1_01": ["甲"], "S1_02": ["丙"]}},
+        {"replace": {"S1_01": ["甲", "乙", "甲"], "S1_02": ["丙"]}},
+        {"replace": {"S1_01": ["甲"], "S1_02": ["乙", "丙"]}},
+        {"rules": original["rules"][::-1]},
+    ):
+        rt.dump(path, {**original, **change})
+        with pytest.raises(AssertionError):
+            compare(original, tmp_path, ordered=ordered)
+
+
 def test_rollback_after_promotion_failure(api, tmp_path, monkeypatch):
     stage = tmp_path / "stage"
     stage.mkdir()

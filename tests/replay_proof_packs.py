@@ -274,8 +274,17 @@ def handoff(folder, stage, plan, state, findings, sources, parallel, original):
 
 def compare(original, stage, *, ordered):
     result = json.loads((stage / "preview.json").read_bytes())
+
+    # merged_tsv 按旧键成员过滤；取代声明的包序不决定保留规则或新增规则的次序。
+    # 连同所属分卷和重复数逐一核对，不对生产规则或命中去重。
+    def removals(doc):
+        return {section: Counter(keys) for section, keys in doc["replace"].items()}
+
     for key in original.keys() - {"inputs", "reports", "rules", "hits", "files"}:
-        assert result[key] == original[key], key
+        if key == "replace":
+            assert removals(result) == removals(original), key
+        else:
+            assert result[key] == original[key], key
     if ordered:
         for key in ("rules", "hits", "files"):
             assert result[key] == original[key], key
