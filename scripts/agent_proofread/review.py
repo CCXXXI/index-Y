@@ -7,7 +7,7 @@ import os
 import tempfile
 from collections import Counter, defaultdict
 from functools import lru_cache
-from itertools import groupby
+from itertools import groupby, pairwise
 from pathlib import Path
 
 import active_rules
@@ -24,6 +24,10 @@ ROOT = Path(__file__).resolve().parents[2]
 JP = ROOT.parent / "index-jp"
 X = ROOT / "index-X/EPUB"
 Y = ROOT / "EPUB"
+
+# 查询和续读共享直出预算，另给进度、诊断和阶段回执留余量。批大小只是目标，不能拆开证据。
+INLINE_BYTES = 32 * 1024
+BATCH_BYTES = INLINE_BYTES // 2
 
 
 def sha(raw: bytes) -> str:
@@ -309,6 +313,7 @@ def context(
     sources=None,
     find=None,
     vol=None,
+    mark=None,
 ):
     """批量回读基线的指定位置；只在实际语料中解析标识，不自行拼装路径。"""
     if around < 0:
@@ -356,6 +361,9 @@ def context(
             )
     print("# 基线对照（不含候选），省略 X 表示 X=Y", file=stream)
     for rel, lines in windows.items():
+        if mark:
+            unit = None if find is not None and vol is None else jp_align.unit_code(rel)
+            mark(f"邻文/{unit or jp_align.vol_code(rel) or '其他'}")
         print(f"## {rel}", file=stream)
         xs, ys, jp = sources.lines(rel)
         for n in sorted(lines):
@@ -566,7 +574,9 @@ def concordance(folder, sources, fields, extra, vol, *, screen=None):
     return counts
 
 
-def lookup(folder, words, *, contrast=False, stream=None, seen=None, shown=None):
+def lookup(
+    folder, words, *, contrast=False, stream=None, seen=None, shown=None, mark=None
+):
     """一次读取多个词的全部证据，按位置去重。"""
     doc = json.loads((folder / "evidence.json").read_bytes())
     raw = (folder / "evidence.md").read_bytes()
@@ -626,8 +636,16 @@ def lookup(folder, words, *, contrast=False, stream=None, seen=None, shown=None)
             continue
         if shown is not None:
             shown[key] = ref
+        if mark:
+            mark(
+                "原文页"
+                if ref.startswith("原文页:")
+                else f"词查/{jp_align.vol_code(ref) or '其他'}"
+            )
         print("\n".join(lines[start:stop]), file=stream)
     if reused:
+        if mark:
+            mark("词查已审")
         print(
             f"# 已审同位置同内容 {len(reused)} 处（位置→evidence.md 行，--full 展开）："
             + "、".join(reused),
@@ -649,14 +667,32 @@ def query(
     vol=None,
     rules=None,
 ):
-    """一次冻结、一次合并查询。只有完整成功的长查询才落独立读件。"""
+    """一次冻结、一次合并查询。全部成功后才交付读件。"""
     buffer = io.StringIO()
     shown = {}
+    sections = []
+
+    def mark(label):
+        # 在排印时定位，既不解析正文，也不把 evidence.md 的行号当作本次报告行号。
+        if not sections or sections[-1][1] != label:
+            sections.append((buffer.tell(), label))
+
     if words or contrast:
-        lookup(folder, words, contrast=contrast, stream=buffer, seen=seen, shown=shown)
+        mark("词查索引")
+        lookup(
+            folder,
+            words,
+            contrast=contrast,
+            stream=buffer,
+            seen=seen,
+            shown=shown,
+            mark=mark,
+        )
     if rules is not None:
+        mark("规则")
         rule_matches(search_pattern(rules), buffer)
     if positions or find is not None:
+        mark("邻文索引")
         context(
             positions or [],
             around,
@@ -666,28 +702,44 @@ def query(
             sources=sources,
             find=search_pattern(find) if find is not None else None,
             vol=vol,
+            mark=mark,
         )
-    text = buffer.getvalue()
-    if not report:
+    return deliver_query(folder, buffer.getvalue(), shown, report, sections)
+
+
+def deliver_query(folder, text, shown, report, sections=()):
+    """返回已直出的正文占用。默认短查直出、长查落盘；显式保留报告时短查仍可当场读完。"""
+    raw = text.encode()
+    if report is False or (report is None and len(raw) <= INLINE_BYTES):
         print(text, end="")
-    elif text:
-        with tempfile.NamedTemporaryFile(
-            dir=folder, prefix="query-", suffix=".md", delete=False
-        ) as f:
-            f.write(text.encode())
-        path = Path(f.name)
-        if (folder / "review.json").is_file():
-            save(
-                path.with_suffix(".json"),
-                encode(
-                    {
-                        "review": sha((folder / "review.json").read_bytes()),
-                        "sha": sha(text.encode()),
-                        "shown": shown,
-                    }
-                ),
-            )
+        return len(raw)
+    if not raw:
+        return 0
+    with tempfile.NamedTemporaryFile(
+        dir=folder, prefix="query-", suffix=".md", delete=False
+    ) as f:
+        f.write(raw)
+    path = Path(f.name)
+    index = folder / "review.json"
+    if index.is_file():
+        save(
+            path.with_suffix(".json"),
+            encode(
+                {"review": sha(index.read_bytes()), "sha": sha(raw), "shown": shown}
+            ),
+        )
+    if len(raw) > INLINE_BYTES:
         guide(path, text)
+        start = 1
+        for (a, name), (b, _) in pairwise([*sections, (len(text), "")]):
+            count = text.count("\n", a, b)
+            print(f"{name} {start}:{count}")
+            start += count
+        return 0
+    print(f"# {path.as_posix()} 直出")
+    print(text, end="")
+    print(f"# {path.name} 直出结束")
+    return len(raw)
 
 
 def review_flags(f):
@@ -710,6 +762,19 @@ def guide_batches(folder, batches, done=()):
         if i not in done:
             ranges = " ".join(f"{start}:{count}" for start, count in part["pages"])
             print(f"批 {i} {part['file']} {ranges}")
+
+
+def split_blocks(blocks, joined):
+    """仅在无跨界引用的位置分批，保留发现次序及其共享邻文。"""
+    cuts = [i for i in range(len(blocks)) if i not in joined]
+    first = size = 0
+    for a, b in pairwise([*cuts, len(blocks)]):
+        cost = sum(len(text.encode()) + 1 for text, _, _ in blocks[a:b])
+        if size and size + cost > BATCH_BYTES:
+            yield blocks[first:a]
+            first, size = a, 0
+        size += cost
+    yield blocks[first:]
 
 
 def collect(folder, plan, receipts, extra, *, sources=None):
@@ -781,6 +846,7 @@ def collect(folder, plan, receipts, extra, *, sources=None):
             range(lo, hi + 1), key=lambda n: shown.get((rel, n))
         ):
             if owner is not None:
+                joined.update(range(order[owner] + 1, order[i] + 1))
                 first, *rest = window
                 last = f"-{rest[-1]}" if rest else ""
                 lines.append(f"L{first}{last} 见第 {owner} 项")
@@ -790,7 +856,7 @@ def collect(folder, plan, receipts, extra, *, sources=None):
                 show_line(rel, n)
         return [reference(rel, n) for n in sorted({f["line"], *range(start, end + 1)})]
 
-    # 保持发现编号不变；每章的所有补查和共享邻文必须在同一审读批内。
+    # 按书脊排章，不改发现编号；补查以完整位置为最小单位。
     chapters = dict.fromkeys(name for scope in plan["scopes"] for name, _, _ in scope)
     by_file = defaultdict(list)
     for i, f in enumerate(findings, 1):
@@ -807,26 +873,36 @@ def collect(folder, plan, receipts, extra, *, sources=None):
             continue
         # 引文、问题和块注可能含换行。按实际输出计数，未决项可单独续读。
         cursor = offset + sum(1 + s.count("\n") for s in lines)
-        entries = {}
+        blocks, joined = [], set()
+        order = {number: pos for pos, number in enumerate(ids)}
         for i in ids:
             first = len(lines)
             locations = show_finding(i, findings[i - 1])
             size = sum(1 + s.count("\n") for s in lines[first:])
-            entries[str(i)] = {"span": f"{cursor + 2}:{size - 1}", "refs": locations}
+            item = {"span": f"{cursor + 2}:{size - 1}", "refs": locations}
+            blocks.append(("\n".join(lines), {str(i): item}, visible))
+            lines, visible = [], {}
             cursor += size
         remaining = [n for n in supplemental[rel] if (rel, n) not in shown]
         if remaining:
             lines.append(f"\n## 补查 {name}")
             for n in remaining:
                 show_line(rel, n)
-        part = "\n".join(lines)
-        pages = [(offset + a, b) for a, b in windows(part)]
-        batches.append(
-            {"file": name, "items": entries, "pages": pages, "shown": visible}
-        )
-        offset += len(part.splitlines())
-        parts.append(part)
-        lines, visible = [], {}
+                blocks.append(("\n".join(lines), {}, visible))
+                lines, visible = [], {}
+        for group in split_blocks(blocks, joined):
+            part = "\n".join(text for text, _, _ in group)
+            pages = [(offset + a, b) for a, b in windows(part)]
+            batches.append(
+                {
+                    "file": name,
+                    "items": {k: v for _, items, _ in group for k, v in items.items()},
+                    "pages": pages,
+                    "shown": {k: v for _, _, refs in group for k, v in refs.items()},
+                }
+            )
+            offset += len(part.splitlines())
+            parts.append(part)
     if not batches:
         parts.append("\n".join(lines))
         batches.append(
@@ -852,6 +928,7 @@ def collect(folder, plan, receipts, extra, *, sources=None):
     print(
         f"证据 evidence.md：lookup D 词 日文 … [--context 单元码:行号 …] [--report]。\nedits.tsv 表头：{sheet.HEADER}\n"
         "本卷位置写 来源@单元尾号:行号，旧与引文可用 = 或 =首锚|尾锚，新可用 ~原片段|新片段。\n"
-        "每批写表后 check D --done 批号或查询报告名 …；可同查 --find 正则、--rules 正则和 --context 位置 …，续读加 --index。\n"
+        "写表后 check D --done 已读批号或查询报告名 … --next 附后续整批；可同查 --find 正则、--rules 正则和 --context 位置 …。\n"
+        "长章可分批确认；直出已读全不必再读文件。恢复候选位置用 check D --index。\n"
         "裁决齐、各批已审且 ?单元尾号:行号 待查项已解决时，末次局检可加 --preview。"
     )

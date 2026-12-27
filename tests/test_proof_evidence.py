@@ -422,3 +422,121 @@ def test_review_batches_follow_spine_and_cover_notes_and_late_hints(
     first, second = ["\n".join(lines[i - 1] for i in ids) for ids in spans]
     assert "说明\n两行" in first and "第一\n问题" in first and "后！" not in first
     assert "后！" in second and "後？" in second and last in second
+
+
+def test_query_delivery_uses_bytes_and_keeps_whole_result(corpus, capsys):
+    review, sources, folder = corpus
+    folder.mkdir()
+    args = (folder, [], ["S1_01-01:2"], 0)
+    y = sources.raw_lines[REL1][1]
+    y[1] = "<p>" + "文" * 12000 + "</p>"
+    # 少于三万字符但超过字节预算，不能只印半段或丢掉原始标记。
+    review.query(*args, None, False, sources=sources)
+    log = capsys.readouterr().out
+    assert "文文" not in log and "offset:limit" in log
+    [report] = folder.glob("query-*.md")
+    review.query(*args, False, False, sources=sources)
+    inline = capsys.readouterr().out
+    assert y[1] in inline and inline.encode() == report.read_bytes()
+    assert list(folder.glob("query-*.md")) == [report]
+
+
+def test_long_query_guide_points_at_actual_sections(corpus, monkeypatch, capsys):
+    review, sources, folder = corpus
+    monkeypatch.setattr(review, "ROOT", folder)
+    extra = write_needles(folder, "词甲\t誤字\n")
+    review.concordance(folder, sources, [], [extra], VOL)
+    capsys.readouterr()
+    monkeypatch.setattr(review, "INLINE_BYTES", 100)
+    args = (folder, ["词甲", "誤字"], ["S1_01-01:1", "S1_02-01:2"], 1)
+    review.query(*args, None, False, sources=sources, rules="不匹配的测试词")
+    log = capsys.readouterr().out
+    [report] = folder.glob("query-*.md")
+    lines = report.read_text(encoding="utf8").splitlines()
+    # 同一位置先出现于词查，再在邻文中回指；索引须指向各自的实际读件。
+    targets = {
+        "词查/S1_01": "S1_01-01:1 中文",
+        "词查/S1_02": "S1_02-01:2 中文",
+        "原文页": "原文页:text/page1.xhtml@",
+        "规则": "# 规则表匹配",
+        "邻文/S1_01-01": "S1_01-01:1 见本次词查",
+        "邻文/S1_02-01": "S1_02-01:2 见本次词查",
+    }
+    for name, match in targets.items():
+        start, count = map(int, log.split(name + " ")[1].split()[0].split(":"))
+        assert match in "\n".join(lines[start - 1 : start - 1 + count])
+    assert "词甲" not in log and "原文页:text" not in log
+    review.query(*args, False, False, sources=sources, rules="不匹配的测试词")
+    assert report.read_bytes() == capsys.readouterr().out.encode()
+
+
+def test_partial_chapter_confirmation_keeps_owner_groups_and_pending(
+    corpus, monkeypatch, capsys
+):
+    review, sources, folder = corpus
+    progress = importlib.import_module("agent_proofread.progress")
+
+    folder.mkdir()
+    ys = [f"<p>字{i}！</p>" for i in range(1, 18)]
+    jp = [f"原{i}？" for i in range(1, 18)]
+    sources.raw_lines[REL1] = ys, ys, jp
+    for root in (review.X, review.Y):
+        (root / REL1).write_text("\n".join(ys), encoding="utf8")
+    findings = [
+        {
+            "file": FILE,
+            "line": n,
+            "quote": f"字{n}",
+            "category": "语病",
+            "confidence": "高",
+            "issue": f"复核{n}\n说明",
+        }
+        for n in (1, 9, 3, 14)
+    ]
+    plan = {"vol": VOL, "paired": True, "scopes": [[[FILE, 1, 17]]]}
+    monkeypatch.setattr(review, "merge", lambda *a: (findings, []))
+    monkeypatch.setattr(review.vf, "verify", lambda *a: None)
+    monkeypatch.setattr(review, "trace", lambda *a: {})
+    monkeypatch.setattr(review.x2y, "load_rule_records", list)
+    (folder / "accepted.json").write_bytes(review.encode([]))
+    review.collect(folder, plan, [], [], sources=sources)
+    baseline = (folder / "review.md").read_bytes()
+    monkeypatch.setattr(review, "BATCH_BYTES", 160)
+    review.collect(folder, plan, [], [], sources=sources)
+    assert baseline == (folder / "review.md").read_bytes()
+    state = progress.load(folder, plan)
+    parts = state.batches
+    assert len(parts) > 2 and list(parts[0]["items"]) == ["1", "2", "3"]
+    assert not parts[-1]["items"] and parts[-1]["shown"]  # 只有补查的尾批
+    lines = baseline.decode().splitlines()
+    covered = []
+    for part in parts:
+        indices = [n for a, b in part["pages"] for n in range(a, a + b)]
+        covered.extend(indices)
+        body = "\n".join(lines[i - 1] for i in indices)
+        for num, item in part["items"].items():
+            a, b = map(int, item["span"].split(":"))
+            assert lines[a - 1].startswith(f"## {num} ") and a + b - 1 in indices
+        for ref in part["shown"].values():
+            n = int(ref.split(":")[1])
+            assert f"Y{n} {ys[n - 1]}\nJP{n} {jp[n - 1]}" in body
+    assert covered == list(range(1, len(lines) + 1))
+    state.confirm(["1"])
+    state.save()
+    state = progress.load(folder, plan)
+    doc = {"accept": [1, 3], "reject": {}}
+    assert set(state.seen(plan, doc)) == {
+        key for key, ref in parts[0]["shown"].items() if ref != "S1_01-01:9"
+    }
+    with pytest.raises(ValueError, match="未审批次"):
+        state.require_complete()
+    capsys.readouterr()
+    state.show_next(0)
+    assert "复核" not in capsys.readouterr().out
+    state.show_next(len(baseline))
+    text = capsys.readouterr().out
+    assert "复核1\n" not in text and "复核14" in text and "见第 1 项" not in text
+    assert state.done == {1}
+    state.confirm([str(i) for i in range(2, len(parts) + 1)])
+    state.require_complete()
+    assert [n for _, n, _ in state.undecided(doc)] == [2, 4]

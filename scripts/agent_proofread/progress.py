@@ -16,6 +16,7 @@ class Progress:
     batches: list
     done: set[int]
     queries: dict[str, str]
+    report: bytes
 
     def confirm(self, names):
         for name in names:
@@ -65,14 +66,33 @@ class Progress:
             pending.update(item["refs"])
         return {key for key, ref in shown.items() if ref not in pending}
 
-    def show(self, findings, doc):
+    def show_next(self, budget):
+        """按未审顺序附完整批次。超预算时仍由原页码续读，不改变确认状态。"""
+        lines = self.report.decode().splitlines()
+        for i, part in enumerate(self.batches, 1):
+            if i in self.done:
+                continue
+            body = "\n".join(
+                line for a, b in part["pages"] for line in lines[a - 1 : a - 1 + b]
+            )
+            block = (
+                f"# review.md 批 {i} {part['file']} 直出\n{body}\n"
+                f"# 批 {i} 直出结束；读完后 --done {i}\n"
+            )
+            budget -= len(block.encode())
+            if budget < 0:
+                print(f"批 {i} 起未直出，按未审批次页码续读。")
+                break
+            print(block, end="")
+
+    def show(self, findings, doc, *, advancing=False):
         review.guide_batches(self.folder, self.batches, self.done)
         missing = list(self.undecided(doc))
         pending = doc.get("pending", [])
         print(f"待裁决 {len(missing)} 项；待查 {len(pending)} 处。")
         for i, number, entry in missing:
-            if self.done and i not in self.done:
-                continue  # 未读章已列整批范围。
+            if (advancing or self.done) and i not in self.done:
+                continue  # 未读批已列整批范围。
             item = findings[number - 1]
             print(
                 f"批 {i} 第 {number} 项 {item['file']}:{item['line']} offset:limit {entry['span']}"
@@ -105,8 +125,9 @@ def load(folder, plan):
     ledger = folder / "progress.json"
     state = json.loads(ledger.read_bytes()) if ledger.exists() else None
     digest = sha(raw)
+    report = (folder / "review.md").read_bytes()
     if (
-        sha((folder / "review.md").read_bytes()) != index["sha"]
+        sha(report) != index["sha"]
         or sha(encode(plan) + (folder / "accepted.json").read_bytes())
         != index["identity"]
         or (state is not None and state["review"] != digest)
@@ -124,4 +145,5 @@ def load(folder, plan):
         batches,
         set(done),
         state["queries"] if state is not None else {},
+        report,
     )

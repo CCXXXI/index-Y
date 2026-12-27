@@ -307,7 +307,8 @@ def stats(folder):
     receipts = (folder / "accepted.json").read_bytes()
     if sha(encode(plan) + receipts) != doc["identity"]:
         raise ValueError("计划或回执与批准预览不符")
-    owners = [r["id"] for r in json.loads(receipts)]
+    records = json.loads(receipts)
+    owners = [r["id"] for r in records]
     if (
         not owners
         or len(owners) != len(set(owners))
@@ -331,6 +332,8 @@ def stats(folder):
         "followups": {"check": {"--preview": "preview"}},
         "wait": {
             "between": ["collect", "apply"],
+            "query_files": ["query-*.md"],
+            "query_flags": ["--lookup", "--context", "--find", "--rules", "--contrast"],
             "groups": {
                 "validation": ["check", "preview", "delta"],
                 "query": ["context", "lookup"],
@@ -351,6 +354,7 @@ def stats(folder):
             "code": doc["code"],
             "characters": plan["chars"],
             "workers": len(owners),
+            "worker_findings": [len(r["result"]["findings"]) for r in records],
             "reported": doc["accepted"] + len(doc["rejected"]),
             "accepted": doc["accepted"],
             "rules": len(doc["rules"]),
@@ -544,7 +548,7 @@ def check(args, folder, plan, query, *, sources=None):
                 raise
     if edited is not None:
         print(f"已更新 {len(changes)} 个字段，须重新预览。")
-    state.show(findings, doc)
+    state.show(findings, doc, advancing=args.next)
 
 
 def has_query(args):
@@ -559,8 +563,9 @@ def has_query(args):
 
 def read_stage(args, folder, plan, sources):
     def query(state=None, decisions=None):
+        used = 0
         if has_query(args):
-            review.query(
+            used = review.query(
                 folder,
                 args.words,
                 args.positions,
@@ -575,14 +580,17 @@ def read_stage(args, folder, plan, sources):
                 vol=None if args.all_volumes else plan["vol"],
                 rules=args.rules,
             )
+        if args.next and state is not None:
+            state.show_next(review.INLINE_BYTES - used)
 
     if args.stage == "check":
         return check(args, folder, plan, query, sources=sources)
     if args.stage == "collect":
         review.collect(folder, plan, args.receipts, args.needles, sources=sources)
-    if (folder / "progress.json").exists():
+    resume = (folder / "progress.json").exists()
+    if resume or args.next:
         state = progress.load(folder, plan)
-        if args.stage == "collect":
+        if resume and args.stage == "collect":
             review.guide_batches(folder, state.batches, state.done)
         return query(state)
     return query()
@@ -619,9 +627,20 @@ def main():
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
         if stage in reading:
+            output = cmd.add_mutually_exclusive_group()
+            output.add_argument(
+                "--report", action="store_true", help="保留独立查询报告，短结果同时直出"
+            )
+            output.add_argument(
+                "--inline",
+                dest="report",
+                action="store_false",
+                help="强制直出全部查询结果，不生成报告",
+            )
             cmd.set_defaults(
                 words=None,
-                report=stage in ("collect", "check"),
+                report=True if stage in ("collect", "check") else None,
+                next=False,
                 contrast=False,
                 full=False,
             )
@@ -648,24 +667,17 @@ def main():
                     action="store_true",
                     help="按中日词对查异文，不指定词时用全部已登记词对",
                 )
-            if stage in ("lookup", "context"):
-                cmd.add_argument(
-                    "--report",
-                    action="store_true",
-                    help="长输出写入本轮独立查询报告并列出并读范围",
-                )
         if stage in ("collect", "check"):
             cmd.add_argument(
-                "--inline",
-                dest="report",
-                action="store_false",
-                help="短查询直接显示，不生成查询报告",
+                "--next",
+                action="store_true",
+                help="按剩余直出容量附后续未审批次，不自动确认",
             )
             cmd.add_argument(
                 "--lookup",
                 dest="words",
                 nargs="+",
-                help="把指定词的证据写入独立查询报告",
+                help="同时查询指定词的证据",
             )
         if stage == "collect":
             cmd.add_argument("receipts", type=Path, nargs="*")

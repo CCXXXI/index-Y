@@ -255,6 +255,9 @@ def test_replay_round(repo):
     assert spec["milestones"] == ["collect", "preview", "apply", "commit"]
     assert spec["wait"]["between"] == ["collect", "apply"]
     assert "delta" in spec["wait"]["groups"]["validation"]
+    assert spec["wait"]["query_files"] == ["query-*.md"]
+    assert "--find" in spec["wait"]["query_flags"]
+    assert spec["artifact"]["worker_findings"] == [3, 0]  # 归并前按回执顺序
     assert spec["artifact"]["lines"]["附带"] == {"纯问叹": 0, "其他": 1}
     assert spec["artifact"]["hits"] == 4 and spec["artifact"]["reported"] == 2
     ledger = folder / "accepted.json"
@@ -882,7 +885,9 @@ def test_query_merges_search_context_and_reuses_only_confirmed_evidence(repo):
     log = run(repo, "lookup", folder, *args, "--report")
     [report] = folder.glob("query-*.md")
     assert report.name in log
-    assert "开头错字" in run(repo, "lookup", folder, *args)
+    short = run(repo, "lookup", folder, *args)
+    assert short in log and "直出结束" in log
+    assert "开头错字" in short
     run(repo, "check", folder, "--done", report.name)
     folded = run(repo, "lookup", folder, *args)
     assert "开头错字" not in folded and "已审" in folded
@@ -905,6 +910,62 @@ def test_query_merges_search_context_and_reuses_only_confirmed_evidence(repo):
     run(repo, "lookup", folder, "--rules", "[", error="正则")
     run(repo, "lookup", folder, "--find", "", error="正则")
     run(repo, "lookup", folder, "--all-volumes", error="--find")
+
+
+def test_next_returns_whole_unconfirmed_batches_and_does_not_acknowledge(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    log = run(repo, "collect", folder, wave, "--next", "--context", "S1_02-01:2")
+    [query] = folder.glob("query-*.md")
+    assert text(folder, "review.md") in log and query.read_text(encoding="utf8") in log
+    assert "直出结束" in log and "读完后 --done 1" in log
+    assert not (folder / "progress.json").exists()
+    # 只确认查询并不跳过尚未确认的正文。写表的同时可无条件读冻结语料。
+    log = run(repo, "check", folder, "--done", query.name, "--next")
+    assert text(folder, "review.md") in log
+    write(folder / "edits.tsv", "写入中的表")
+    args = ["context", folder, "S1_02-01:2", "--around", "0", "--full"]
+    raw = run(repo, *args, "--inline")
+    assert "另卷" in raw and "解析" not in raw and raw == run(repo, *args)
+    write(folder / "edits.tsv", SHEET + "1\t=\t正字\t=\t修订。\n")
+    log = run(
+        repo,
+        "check",
+        folder,
+        "--done",
+        "1",
+        "--next",
+        "--find",
+        "另卷",
+        "--all-volumes",
+    )
+    assert "S1_02-01:2 已审" in log and "另卷" not in log
+    assert "未审批次 0" in log and "读完后 --done" not in log
+    assert text(folder, "review.md") not in log
+
+
+def test_next_budget_and_partial_resume_through_cli(repo):
+    folder = prepare(repo)
+    a, b = receipts(folder)
+    # 超预算的一条发现不可拆，也不能越过该批跳到下一条。
+    a["result"]["findings"] = [{**a["result"]["findings"][0], "issue": "长" * 12000}]
+    b["result"]["findings"] = [
+        {
+            **a["result"]["findings"][0],
+            "quote": "共用",
+            "issue": "共享邻文",
+            "line": 3,
+            "jp_evidence": "共有",
+        }
+    ]
+    wave = folder / "wave.json"
+    dump(wave, [a, b])
+    log = run(repo, "collect", folder, wave, "--next")
+    assert "长长" not in log and "共享邻文" not in log and "offset:limit" in log
+    assert "未审批次 1" in log  # 两项共享邻文，不能独立确认
+    assert not (folder / "progress.json").exists()
+    assert "共享邻文" in text(folder, "review.md")
 
 
 def test_check_index_locates_current_physical_rows_without_expanding_citations(repo):
