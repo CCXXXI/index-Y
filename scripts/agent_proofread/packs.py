@@ -33,6 +33,7 @@ class Packet:
     ids: list[str]
     shown: set[str]
     material: bytes
+    sweep: bool = False
 
     def verify(self, root):
         path = root / self.name
@@ -86,7 +87,13 @@ def partition(state, findings):
         owners.update(ids)
         title = f"# 编辑包 {name} {part['file']}；发现 {','.join(ids) or '无'}；审读索引 {state.digest}"
         body = "\n".join([title, *lines[start - 1 : cursor - 1]])
-        packets[name] = Packet(name, ids, set(part["shown"].values()), body.encode())
+        packets[name] = Packet(
+            name,
+            ids,
+            set(part["shown"].values()),
+            body.encode(),
+            part.get("sweep", False),
+        )
     if cursor != len(lines) + 1 or owners != Counter(
         map(str, range(1, len(findings) + 1))
     ):
@@ -240,7 +247,9 @@ def parse(packet, data, plan, findings, sources, *, prefill=None):
     )
 
 
-def check_part(folder, plan, sources, findings, part, *, prefill=None, full=False):
+def check_part(
+    folder, plan, sources, findings, part, *, prefill=None, full=False, owned=None
+):
     """同包同键按归并语义局检，报错仍指向原稿行，校正不得影响其他包。"""
     raw, doc, _, labels = combine([part], [])
     findings = [f.copy() for f in findings]
@@ -262,11 +271,55 @@ def check_part(folder, plan, sources, findings, part, *, prefill=None, full=Fals
         batch.check_local(plan, findings, doc, tables, refs, sources)
         result = batch.simulate(folder, doc, sources, tables, refs=refs)
         batch.attribute(result, findings, doc, plan, sources)
+        if owned is not None:
+            check_sweep(result, owned, refs, jp_align.vol_code(plan["vol"]))
         print(
             f"包内全库扫描、双模拟和来源核验通过：{len(result['hits'])} 处，跨包联合核验留待 join。"
         )
     else:
         batch.check_tables(folder, plan, findings, doc, tables, refs, sources)
+
+
+def check_sweep(result, owned, refs, code):
+    landed = {
+        h["rule"]
+        for h in result["hits"]
+        if review.reference(h["path"], h["line"]) in owned
+    }
+    for i, rule in enumerate(result["rules"], 1):
+        key = rule["section"], rule["old"]
+        if not landed or (rule["section"] in (code, "_common") and i not in landed):
+            raise ValueError(
+                f"{refs[key]} 未命中本包补漏范围，ctx 仅供参考，附带扩查须有本包主改"
+            )
+
+
+def seal_peer(folder, packet, plan, sources):
+    root = folder / "packs"
+    token, rows = peer.notes(root, packet, plan, sources)
+    direct = [r for r in rows if "new" in r]
+    if direct:
+        raw = "\n".join([sheet.HEADER, *map(peer.candidate, direct)]).encode()
+        doc = {"accept": [], "reject": {}}
+        try:
+            entries = sheet.entries(raw, plan, doc, [], sources)
+            tables, _ = sheet.tables_for(entries)
+            refs = {
+                (e.section, e.old): f"tips.tsv:{r['id'].split(':')[1]}"
+                for e, r in zip(entries, direct, strict=True)
+            }
+            batch.check_local(plan, [], doc, tables, refs, sources)
+            batch.simulate(folder, doc, sources, tables, refs=refs)
+        except (ValueError, SystemExit) as exc:
+            mapping = ", ".join(f"{i}→{r['id']}" for i, r in enumerate(direct, 2))
+            raise ValueError(
+                f"直接候选未通过（edits.tsv 行→包号:复核行 {mapping}）：{exc}"
+            ) from exc
+    if token != peer.notes(root, packet, plan, sources)[0]:
+        raise ValueError("复核件在核验中漂移")
+    save(root / packet.name / "peer.json", encode(token))
+    print(f"增量复核 {packet.name}：{len(rows)} 条，直接候选 {len(direct)} 条。")
+    print(json.dumps({"seal": token}))
 
 
 def seal(folder, plan, sources, number, *, audit=False):
@@ -281,11 +334,20 @@ def seal(folder, plan, sources, number, *, audit=False):
         if not mixed or not packet.ids:
             raise ValueError("未分派增量复核")
         packet.verify(root)
-        return peer.seal(root, packet, plan, sources)
+        return seal_peer(folder, packet, plan, sources)
     data = packet.read(root)
     prefill = signals.scan(plan, sources).drafts if b"\n!" in data[1] else None
     part = parse(packet, data, plan, findings, sources, prefill=prefill)
-    check_part(folder, plan, sources, findings, part, prefill=prefill, full=mixed)
+    check_part(
+        folder,
+        plan,
+        sources,
+        findings,
+        part,
+        prefill=prefill,
+        full=mixed or packet.sweep,
+        owned=packet.shown if packet.sweep else None,
+    )
     if packet.read(root)[0] != part.token:
         raise ValueError("交回期间输入漂移")
     save(root / name / "sealed.json", encode(part.token))
@@ -454,7 +516,8 @@ def project(
             trace.update(parallel)
         trace["dependencies"] = dependencies
         try:
-            return project_once(folder, stage, plan, sources, ordered, conflicts, draft)
+            project_once(folder, stage, plan, sources, ordered, conflicts, draft)
+            return draft
         except TriggerMismatch as exc:
             if order is not None:
                 raise  # 已有显式次序的回放不得改序通过。
@@ -545,6 +608,42 @@ def project_once(folder, stage, plan, sources, parts, conflicts, draft):
             raise ValueError("原文页定位归属不符")
 
 
+def handoff(folder, stage, plan, sources, parts, conflicts, parallel):
+    """先验写者原稿；仅在独立候选的合并版通过同一整卷门禁后交接新版。"""
+    raw, choices, trace, labels = project(
+        folder, stage, plan, sources, parts, conflicts, parallel=parallel
+    )
+    tips = trace.get("tips", [])
+    if not any("new" in t for t in tips):
+        return stage
+    preview = json.loads((stage / "preview.json").read_bytes())
+    extra = list(peer.independent(tips, preview, sources))
+    if not extra:
+        return stage
+    lines = raw.decode().splitlines()
+    code = jp_align.vol_code(plan["vol"])
+    for tip in extra:
+        lines.append(peer.candidate(tip))
+        ref = [f"复核/{tip['id']}"]
+        trace["lines"][str(len(lines))] = ref
+        labels[code, tip["quote"]] = ref
+    raw = ("\n".join(lines) + "\n").encode()
+    trace["sheet"] = sha(raw)
+    trace["peer_added"] = [t["id"] for t in extra]
+    candidate = stage / "augmented"
+    candidate.mkdir()
+    try:
+        project_once(
+            folder, candidate, plan, sources, parts, [], (raw, choices, trace, labels)
+        )
+    except (ValueError, SystemExit) as exc:
+        # 例如候选改掉了另一规则的跨行定界。只交接已独立通过的写者稿；
+        # 全部提案仍在终审对照中，未改处必须补正或给出保留依据。
+        print(f"直接候选联合核验未通过，全部保留为逐处意见，未改原稿：{exc}")
+        return stage
+    return candidate
+
+
 def join(folder, plan, sources, receipts=()):
     _, findings, packets, manifest = layout(folder, plan)
     root = folder / "packs"
@@ -561,8 +660,9 @@ def join(folder, plan, sources, receipts=()):
     report = root / "conflicts.json"
     try:
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            stage = Path(tmp)
-            project(folder, stage, plan, sources, parts, conflicts, parallel=parallel)
+            stage = handoff(
+                folder, Path(tmp), plan, sources, parts, conflicts, parallel
+            )
             if (
                 layout(folder, plan)[3] != manifest
                 or submitted(root, packets) != inputs

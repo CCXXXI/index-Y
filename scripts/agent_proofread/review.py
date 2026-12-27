@@ -15,7 +15,7 @@ import jp_align
 import jsonschema
 import proofreading_locate as locator
 import regex
-from agent_proofread import scope, sheet, signals
+from agent_proofread import plan_chunks, scope, sheet, signals
 from agent_proofread import verify_findings as vf
 from agent_proofread.scope import reference
 from sync import x2y
@@ -871,20 +871,75 @@ def guide_batches(folder, batches, done=(), received=()):
             print(f"批 {i} {part['file']} {ranges}{status}")
 
 
-def split_blocks(blocks, joined):
+def split_blocks(blocks, joined, *, budget=None):
     """仅在无跨界引用的位置分批，保留发现次序及其共享邻文。"""
     cuts = [i for i in range(len(blocks)) if i not in joined]
     first = size = 0
     for a, b in pairwise([*cuts, len(blocks)]):
         cost = sum(len(text.encode()) + 1 for text, _, _ in blocks[a:b])
-        if size and size + cost > BATCH_BYTES:
+        if size and size + cost > (budget or BATCH_BYTES):
             yield blocks[first:a]
             first, size = a, 0
         size += cost
     yield blocks[first:]
 
 
-def collect(folder, plan, receipts, extra, *, sources=None, scope_words=()):
+def sweep_batches(plan, sources, batches, offset):
+    """按初读主区间扣除已展示处；邻文只读，不给第二个包重复签收。"""
+    covered = {ref for batch in batches for ref in batch["shown"].values()}
+    chapters = defaultdict(list)
+    for scope_rows in plan["scopes"]:
+        for name, start, end in scope_rows:
+            chapters[name].extend(range(start, end + 1))
+    for name, numbers in chapters.items():
+        rel = f"{plan['vol']}/OEBPS/Text/{name}"
+        xs, ys, jp = sources.lines(rel)
+        if len(set(numbers)) != len(numbers):
+            raise ValueError(f"补漏主区间重复：{name}")
+        data = {}
+        blocks = []
+        for n in numbers:
+            original = jp[n - 1] if jp else None
+            if not plan_chunks.readable(ys[n - 1], original):
+                continue
+            ref = reference(rel, n)
+            text = parallel_text(xs[n - 1], ys[n - 1], original)
+            data[n] = f"{ref} {text}"
+            if ref not in covered:
+                blocks.append((data[n], n, {evidence_key(rel, n, text): ref}))
+        if not blocks:
+            continue
+        # 补漏件是逐行对照而非逐项裁决，按成对正文装批；保留交界邻文。
+        for group in split_blocks(blocks, set(), budget=2 * BATCH_BYTES):
+            main = {n for _, n, _ in group}
+            nearby = {j for n in main for j in range(n - 2, n + 3) if j in data}
+            lines = [f"## 包外补漏 {name}；* 为主区间，ctx 只读不报。"]
+            lines.extend(
+                ("* " if n in main else "ctx ") + data[n] for n in sorted(nearby)
+            )
+            text = "\n".join(lines)
+            yield (
+                text,
+                {
+                    "file": name,
+                    "items": {},
+                    "sweep": True,
+                    "pages": [(offset + start, size) for start, size in windows(text)],
+                    "shown": {k: v for _, _, refs in group for k, v in refs.items()},
+                },
+            )
+            offset += len(text.splitlines())
+
+
+def collect(
+    folder, plan, receipts, extra, *, sources=None, scope_words=(), sweep=False
+):
+    index = folder / "review.json"
+    if index.exists():
+        enabled = json.loads(index.read_bytes()).get("sweep", False)
+        if sweep and not enabled and (folder / "progress.json").exists():
+            raise ValueError("已有审读进度，不可变更补漏范围")
+        sweep = sweep or enabled
     findings, records = merge(folder, plan, receipts)
     identity = sha(encode(plan) + encode(records))
     save(folder / "findings.json", encode(findings))
@@ -1017,12 +1072,28 @@ def collect(folder, plan, receipts, extra, *, sources=None, scope_words=()):
         batches.append(
             {"file": "总览", "items": {}, "pages": list(windows(parts[0])), "shown": {}}
         )
+    if sweep:
+        offset = sum(len(part.splitlines()) for part in parts)
+        for text, part in sweep_batches(plan, sources, batches, offset):
+            parts.append(text)
+            batches.append(part)
+        gaps = [b for b in batches if b.get("sweep")]
+        print(
+            f"包外补漏 {len(gaps)} 批、{sum(len(b['shown']) for b in gaps)} 个主位置。"
+        )
     save(folder / "findings.verified.json", encode(findings))
     report = "\n".join(parts).encode()
     save(folder / "review.md", report)
     save(
         folder / "review.json",
-        encode({"identity": identity, "sha": sha(report), "batches": batches}),
+        encode(
+            {
+                "identity": identity,
+                "sha": sha(report),
+                "batches": batches,
+                **({"sweep": True} if sweep else {}),
+            }
+        ),
     )
     if not (folder / "decisions.json").exists():
         save(

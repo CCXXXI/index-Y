@@ -158,7 +158,39 @@ def split(folder, plan, packets, findings, sources, tmp):
     )
 
 
-def handoff(folder, stage, plan, state, findings, sources, parallel):
+def sweep_coverage(folder, plan, state, sources):
+    """只用写前材料分配，再与初读实件的主行逐一对拍；ctx 不算覆盖。"""
+    core = [b for b in state.batches if not b.get("sweep")]
+    seen = {ref for b in core for ref in b["shown"].values()}
+    pages = list(review.sweep_batches(plan, sources, core, 0))
+    assigned = Counter()
+    for text, part in pages:
+        refs = re.findall(r"^\* (.+?:\d+) [XY] ", text, re.MULTILINE)
+        assert refs and refs == list(part["shown"].values())
+        assigned.update(refs)
+    if plan["paired"]:
+        primary = set()
+        for name in plan["materials"]:
+            rel = None
+            for line in (folder / name).read_text(encoding="utf8").splitlines():
+                if line.startswith("== "):
+                    file = line[3:].partition(" 主区间 ")[0]
+                    rel = f"{plan['vol']}/OEBPS/Text/{file}"
+                elif m := re.match(r"(?:H )?L(\d+) CN:", line):
+                    assert rel
+                    ref = review.reference(rel, int(m[1]))
+                    assert ref not in primary
+                    primary.add(ref)
+        assert primary and assigned == Counter(primary - seen)
+    assert not (seen & assigned.keys()) and all(n == 1 for n in assigned.values())
+    if json.loads((folder / "review.json").read_bytes()).get("sweep"):
+        assert assigned == Counter(
+            ref for b in state.batches if b.get("sweep") for ref in b["shown"].values()
+        )
+    return seen, set(assigned), len(pages)
+
+
+def handoff(folder, stage, plan, state, findings, sources, parallel, original):
     """归并时的包内稿、实际回执和审读材料须能重建原始首版，不能拿终稿倒推。"""
     stage.mkdir()
     root = folder / "packs"
@@ -205,16 +237,35 @@ def handoff(folder, stage, plan, state, findings, sources, parallel):
         packs.parse(p, inputs[p.name], plan, findings, sources, prefill=prefill)
         for p in packets.values()
     ]
-    packs.project(folder, stage, plan, sources, parts, [], parallel=parallel)
+    stage = packs.handoff(folder, stage, plan, sources, parts, [], parallel)
     assert (stage / "joined.json").read_bytes() == (folder / "joined.json").read_bytes()
     raw = (stage / "preview.json").read_bytes()
     token = sha(raw)
     assert (folder / "previews" / f"{token}.json").read_bytes() == raw
     doc = json.loads(raw)
+
+    def main_rows(snapshot):
+        return {
+            review.reference(r["path"], r["line"])
+            for r in snapshot["rows"]
+            if batch.jp_align.vol_code(r["path"]) == snapshot["code"]
+        }
+
+    core, sweep, count = sweep_coverage(folder, plan, state, sources)
+    added = main_rows(original) - main_rows(doc)
     return {
         "handoff": token,
         "editors": len(records),
         "tips": len(tips),
+        "peer_proposed": sum("new" in tip for tip in tips),
+        "peer_added": len(doc.get("peer_added", [])),
+        "core_positions": len(core),
+        "sweep_positions": len(sweep),
+        "sweep_batches": count,
+        "main_added": len(added),
+        "added_in_core": len(added & core),
+        "added_in_sweep": len(added & sweep),
+        "added_outside": len(added - core - sweep),
         "initial_rules": len(doc["rules"]),
         "initial_hits": len(doc["hits"]),
         "initial_lines": len(doc["rows"]),
@@ -290,8 +341,10 @@ def replay(folder, fix, tmp, patch):
         trace = json.loads((folder / "joined.json").read_bytes())
         parallel = {key: trace[key] for key in ("editors", "tips", "receipts")}
         initial = handoff(
-            folder, tmp / "handoff", plan, state, findings, sources, parallel
+            folder, tmp / "handoff", plan, state, findings, sources, parallel, original
         )
+        if "peer_added" in trace:
+            parallel["peer_added"] = trace["peer_added"]
     parts, order, stats = split(folder, plan, packets, findings, sources, tmp)
     for ordered in (True, False):
         stage = tmp / ("ordered" if ordered else "native")

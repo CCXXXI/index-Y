@@ -16,7 +16,7 @@ def roles(packets):
             yield p, "主编"
             yield p, "增量复核"
         else:
-            yield p, "深编"
+            yield p, "包外补漏" if p.sweep else "深编"
 
 
 def dispatch(folder, packets, routes):
@@ -57,9 +57,9 @@ def notes(root, packet, plan, sources):
     def parse(i, line):
         where = f"tips.tsv:{i}"
         fields = line.split("\t")
-        if len(fields) != 4 or not all(v.strip() for v in fields):
-            raise ValueError(f"{where} 须四列非空")
-        address, quote, cite, issue = fields
+        if len(fields) not in (4, 5) or not all(v.strip() for v in fields):
+            raise ValueError(f"{where} 须四列非空，可加第五列实值新译")
+        address, quote, cite, issue, *new = fields
         rel, n = sheet.position(plan, address, where)
         if review.reference(rel, n) not in packet.shown:
             raise ValueError(f"{where} 位置不属于本包")
@@ -67,6 +67,10 @@ def notes(root, packet, plan, sources):
         sheet.unique(ys[n - 1], quote, where)
         if not (cite in jp[n - 1] if jp and jp[n - 1] else cite == "-"):
             raise ValueError(f"{where} 日文引文与同行不符")
+        if new and (
+            quote.startswith("=") or cite.startswith("=") or new[0].startswith("~")
+        ):
+            raise ValueError(f"{where} 直接候选只接受实值，不用简写")
         rows.append(
             {
                 "id": f"{packet.name}:{i}",
@@ -75,6 +79,7 @@ def notes(root, packet, plan, sources):
                 "quote": quote,
                 "cite": cite,
                 "issue": issue,
+                **({"address": address, "new": new[0]} if new else {}),
             }
         )
 
@@ -84,11 +89,26 @@ def notes(root, packet, plan, sources):
     return sha(encode([sha(packet.material), sha(raw)])), rows
 
 
-def seal(root, packet, plan, sources):
-    token, rows = notes(root, packet, plan, sources)
-    save(root / packet.name / "peer.json", encode(token))
-    print(f"增量复核 {packet.name}：{len(rows)} 条。")
-    print(json.dumps({"seal": token}))
+def candidate(tip):
+    return "\t".join(
+        ["P@" + tip["address"], tip["quote"], tip["new"], tip["cite"], tip["issue"]]
+    )
+
+
+def independent(tips, preview, sources):
+    """只在旧 Y 上比较实际区间。同一行的不相交修改不互相遮蔽。"""
+    occupied = {}
+    for hit in preview["hits"]:
+        occupied.setdefault((hit["path"], hit["line"]), []).append(hit["y_span"])
+    for tip in tips:
+        if "new" not in tip:
+            continue
+        path, n = key = tip["path"], tip["line"]
+        text = sources.lines(path)[1][n - 1]
+        start = sheet.unique(text, tip["quote"], tip["id"])
+        end = start + len(tip["quote"])
+        if not any(start < b and end > a for a, b in occupied.get(key, ())):
+            yield tip
 
 
 def submit(folder, plan, packets, manifest, inputs, sources, paths):

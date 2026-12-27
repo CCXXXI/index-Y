@@ -407,6 +407,8 @@ def stats(folder):
                 {
                     "editors": doc["editors"],
                     "tips": len(doc["tips"]),
+                    "peer_proposed": sum("new" in tip for tip in doc["tips"]),
+                    "peer_added": len(doc.get("peer_added", [])),
                     "retained": len(doc["retained"]),
                 }
                 if "editors" in doc
@@ -665,6 +667,7 @@ def read_stage(args, folder, plan, sources):
             args.needles,
             sources=sources,
             scope_words=scope.requested(args.scope or []),
+            sweep=args.sweep,
         )
     resume = (folder / "progress.json").exists()
     if resume or args.next:
@@ -797,6 +800,11 @@ def main():
             )
         if stage == "collect":
             cmd.add_argument("receipts", type=Path, nargs="*")
+            cmd.add_argument(
+                "--sweep",
+                action="store_true",
+                help="按初读主区间另列未展示正文，交独立补漏包",
+            )
             cmd.add_argument(
                 "--needles",
                 type=Path,

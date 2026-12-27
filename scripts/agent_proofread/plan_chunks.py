@@ -124,6 +124,11 @@ def plan(files: list[Path], target: int) -> list[Chunk]:
     return [chunk for chunk in chunks if chunk.chars > 0]
 
 
+def readable(raw, jp_line):
+    """与初读和包外复核共用正文范围；不把空 HTML 标题当作漏译。"""
+    return bool(strip_cn(raw).strip() or (jp_line and "<title></title>" not in raw))
+
+
 def pair_lines(part: Part, aligned_dir: Path, overlap: int) -> list[str]:
     """一段的对照文本行：L<n> CN/JP 成对；无对齐时只列 CN 并在横幅标注兜底。"""
     # splitlines 与 jp_align.paired_lines 口径一致（split("\n") 在文件
@@ -147,12 +152,10 @@ def pair_lines(part: Part, aligned_dir: Path, overlap: int) -> list[str]:
     hi = min(part.total, part.end + overlap, len(y_raw))
     for n in range(lo, hi + 1):
         raw = y_raw[n - 1]
-        cn = re.sub(r"\s+", "", strip_cn(raw))
         jp_line = jp[n - 1] if paired else None
-        if not cn and "<title></title>" in raw:
-            continue  # 空 HTML title 是模板元数据，非正文漏译
-        if not cn and not jp_line:
-            continue  # 双空行无信息（CN-only 段空行同此）
+        if not readable(raw, jp_line):
+            continue
+        cn = re.sub(r"\s+", "", strip_cn(raw))
         marks = []
         if n < part.start or n > part.end:
             marks.append("ctx")

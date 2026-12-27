@@ -647,7 +647,8 @@ def preview(
             # 归并后只允许修整卷表，不能重预览时静默删去复核意见或更换交件人。
             last = json.loads((folder / "preview.json").read_bytes())
             if any(
-                last.get(k) != trace.get(k) for k in ("editors", "tips", "receipts")
+                last.get(k) != trace.get(k)
+                for k in ("editors", "tips", "receipts", "peer_added")
             ):
                 raise ValueError("归并记录与原交件不符")
             peer.verify_receipts(folder, trace)
@@ -658,6 +659,8 @@ def preview(
                 dict.fromkeys([*(e["model"] for e in trace["editors"]), *models])
             )
             result["tips"] = trace["tips"]
+            if "peer_added" in trace:
+                result["peer_added"] = trace["peer_added"]
             after = {(r["path"], r["line"]): r["after"] for r in result["rows"]}
             result["retained"] = [
                 t["id"]
@@ -765,6 +768,10 @@ def markup_changes(doc):
 def summary(doc, *, details=True):
     result = totals(doc)
     if not details and "tips" in doc:
+        if proposed := sum("new" in t for t in doc["tips"]):
+            result.append(
+                f"复核直接候选 {proposed} 条，归并首稿并入 {len(doc.get('peer_added', []))} 条；未并入者仍须核实。"
+            )
         result.append(
             f"增量复核 {len(doc['tips'])} 条，逐处终审；旧引仍在的须用 --retain 编号 理由：{', '.join(doc['retained']) or '无'}"
         )

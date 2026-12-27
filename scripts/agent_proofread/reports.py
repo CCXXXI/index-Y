@@ -155,6 +155,13 @@ def annotate(entries, doc, current, sources, *, changed=None):
         entries[key] += (
             f"\n增量 {tip['id']}（{status}）{tip['quote']} / {tip['cite']}：{tip['issue']}"
         )
+        if "new" in tip:
+            source = (
+                "首稿并入"
+                if tip["id"] in doc.get("peer_added", [])
+                else "未直接并入，须仲裁"
+            )
+            entries[key] += f"（{source}：{tip['quote']}→{tip['new']}）"
 
 
 def delta(previous, current, sources, token, header, refs, doc):
