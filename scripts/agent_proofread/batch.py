@@ -30,14 +30,16 @@ from sync import x2y
 from sync.epub_text import text_files
 
 
-def decisions(folder, plan, sources=None, *, partial=False):
+def decisions(folder, plan, sources=None, *, partial=False, edited=None):
     findings, records = merge(folder, plan, [])
     if json.loads((folder / "findings.json").read_bytes()) != findings:
         raise ValueError("发现清单与验收结果不符，请重新 collect")
     doc = json.loads((folder / "decisions.json").read_bytes())
     if doc.keys() - {"accept", "reject", "replace", "correct", "bounds", "locate"}:
         raise ValueError("未知裁决字段")
-    tables, refs = sheet.read(folder, plan, doc, findings, sources=sources or Sources())
+    tables, refs = sheet.read(
+        folder, plan, doc, findings, sources=sources or Sources(), edited=edited
+    )
     yes, no = doc["accept"], doc["reject"]
     if (
         not isinstance(yes, list)
@@ -219,10 +221,12 @@ def check_local(plan, findings, doc, tables, refs, sources):
         raise ValueError("本地核验失败（全语料扫描前）：\n" + "\n".join(problems))
 
 
-def check(folder, plan):
+def check(folder, plan, *, edited=None):
     """允许未裁决项，仅检查已有输入；不扫描全库、不写预览。"""
     sources = Sources()
-    findings, doc, _, tables, refs = decisions(folder, plan, sources, partial=True)
+    findings, doc, _, tables, refs = decisions(
+        folder, plan, sources, partial=True, edited=edited
+    )
     check_local(plan, findings, doc, tables, refs, sources)
     groups, bounds, _, _ = candidates(tables, doc)
     problems = []
@@ -539,7 +543,7 @@ def input_id(folder):
     return sha(encode({k: sha((folder / k).read_bytes()) for k in files}))
 
 
-def summary(doc, *, details=True):
+def totals(doc):
     hits, rows = doc["hits"], doc["rows"]
     vols = {jp_align.vol_code(h["path"]) for h in hits} - {doc["code"]}
     count = doc["accepted"]
@@ -568,20 +572,40 @@ def summary(doc, *, details=True):
             if origins[k] or k in reports.ORIGINS[:3]
         )
         result.append(f"{label}：{n} 处、{l} 行。{split}。")
-    result.extend(f"不采第 {i} 项：{text}" for i, text in rejected.items())
+    return result
+
+
+def line_counts(doc):
+    """按已核验的整行终态计，不把带有其他修改的问叹行算作纯问叹。"""
+    strip = str.maketrans("", "", "？！")
+    counts = {key: {"纯问叹": 0, "其他": 0} for key in ("本卷", "附带", "合计")}
+    for row in doc["rows"]:
+        scope = "本卷" if jp_align.vol_code(row["path"]) == doc["code"] else "附带"
+        pure = row["before"].translate(strip) == row["after"].translate(strip)
+        kind = "纯问叹" if pure else "其他"
+        counts[scope][kind] += 1
+        counts["合计"][kind] += 1
+    return counts
+
+
+def markup_changes(doc):
+    # 只提示编辑复核；修订注音本身可以是校对目标，XML 合法性另由整文件解析保证。
+    markup = re.compile(r"<ruby\b[^>]*>.*?</ruby>|<[^>]+>")
+    for row in doc["rows"]:
+        if markup.findall(row["before"]) != markup.findall(row["after"]):
+            yield f"标记或 ruby 变化：{Path(row['path']).name}:{row['line']}"
+
+
+def summary(doc, *, details=True):
+    result = totals(doc)
+    result.extend(f"不采第 {i} 项：{text}" for i, text in doc["rejected"].items())
     for sec, olds in doc["replace"].items():
         result.extend(f"{sec} 取代旧规则：{o}" for o in olds)
     if not details:
-        # 只提示编辑复核；修订注音本身可以是校对目标，XML 合法性另由整文件解析保证。
-        markup = re.compile(r"<ruby\b[^>]*>.*?</ruby>|<[^>]+>")
-        for row in rows:
-            if markup.findall(row["before"]) != markup.findall(row["after"]):
-                result.append(
-                    f"标记或 ruby 变化：{Path(row['path']).name}:{row['line']}"
-                )
+        result.extend(markup_changes(doc))
         return "\n".join(result)
     by_rule = defaultdict(Counter)
-    for hit in hits:
+    for hit in doc["hits"]:
         by_rule[hit["rule"]][f"{Path(hit['path']).name}:L{hit['line']}"] += 1
     for i, r in enumerate(doc["rules"], 1):
         locs = by_rule[i]

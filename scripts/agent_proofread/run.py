@@ -8,12 +8,13 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing
+from datetime import date as day
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import jp_align
-from agent_proofread import batch, plan_chunks, progress, review
+from agent_proofread import batch, plan_chunks, progress, review, sheet
 from agent_proofread.apply_rules import HEADER
 from agent_proofread.review import encode, save, sha, source_id
 from sync import lib_triage as lib
@@ -92,11 +93,15 @@ def frozen(folder):
     return plan
 
 
-def approved(folder, token):
+def snapshot(folder, token):
     raw = (folder / "preview.json").read_bytes()
     if sha(raw) != token:
         raise ValueError("预览指纹不匹配")
-    doc = json.loads(raw)
+    return json.loads(raw)
+
+
+def approved(folder, token):
+    doc = snapshot(folder, token)
     if (
         set(doc["reports"]) not in ({"preview.md"}, {"preview.md", "delta.md"})
         or batch.input_id(folder) != doc["inputs"]
@@ -286,7 +291,87 @@ def commit(parent, files, message):
     return head()
 
 
-def finish(folder, models, do_commit):
+def stats(folder):
+    """只输出已应用快照的统计口径。历史复盘不以当前工作树或日文替代当时的产物。"""
+    token = json.loads((folder / "applied.json").read_bytes())["approval"]
+    doc = snapshot(folder, token)
+    plan = json.loads((folder / "plan.json").read_bytes())
+    receipts = (folder / "accepted.json").read_bytes()
+    if sha(encode(plan) + receipts) != doc["identity"]:
+        raise ValueError("计划或回执与批准预览不符")
+    owners = [r["id"] for r in json.loads(receipts)]
+    if (
+        not owners
+        or len(owners) != len(set(owners))
+        or len(owners) != len(plan["tasks"])
+    ):
+        raise ValueError("回执身份重复或不全")
+    return {
+        "owners": owners,
+        "directory": folder.name,
+        "program": Path(__file__).relative_to(ROOT).as_posix(),
+        "actions": {
+            "collect": {},
+            "check": {},
+            "preview": {"--since": "delta"},
+            "apply": {},
+            "finish": {"--commit": "commit"},
+        },
+        "milestones": ["collect", "preview", "apply", "commit"],
+        "edits": ["edits.tsv", "decisions.json", "candidates/*.tsv"],
+        "edit_flags": ["--set"],
+        "artifact": {
+            "code": doc["code"],
+            "characters": plan["chars"],
+            "workers": len(owners),
+            "reported": doc["accepted"] + len(doc["rejected"]),
+            "accepted": doc["accepted"],
+            "rules": len(doc["rules"]),
+            "hits": len(doc["hits"]),
+            "lines": batch.line_counts(doc),
+        },
+    }
+
+
+def show_commit(folder, doc, token, message, models, full):
+    path = folder / "commit-message.txt"
+    save(path, (message + "\n").encode())
+    print(message if full else message.splitlines()[0])
+    if not full:
+        print(*batch.totals(doc), sep="\n")
+    print(
+        "；".join(
+            f"{key}纯问叹 {counts['纯问叹']} 行、其他 {counts['其他']} 行"
+            for key, counts in batch.line_counts(doc).items()
+        )
+        + "。"
+    )
+    volumes = sorted(
+        {
+            jp_align.vol_code(r["path"]) or r["path"].partition("/")[0]
+            for r in doc["rows"]
+        }
+    )
+    files = Counter(name.partition("/")[0] for name in doc["files"])
+    removed = sum(map(len, doc["replace"].values()))
+    if volumes:
+        print(
+            f"范围：{'、'.join(volumes)}；EPUB {files['EPUB']} 个、规则表 {files['rules']} 个；另行登记。"
+        )
+    else:
+        print("无修订，只登记。")
+    print(
+        f"新增 {len(doc['rules'])} 条，取代 {removed} 条；不采 {len(doc['rejected'])} 项、校正 {len(doc['correct'])} 项、另定位 {len(doc['locate'])} 处。"
+    )
+    for warning in batch.markup_changes(doc):
+        print(warning)
+    print("模型：", *models)
+    print(
+        f"已批准 {token}\n完整提交消息：{path}（--full 展开；--commit 从批准预览重新生成）"
+    )
+
+
+def finish(folder, models, do_commit, *, full=False):
     token = json.loads((folder / "applied.json").read_bytes())["approval"]
     doc = approved(folder, token)
     base = doc["base"]
@@ -296,11 +381,18 @@ def finish(folder, models, do_commit):
         raise ValueError("模型名无效")
     n = sum(jp_align.vol_code(h["path"]) == code for h in doc["hits"])
     body = batch.summary(doc)
+    has_fix = bool(doc["files"])
+    names = "、".join(f"`{m}`" for m in models)
+
+    def registration(result):
+        docs = f"docs(agent-proofread): 登记 {code} 校对状态\n\n未通校→{result}；模型：{names}。"
+        return docs if has_fix else docs + "\n" + body
+
     message = f"fix: 校正 {code}（{n} 处文本修订）\n\n{body}"
     if not do_commit:
-        print(message if doc["files"] else body)
-        print("模型：", *models)
-        return
+        if not has_fix:
+            message = registration(f"{day.today().isoformat()}（{n} 处）")
+        return show_commit(folder, doc, token, message, models, full)
     current = head()
     log = git("rev-list", "--reverse", f"{base}..HEAD").decode().splitlines()
     if current != base and (
@@ -311,7 +403,6 @@ def finish(folder, models, do_commit):
         raise ValueError("不是本轮基线的直接后续提交")
     lib.assert_x_clean(lib.pin_sha())
     lib.assert_rules_visible()
-    has_fix = bool(doc["files"])
     if has_fix and not log:
         verify_files(doc)
         log.append(commit(base, doc["files"], message))
@@ -332,16 +423,11 @@ def finish(folder, models, do_commit):
     row = status_row(text, code)
     reference = fix[:8] + "，" if has_fix else ""
     date = (
-        git("show", "-s", "--format=%cs", fix).decode().strip()
-        if has_fix
-        else git("show", "-s", "--format=%cs", "HEAD").decode().strip()
+        git("show", "-s", "--format=%cs", log[0]).decode().strip()
+        if log
+        else day.today().isoformat()
     )
-    if not has_fix and not log:
-        from datetime import date as day
-
-        date = day.today().isoformat()
     result = f"{date}（{reference}{n} 处）"
-    names = "、".join(f"`{m}`" for m in models)
     line = row.rsplit(" | ", 2)[0] + f" | {result} | {names} |"
     updated = text.replace(row, line).encode()
     if head() != fix:
@@ -364,11 +450,38 @@ def finish(folder, models, do_commit):
         save(path, updated)
     elif path.read_bytes() != updated:
         raise ValueError("状态表已变化")
-    docs = f"docs(agent-proofread): 登记 {code} 校对状态\n\n未通校→{result}；模型：{names}。"
-    if not has_fix:
-        docs += "\n" + body
-    commit(fix, {STATUS: sha(updated)}, docs)
+    commit(fix, {STATUS: sha(updated)}, registration(result))
     clean()
+
+
+def check(args, folder, plan, query):
+    inputs = batch.input_id(folder)
+    path = folder / "edits.tsv"
+    edited = None
+    if args.changes:
+        original = path.read_bytes()
+        if sha(original) != args.sheet:
+            raise ValueError("编辑表指纹不符，请核对当前行号和内容")
+        edited = sheet.revise(original, args.changes)
+    findings, doc = batch.check(folder, plan, edited=edited)
+    state = progress.load(folder, plan)
+    state.confirm(args.done)
+    query(state, doc)
+    if args.done or args.changes:
+        if batch.input_id(folder) != inputs:
+            raise ValueError("局检期间输入漂移，未更新进度或编辑表")
+        if edited is not None:
+            save(path, edited)
+        if args.done:
+            try:
+                state.save()
+            except OSError:
+                if edited is not None and path.read_bytes() == edited:
+                    save(path, original)
+                raise
+    if args.changes:
+        print(f"已更新 {len(args.changes)} 个字段，须重新预览。")
+    state.show(findings, doc)
 
 
 def read_stage(args, folder, plan):
@@ -385,16 +498,7 @@ def read_stage(args, folder, plan):
             )
 
     if args.stage == "check":
-        inputs = batch.input_id(folder)
-        findings, doc = batch.check(folder, plan)
-        state = progress.load(folder, plan)
-        state.confirm(args.done)
-        query(state, doc)
-        if args.done:
-            if batch.input_id(folder) != inputs:
-                raise ValueError("局检期间输入漂移，未更新进度")
-            state.save()
-        return state.show(findings, doc)
+        return check(args, folder, plan, query)
     if args.stage == "collect":
         review.collect(folder, plan, args.receipts, args.needles)
     if (folder / "progress.json").exists():
@@ -413,7 +517,7 @@ def main():
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
     reading = ("collect", "check", "lookup", "context")
-    for stage in (*reading, "preview", "apply", "finish"):
+    for stage in (*reading, "preview", "apply", "finish", "stats"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
         if stage in reading:
@@ -465,6 +569,15 @@ def main():
             cmd.description = (
                 "局检已写候选，列出待裁决与待查位置；不扫描全库，不生成预览。"
             )
+            cmd.add_argument("--sheet", help="改字段时须指定当前 edits.tsv 的 SHA-256")
+            cmd.add_argument(
+                "--set",
+                dest="changes",
+                action="append",
+                nargs=3,
+                metavar=("行号", "字段", "值"),
+                help="改五列候选的 old/new/cite/reason；可重复，整批局检通过才写入",
+            )
             cmd.add_argument(
                 "--done",
                 nargs="+",
@@ -487,6 +600,8 @@ def main():
             cmd.add_argument(
                 "--approve", required=True, help="已审 preview.json 的 SHA-256"
             )
+        elif stage == "stats":
+            cmd.description = "交付后按需复盘：输出已应用轮次的阶段、回执 ID 与产物计数，交运行环境适配器配对。"
         elif stage == "finish":
             cmd.add_argument(
                 "--model",
@@ -494,7 +609,9 @@ def main():
                 required=True,
                 help="主审模型，多次指定可记录换模",
             )
-            cmd.add_argument(
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument("--full", action="store_true", help="展开完整提交消息")
+            mode.add_argument(
                 "--commit", action="store_true", help="执行本地提交；默认只打印摘要"
             )
     args = p.parse_args()
@@ -505,15 +622,25 @@ def main():
     folder = args.folder.resolve(strict=True)
     if folder.parent != ROUNDS:
         raise ValueError("不属于本仓库的校对轮次目录")
-    if args.stage in reading:
+    if args.stage == "check" and bool(args.changes) != (args.sheet is not None):
+        p.error("--sheet 与 --set 须同时指定")
+    if args.stage in (*reading, "preview"):
         if args.stage == "lookup" and not args.words and not args.contrast:
             p.error("lookup 需要查询词或 --contrast")
-        return read_stage(args, folder, frozen(folder))
-    if args.stage == "preview":
-        return batch.preview(folder, frozen(folder), args.since)
+        plan = frozen(folder)
+        try:
+            if args.stage == "preview":
+                return batch.preview(folder, plan, args.since)
+            return read_stage(args, folder, plan)
+        finally:
+            path = folder / "edits.tsv"
+            if args.stage in ("check", "preview") and path.is_file():
+                print(f"编辑表：--sheet {sha(path.read_bytes())}")
     if args.stage == "apply":
         return apply(folder, args.approve)
-    return finish(folder, args.model, args.commit)
+    if args.stage == "stats":
+        return print(json.dumps(stats(folder)))
+    return finish(folder, args.model, args.commit, full=args.full)
 
 
 if __name__ == "__main__":

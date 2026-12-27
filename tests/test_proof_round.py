@@ -218,7 +218,41 @@ def test_replay_round(repo):
     assert "开头正字正字旧词" in (repo / "EPUB" / VOL / "OEBPS/Text" / FILE).read_text(
         encoding="utf8"
     )
+    args = ["finish", folder, "--model", "editor"]
+    compact = run(repo, *args)
+    assert token in compact and "commit-message.txt" in compact
+    assert "上报 2 项，采纳 1 项" in compact and "4 次命中，变更 3 行" in compact
+    assert "规则：本卷 1、其他分卷 0、通用 1" in compact
+    assert "附带 1 卷" in compact and "未标来源" in compact
+    assert "错字→正字" not in compact and "沿用现译" not in compact
+    assert "模型： editor reader" in compact
+    message = text(folder, "commit-message.txt")
+    assert message in run(repo, *args, "--full") and "错字→正字" in message
+    assert git(repo, "rev-parse", "HEAD") == info["base"]
+    write(folder / "commit-message.txt", "不能从可编辑副本提交\n")
     run(repo, "finish", folder, "--model", "editor", "--commit")
+    assert git(repo, "show", "-s", "--format=%B", "HEAD^") + "\n" == message
+    # 交付后按批准版导出脱敏的阶段口径；不能把改动过的回执嫁接到另一批。
+    report = run(repo, "stats", folder)
+    assert "错字" not in report and "沿用现译" not in report and "goal" not in report
+    spec = json.loads(report)
+    assert spec["directory"] == folder.name
+    assert spec["owners"] == [
+        r["id"] for r in json.loads(text(folder, "accepted.json"))
+    ]
+    assert spec["actions"]["preview"]["--since"] == "delta"
+    assert spec["milestones"] == ["collect", "preview", "apply", "commit"]
+    assert spec["artifact"]["lines"]["附带"] == {"纯问叹": 0, "其他": 1}
+    assert spec["artifact"]["hits"] == 4 and spec["artifact"]["reported"] == 2
+    ledger = folder / "accepted.json"
+    original = ledger.read_bytes()
+    ledger.write_bytes(original + b" ")
+    run(repo, "stats", folder, error="回执")
+    ledger.write_bytes(original)
+    preview = (folder / "preview.json").read_bytes()
+    (folder / "preview.json").write_bytes(b"{}")
+    run(repo, "stats", folder, error="预览指纹")
+    (folder / "preview.json").write_bytes(preview)
     assert (
         git(repo, "log", "-1", "--format=%s", "HEAD^")
         == "fix: 校正 S1_01（3 处文本修订）"
@@ -344,7 +378,13 @@ def test_unpaired_zero_findings_and_no_fake_fix(repo):
     token = sha((folder / "preview.json").read_text(encoding="utf8"))
     before = git(repo, "rev-parse", "HEAD")
     run(repo, "apply", folder, "--approve", token)
+    compact = run(repo, "finish", folder, "--model", "editor")
+    assert "只登记" in compact and "fix:" not in compact
+    assert "纯问叹 0 行、其他 0 行" in compact
+    message = (folder / "commit-message.txt").read_text(encoding="utf8")
+    assert message.startswith("docs(agent-proofread):")
     run(repo, "finish", folder, "--model", "editor", "--commit")
+    assert git(repo, "show", "-s", "--format=%B") + "\n" == message
     assert git(repo, "rev-parse", "HEAD^") == before
     assert (
         git(repo, "diff", "--name-only", "HEAD^", "HEAD")
@@ -385,6 +425,7 @@ def test_explicit_bounds_replacement_and_interrupted_commit(repo):
     token = sha((folder / "preview.json").read_text(encoding="utf8"))
     run(repo, "apply", folder, "--approve", token)
     command = ["finish", folder, "--model", "editor", "--commit"]
+    assert "取代 1 条" in run(repo, *command[:-1])
     # 精确复现 git commit 在钩子处失败、已核准内容仍在索引的状态。
     hook = repo / ".git/hooks/pre-commit"
     write(hook, "#!/bin/sh\nexit 1\n")
@@ -556,6 +597,9 @@ def test_preview_flags_markup_changes_for_editor(repo):
     log = run(repo, "preview", folder, "--since", token)
     for output in (log, text(folder, "preview.md"), text(folder, "delta.md")):
         assert f"标记或 ruby 变化：{FILE}:2" in output
+    run(repo, "apply", folder, "--approve", sha(text(folder, "preview.json")))
+    log = run(repo, "finish", folder, "--model", "editor")
+    assert f"标记或 ruby 变化：{FILE}:2" in log and "<rt>读音" not in log
 
 
 def test_preview_since_compares_by_location_and_binds_review(repo):
@@ -697,6 +741,8 @@ def test_edit_sheet_full_round_and_revision(repo):
     assert "新增 0、变动 1、撤销 0" in delta
     assert "开头正字正字旧词" in delta and "开头新字新字旧词" in delta
     assert delta.count("JP 誤字") == 1
+    # 增量只标新版实际行号；重排本身不能当成修订，旧版不能误指本轮新表。
+    assert delta.count("edits.tsv:5 ") == 2 and "edits.tsv:2 " not in delta
     run(repo, "apply", folder, "--approve", sha(text(folder, "preview.json")))
     run(repo, "finish", folder, "--model", "主审", "--commit")
     assert text(repo, f"rules/{VOL}.tsv").endswith("错字\t新字\t原文「誤字」；订正。\n")
@@ -704,6 +750,41 @@ def test_edit_sheet_full_round_and_revision(repo):
         "共用\t共通\t原文「共有」；同题。\n"
     )
     assert "上报 2 项，采纳 1 项" in git(repo, "show", "-s", "--format=%b", "HEAD^")
+
+
+def test_checked_field_edits_are_bound_to_the_reviewed_sheet(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    path = folder / "edits.tsv"
+    rows = SHEET + "1\t=\t正字\t=\t订正。\nP@S1_02\t另卷\t他卷\t誤字\t补正。\n"
+    write(path, rows)
+    key = sha(rows)
+    log = run(repo, "preview", folder)
+    assert f"--sheet {key}" in log
+    approval = sha(text(folder, "preview.json"))
+    args = ["check", folder, "--sheet", key, "--set", "2", "new", "新字", "--done", "1"]
+    run(repo, "check", folder, "--sheet", key, error="须同时指定")
+    run(repo, "check", folder, "--set", "2", "new", "字", error="须同时指定")
+    assert key in run(repo, *args, "--set", "3", "cite", "错引", error="依据")
+    run(repo, *args, "--lookup", "未登记", error="未登记词")
+    run(repo, *args, "--done", "99", error="批次")
+    assert text(folder, "edits.tsv") == rows and not (folder / "progress.json").exists()
+    assert sha(text(folder, "preview.json")) == approval
+    log = run(repo, *args, "--set", "3", "reason", "另卷补正。")
+    new = rows.replace("正字", "新字").replace("补正。", "另卷补正。")
+    assert path.read_bytes() == new.encode()
+    assert f"--sheet {sha(new)}" in log and "未审批次 0" in log
+    run(repo, *args, error="编辑表指纹")
+    assert path.read_bytes() == new.encode()
+    run(repo, "apply", folder, "--approve", approval, error="预览后输入")
+    run(repo, "preview", folder, "--since", approval)
+    assert "开头新字新字旧词" in text(folder, "delta.md")
+    assert "另卷补正。" in text(folder, "delta.md")
+    assert "edits.tsv:3 " in text(folder, "delta.md")
+    run(repo, "apply", folder, "--approve", sha(text(folder, "preview.json")))
+    assert "错字\t新字\t原文「誤字」；订正。" in text(repo, f"rules/{VOL}.tsv")
 
 
 def test_edit_sheet_requires_explicit_complete_choices(repo):
@@ -841,6 +922,13 @@ def test_explicit_punctuation_selection_and_drift(repo):
     write(edits, choice)
     run(repo, "apply", folder, "--approve", token)
     assert "停！！再停！！</p>\n<p>走！！" in text(repo, file)
+    log = run(repo, "finish", folder, "--model", "editor")
+    assert "本卷纯问叹 2 行、其他 1 行" in log
+    assert "附带纯问叹 0 行、其他 0 行" in log
+    assert "合计纯问叹 2 行、其他 1 行" in log
+    assert "停！！" not in log
+    write(edits, initial)
+    run(repo, "finish", folder, "--model", "editor", error="预览后输入")
 
 
 def test_position_edits_equal_explicit_and_bind_the_actual_hit(repo):

@@ -10,6 +10,33 @@ from agent_proofread import signals
 HEADER = "来源\t旧\t新\t引文\t理由"
 
 
+def revise(raw, changes):
+    """只改指定快照的五列候选，不增删行，也不改来源、顺序、BOM 和行尾。"""
+    columns = {"old": 1, "new": 2, "cite": 3, "reason": 4}
+    lines = raw.decode().splitlines(keepends=True)
+    seen = set()
+    for number, field, value in changes:
+        if not re.fullmatch(r"[1-9][0-9]*", number) or not 2 <= int(number) <= len(
+            lines
+        ):
+            raise ValueError(f"edits.tsv 行号无效：{number}")
+        where = f"edits.tsv:{number}"
+        index = int(number) - 1
+        line = lines[index]
+        body = line.splitlines()[0]
+        cells = body.split("\t")
+        if len(cells) != 5 or cells[0].startswith(("!", "?", "-")):
+            raise ValueError(f"{where} 不是五列候选")
+        if field not in columns or (number, field) in seen:
+            raise ValueError(f"{where} 未知或重复字段：{field}")
+        if "\t" in value or (value and value.splitlines() != [value]):
+            raise ValueError(f"{where} 字段不能含换行或制表符")
+        seen.add((number, field))
+        cells[columns[field]] = value
+        lines[index] = "\t".join(cells) + line[len(body) :]
+    return "".join(lines).encode()
+
+
 def position(plan, address, where):
     """只接受本卷实际主区间内的单个位置，保留单元号的前导零。"""
     unit, _, number = address.partition(":")
@@ -87,13 +114,13 @@ def expand(plan, choices, sources, address, fields, where):
     return old, new, cite, reason
 
 
-def read(folder, plan, choices, findings, *, sources=None):
+def read(folder, plan, choices, findings, *, sources=None, edited=None):
     """短表以显式来源报采纳，不从建议或未拒绝编号推断。绝不回写另一种输入。"""
     sheet = folder / "edits.tsv"
     paths = sorted((folder / "candidates").glob("*.tsv"))
     tables = {}
     refs = {}
-    if not sheet.exists():
+    if edited is None and not sheet.exists():
         for path in paths:
             origins = {}
             rows = ar.parse_tsv(path, origins=origins)
@@ -104,7 +131,8 @@ def read(folder, plan, choices, findings, *, sources=None):
 
     if paths or choices["accept"] != [] or choices["reject"] != {}:
         raise ValueError("edits.tsv 不可与分卷候选或手填 accept/reject 混用")
-    lines = sheet.read_text(encoding="utf-8-sig").splitlines()
+    raw = sheet.read_bytes() if edited is None else edited
+    lines = raw.decode("utf-8-sig").splitlines()
     if not lines or lines[0] != HEADER:
         raise ValueError(f"edits.tsv:1 须为 {HEADER}")
     accepted = set()

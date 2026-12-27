@@ -7,6 +7,7 @@ import random
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import regex
@@ -477,6 +478,55 @@ def test_local_check_detects_same_position_overlap_before_scan(env, monkeypatch)
     with pytest.raises(ValueError, match="交叠") as exc:
         batch.check(folder, plan)
     assert all(f"edits.tsv:{n}" in str(exc.value) for n in (2, 3))
+
+
+def test_revise_only_named_cells_preserving_other_bytes():
+    prefix = (
+        "\ufeff" + batch.sheet.HEADER + "\r\n-1\t不改。\n!S1_01-01:2\r\n?01:2\t查。\n"
+    )
+    raw = (prefix + "P@01:4\t=\t新字\t=\t改。").encode()
+    changes = [("5", "old", "同文"), ("5", "new", ""), ("5", "cite", "いる")]
+    expected = (prefix + "P@01:4\t同文\t\tいる\t改。").encode()
+    assert batch.sheet.revise(raw, changes) == expected
+    for n in ("0", "1", "2", "3", "4", "6", "-1", "x"):
+        with pytest.raises(ValueError):
+            batch.sheet.revise(raw, [(n, "new", "别字")])
+    for args in [
+        changes * 2,
+        [("5", "source", "1")],
+        [("5", "new", "a\tb")],
+        [("5", "new", "a\n")],
+        [("5", "new", "a\u2028b")],
+    ]:
+        with pytest.raises(ValueError):
+            batch.sheet.revise(raw, args)
+
+
+def test_checked_revision_preserves_concurrent_edits_and_rolls_back_save_error(
+    tmp_path, monkeypatch
+):
+    runner = importlib.import_module("agent_proofread.run")
+    path = tmp_path / "edits.tsv"
+    raw = (batch.sheet.HEADER + "\nP\t旧\t新\t原文\t理由\n").encode()
+    args = SimpleNamespace(
+        changes=[("2", "new", "订正")], sheet=runner.sha(raw), done=["1"]
+    )
+    path.write_bytes(raw)
+    monkeypatch.setattr(batch, "input_id", lambda _: runner.sha(path.read_bytes()))
+    monkeypatch.setattr(batch, "check", lambda *a, **kw: ([], {}))
+
+    def save_error():
+        assert "订正" in path.read_text(encoding="utf8")
+        raise OSError("进度写入失败")
+
+    state = SimpleNamespace(confirm=lambda _: None, save=save_error)
+    monkeypatch.setattr(runner.progress, "load", lambda *a: state)
+    with pytest.raises(OSError, match="进度写入失败"):
+        runner.check(args, tmp_path, {}, lambda *a: None)
+    assert path.read_bytes() == raw
+    with pytest.raises(ValueError, match="输入漂移"):
+        runner.check(args, tmp_path, {}, lambda *a: path.write_bytes(raw + b"x"))
+    assert path.read_bytes() == raw + b"x"
 
 
 def test_position_guards_and_unchanged_baseline(env):

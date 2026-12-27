@@ -79,23 +79,30 @@ def japanese(row, page):
     return row["fallback"]
 
 
-def entry(item, candidates=None, *, previous=None, restore=False):
+def entry(item, candidates=None, *, previous=None, restore=False, detailed=False):
     row, edits, page = item
     descriptions = []
     # 短改动印旧 Y 的实际片段；长改动直接印旧行。不能拿 X 规则串代替旧译。
-    brief = candidates is not None and sum(
-        len(f" {row['before'][a:b]}→{rule['new']}") for _, (a, b), _, rule in edits
-    ) <= len(f"- {row['before']}\n")
+    brief = (
+        not detailed
+        and candidates is not None
+        and sum(
+            len(f" {row['before'][a:b]}→{rule['new']}") for _, (a, b), _, rule in edits
+        )
+        <= len(f"- {row['before']}\n")
+    )
     for x, (start, end), ids, rule in edits:
         refs = ",".join(str(i) for i in (ids or rule["origin"]) if i != "P")
         label = source(ids, rule)
         s = f"X{x + 1}/Y{start + 1}:{end} {label}" + (f"·{refs}" if refs else "")
-        if candidates is None:
-            s += f" {rule['section']} {rule['old']}→{rule['new']} {rule['note']} 来源={','.join(rule['origin']) or '—'}"
-        else:
-            s = candidates[rule["section"], rule["old"]] + " " + s
+        if candidates is not None:
+            location = candidates[rule["section"], rule["old"]]
+            # 增量中只给新版标当前行号，规则依据另按两版完整展开。
+            s = (location.partition(" ")[0] if detailed else location) + " " + s
             if brief:
                 s += f" {row['before'][start:end]}→{rule['new']}"
+        if candidates is None or detailed:
+            s += f" {rule['section']} {rule['old']}→{rule['new']} {rule['note']} 来源={','.join(rule['origin']) or '—'}"
         descriptions.append(s)
     lines = [f"L{row['line']} " + "；".join(descriptions)]
     if row["x"] != row["before"] and (not previous or previous[0]["x"] != row["x"]):
@@ -129,7 +136,7 @@ def grouped(header, entries):
     return "\n".join(lines).encode()
 
 
-def delta(previous, current, sources, token, header):
+def delta(previous, current, sources, token, header, refs):
     before = locations(previous)
     added = current.keys() - before.keys()
     removed = before.keys() - current.keys()
@@ -137,13 +144,13 @@ def delta(previous, current, sources, token, header):
     header += f"\n对比 {token}：新增 {len(added)}、变动 {len(changed)}、撤销 {len(removed)} 行。"
     entries = neighborhood(added | removed | changed, current, sources)
     for key in added:
-        entries[key] = "新增 " + entry(current[key])
+        entries[key] = "新增 " + entry(current[key], refs, detailed=True)
     for key in changed:
         entries[key] = (
             "原版 "
             + entry(before[key])
             + "\n变动 "
-            + entry(current[key], previous=before[key])
+            + entry(current[key], refs, previous=before[key], detailed=True)
         )
     for key in removed:
         entries[key] = "撤销 " + entry(before[key], restore=True)
@@ -166,5 +173,5 @@ def render(doc, sources, header, since, previous, refs):
         ):
             if previous[field] != doc[field]:
                 header += f"\n{label}有变动，原版：{previous[field]}"
-        reports["delta.md"] = delta(previous, current, sources, since, header)
+        reports["delta.md"] = delta(previous, current, sources, since, header, refs)
     return reports
