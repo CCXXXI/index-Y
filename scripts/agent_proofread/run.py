@@ -67,6 +67,9 @@ def alignment(root):
 
 
 def prepare(args):
+    budgets = {k: getattr(args, f"{k}_kib") for k in plan_chunks.DEFAULT_BATCH_KIB}
+    if any(v <= 0 for v in budgets.values()):
+        raise ValueError("分包目标须为正整数 KiB")
     base = head()
     vol = jp_align.resolve_vol(args.volume, review.Y)
     code = jp_align.vol_code(vol)
@@ -80,13 +83,16 @@ def prepare(args):
         raise ValueError("Y 基线与 X/rules 不一致")
     ROUNDS.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir=ROUNDS, prefix=code + "-"))
-    plan = plan_chunks.make_plan(vol, args.target_chars, args.overlap, folder)
+    plan = plan_chunks.make_plan(
+        vol, args.target_chars, args.overlap, folder, batch_kib=budgets
+    )
     if head() != base or original != source_id([code]):
         raise ValueError("准备期间基线变化")
     plan.update(base=base, original=original)
     (folder / "candidates").mkdir()
     save(folder / "plan.json", encode(plan))
     print(f"本轮目录：{folder.relative_to(ROOT).as_posix()}")
+    print("分包目标（KiB）：" + "、".join(f"{k}={v}" for k, v in budgets.items()))
     plan_chunks.show(plan)
 
 
@@ -106,6 +112,7 @@ def frozen(folder, sources=None):
         folder,
         verify=True,
         aligned=sources.aligned,
+        batch_kib=plan.get("batch_kib"),
     )
     if plan != dict(rebuilt, base=plan["base"], original=plan["original"]):
         raise ValueError("计划、模板或阅读材料漂移")
@@ -740,6 +747,18 @@ def main():
     prep.add_argument("volume")
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
+    for key, label in (
+        ("review", "常规审读"),
+        ("sweep", "包外补漏"),
+        ("audit", "终审预查"),
+    ):
+        prep.add_argument(
+            f"--{key}-kib",
+            type=int,
+            default=plan_chunks.DEFAULT_BATCH_KIB[key],
+            metavar="KiB",
+            help=f"{label}分包目标，默认 %(default)s KiB；不拆分共享证据",
+        )
     reading = ("collect", "check", "lookup", "context")
     for stage, help_text in (
         ("pack", "从空白整卷表创建或核对独立审读包，不派发任务"),

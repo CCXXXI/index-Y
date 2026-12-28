@@ -4,7 +4,7 @@ import json
 import re
 from collections import defaultdict
 
-from agent_proofread import audit_drafts, peer, reports, review, sheet
+from agent_proofread import audit_drafts, peer, plan_chunks, reports, review, sheet
 from agent_proofread.review import encode, reference, save, sha
 
 TEMPLATE = peer.TEMPLATE.with_name("audit.md")
@@ -76,7 +76,10 @@ def build(folder, plan, doc, token, findings, sources):
     template = TEMPLATE.read_text(encoding="utf8")
     tasks, batches, packets = [], {}, {}
     for i, group in enumerate(
-        review.split_blocks(blocks, set(), budget=4 * review.BATCH_BYTES), 1
+        review.split_blocks(
+            blocks, set(), budget=plan_chunks.batch_bytes(plan, "audit")
+        ),
+        1,
     ):
         if not group:
             continue

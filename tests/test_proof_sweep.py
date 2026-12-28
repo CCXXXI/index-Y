@@ -64,18 +64,50 @@ def test_sweep_owns_only_missing_positions_and_keeps_context(sweep):
     assert not (folder / "edits.tsv").exists()
 
 
+def test_prepare_freezes_independent_batch_sizes(copy_repo, tmp_path):
+    root = copy_repo(build, tmp_path)
+    rounds = root / ".triage/agent_proofread"
+    for option, value in (
+        ("--review-kib", "0"),
+        ("--sweep-kib", "-1"),
+        ("--audit-kib", "0"),
+    ):
+        rt.run(root, "prepare", rt.CODE, option, value, error="正整数")
+    assert not list(rounds.glob("*/plan.json"))
+    rt.run(root, "prepare", rt.CODE, "--target-chars", "14", "--sweep-kib", "24")
+    [folder] = rounds.iterdir()
+    plan = json.loads(rt.text(folder, "plan.json"))
+    assert plan["batch_kib"] == {"review": 16, "sweep": 24, "audit": 64}
+    rt.dump(folder / "readers.json", rt.receipts(folder))
+    rt.run(root, "collect", folder, folder / "readers.json", "--sweep")
+    frozen = rt.text(folder, "review.json")
+    rt.run(root, "collect", folder)
+    assert rt.text(folder, "review.json") == frozen
+    for invalid in ({"review": 1}, {**plan["batch_kib"], "review": True}):
+        rt.dump(folder / "plan.json", {**plan, "batch_kib": invalid})
+        rt.run(root, "pack", folder, error="正整数")
+    assert not (folder / "packs").exists()
+    plan["batch_kib"]["audit"] = 8
+    rt.dump(folder / "plan.json", plan)
+    rt.run(root, "collect", folder, error="漂移")
+    assert rt.text(folder, "review.json") == frozen
+
+
 def test_sweep_pages_cover_readable_lines_once(monkeypatch):
     monkeypatch.syspath_prepend(str(rt.ROOT / "scripts"))
     review = import_module("agent_proofread.review")
-    monkeypatch.setattr(review, "BATCH_BYTES", 1)
     scopes = [[[rt.FILE, 1, 3]], [[rt.FILE, 4, 6]]]
     plan = {"vol": rt.VOL, "scopes": scopes}
     y = ["<title></title>", "<p>中文</p>", "<p></p>", "", "<p>已读</p>", "<p>末句</p>"]
+    y[1] = "<p>" + "文" * 220 + "</p>"
     x = [*y[:-1], "<p>末行</p>"]
-    sources = SimpleNamespace(
-        lines=lambda _: (x, y, ["題", "", "和文", "", "済", "末尾"])
-    )
+    jp = ["題", "", "和文", "", "済", "末尾"]
+    for i in (2, 5):
+        jp[i] += "文" * 220
+    sources = SimpleNamespace(lines=lambda _: (x, y, jp))
     read = [{"shown": {"hash": "S1_01-01:5"}}]
+    assert len(list(review.sweep_batches(plan, sources, read, 9))) == 1
+    plan["batch_kib"] = {"review": 3, "sweep": 1, "audit": 4}
     pages = list(review.sweep_batches(plan, sources, read, 9))
     assert [list(b["shown"].values()) for _, b in pages] == [
         [f"S1_01-01:{n}"] for n in (2, 3, 6)

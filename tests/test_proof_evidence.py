@@ -580,7 +580,7 @@ def test_partial_chapter_confirmation_keeps_owner_groups_and_pending(
             "quote": f"字{n}",
             "category": "语病",
             "confidence": "高",
-            "issue": f"复核{n}\n说明",
+            "issue": f"复核{n}\n说明" + "文" * 300,
         }
         for n in (1, 9, 3, 14)
     ]
@@ -589,10 +589,12 @@ def test_partial_chapter_confirmation_keeps_owner_groups_and_pending(
     monkeypatch.setattr(review.vf, "verify", lambda *a: None)
     monkeypatch.setattr(review, "trace", lambda *a: {})
     monkeypatch.setattr(review.x2y, "load_rule_records", list)
+    control = folder / "control"
+    control.mkdir()
+    review.collect(control, plan, [], [], sources=sources)
+    baseline = (control / "review.md").read_bytes()
+    plan["batch_kib"] = {"review": 1, "sweep": 3, "audit": 4}
     (folder / "accepted.json").write_bytes(review.encode([]))
-    review.collect(folder, plan, [], [], sources=sources)
-    baseline = (folder / "review.md").read_bytes()
-    monkeypatch.setattr(review, "BATCH_BYTES", 160)
     review.collect(folder, plan, [], [], sources=sources)
     assert baseline == (folder / "review.md").read_bytes()
     state = progress.load(folder, plan)

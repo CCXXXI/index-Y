@@ -16,19 +16,17 @@ def test_preflight_delimits_fallback_paths_and_adjacent_final_lines(
     monkeypatch.syspath_prepend(str(rt.ROOT / "scripts"))
     audit = import_module("agent_proofread.audit")
     monkeypatch.setattr(audit.review, "ROOT", tmp_path)
-    monkeypatch.setattr(audit.review, "BATCH_BYTES", 1)
     rel = "【S1_01】测试 SP/OEBPS/Text/S1_01-Extra.xhtml"
     original = ["<p>甲</p>", "<p>但是。</p>", "<p>乙</p>"]
-    sources = SimpleNamespace(
-        lines=lambda path: (original, original, ["甲", "だが", "乙"])
-    )
+    jp = ["甲" * 200, "だが" * 100, "乙"]
+    sources = SimpleNamespace(lines=lambda path: (original, original, jp))
     row = {
         "path": rel,
         "line": 1,
         "before": original[0],
         "after": "<p>丙</p>",
         "x": original[0],
-        "jp": "甲",
+        "jp": jp[0],
     }
     doc = {
         "rows": [row],
@@ -38,6 +36,8 @@ def test_preflight_delimits_fallback_paths_and_adjacent_final_lines(
         "audit_route": "deep",
     }
     plan = {"vol": rel.split("/")[0], "scopes": [[(rel.split("/")[-1], 1, 3)]]}
+    assert len(audit.build(tmp_path / "round", plan, doc, "x", [], sources)[1]) == 1
+    plan["batch_kib"] = {"review": 2, "sweep": 3, "audit": 1}
     _, packets = audit.build(tmp_path / "round", plan, doc, "x", [], sources)
     assert len(packets) == 2
     for n, (raw, positions) in enumerate(packets.values(), 1):

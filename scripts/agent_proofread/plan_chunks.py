@@ -46,6 +46,11 @@ WRAPPER_SUFFIXES = (
 
 CHUNK_DIR = ROOT / ".triage" / "proofread_chunks"
 TEMPLATE = ROOT / ".agents/skills/agent-proofread/templates/chapter-agent-prompt.md"
+DEFAULT_BATCH_KIB = {"review": 16, "sweep": 32, "audit": 64}
+
+
+def batch_bytes(plan, stage):
+    return plan.get("batch_kib", DEFAULT_BATCH_KIB)[stage] * 1024
 
 
 def strip_cn(line: str) -> str:
@@ -208,10 +213,17 @@ def make_plan(
     *,
     verify=False,
     aligned=None,
+    batch_kib=None,
 ):
     """命令行与整轮入口共用一份切块、任务和模板。复验只比对，不重写材料。"""
     if (target_chars is not None and target_chars <= 0) or overlap < 0:
         raise ValueError("目标字符数须为正数，重叠行数不能为负")
+    if batch_kib is not None and (
+        not isinstance(batch_kib, dict)
+        or batch_kib.keys() != DEFAULT_BATCH_KIB.keys()
+        or any(type(v) is not int or v <= 0 for v in batch_kib.values())
+    ):
+        raise ValueError("常规审读、补漏和预查的分包目标须为正整数 KiB")
     vol, text_dir = resolve_text_dir(volume)
     files = content_files(text_dir)
     code = jp_align.vol_code(vol)
@@ -296,6 +308,7 @@ def make_plan(
         "overlap": overlap,
         "paired": bool(aligned_dir),
         "chars": sum(c.chars for c in chunks),
+        **({"batch_kib": batch_kib} if batch_kib is not None else {}),
         "scopes": scopes,
         "materials": materials,
         "template": hashlib.sha256(template.strip().encode()).hexdigest(),

@@ -399,6 +399,7 @@ def replay(folder, fix, tmp, patch):
         folder,
         verify=True,
         aligned=sources.aligned,
+        batch_kib=plan.get("batch_kib"),
     )
     assert (
         dict(actual, base=base, original=review.source_id([original["code"]], sources))

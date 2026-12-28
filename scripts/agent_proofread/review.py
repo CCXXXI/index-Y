@@ -28,7 +28,6 @@ Y = ROOT / "EPUB"
 
 # 查询和续读共享直出预算，另给进度、诊断和阶段回执留余量。批大小只是目标，不能拆开证据。
 INLINE_BYTES = 32 * 1024
-BATCH_BYTES = INLINE_BYTES // 2
 
 
 def sha(raw: bytes) -> str:
@@ -871,13 +870,13 @@ def guide_batches(folder, batches, done=(), received=()):
             print(f"批 {i} {part['file']} {ranges}{status}")
 
 
-def split_blocks(blocks, joined, *, budget=None):
+def split_blocks(blocks, joined, *, budget):
     """仅在无跨界引用的位置分批，保留发现次序及其共享邻文。"""
     cuts = [i for i in range(len(blocks)) if i not in joined]
     first = size = 0
     for a, b in pairwise([*cuts, len(blocks)]):
         cost = sum(len(text.encode()) + 1 for text, _, _ in blocks[a:b])
-        if size and size + cost > (budget or BATCH_BYTES):
+        if size and size + cost > budget:
             yield blocks[first:a]
             first, size = a, 0
         size += cost
@@ -910,7 +909,9 @@ def sweep_batches(plan, sources, batches, offset):
         if not blocks:
             continue
         # 补漏件是逐行对照而非逐项裁决，按成对正文装批；保留交界邻文。
-        for group in split_blocks(blocks, set(), budget=2 * BATCH_BYTES):
+        for group in split_blocks(
+            blocks, set(), budget=plan_chunks.batch_bytes(plan, "sweep")
+        ):
             main = {n for _, n, _ in group}
             nearby = {j for n in main for j in range(n - 2, n + 3) if j in data}
             lines = [f"## 包外补漏 {name}；* 为主区间，ctx 只读不报。"]
@@ -936,7 +937,12 @@ def collect(
 ):
     index = folder / "review.json"
     if index.exists():
-        enabled = json.loads(index.read_bytes()).get("sweep", False)
+        prior = json.loads(index.read_bytes())
+        if prior["identity"] != sha(
+            encode(plan) + (folder / "accepted.json").read_bytes()
+        ):
+            raise ValueError("计划或已验回执漂移，不能重建审读索引")
+        enabled = prior.get("sweep", False)
         if sweep and not enabled and (folder / "progress.json").exists():
             raise ValueError("已有审读进度，不可变更补漏范围")
         sweep = sweep or enabled
@@ -1054,7 +1060,9 @@ def collect(
                 show_line(rel, n)
                 blocks.append(("\n".join(lines), {}, visible))
                 lines, visible = [], {}
-        for group in split_blocks(blocks, joined):
+        for group in split_blocks(
+            blocks, joined, budget=plan_chunks.batch_bytes(plan, "review")
+        ):
             part = "\n".join(text for text, _, _ in group)
             pages = [(offset + a, b) for a, b in windows(part)]
             batches.append(
