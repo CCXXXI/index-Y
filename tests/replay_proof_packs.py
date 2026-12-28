@@ -190,10 +190,15 @@ def sweep_coverage(folder, plan, state, sources):
     return seen, set(assigned), len(pages)
 
 
-def audit_coverage(folder, plan, findings, sources, first, token, original):
+def audit_coverage(folder, stage, plan, findings, sources, first, token, original):
     """先按首版生成并核对实际派发材料，再用终稿量覆盖；不将覆盖解释为检出。"""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(review, "ROOT", ROOT)
+        if "audit_route" in first:
+            template = stage / "audit.md"
+            relative = run.audit.TEMPLATE.relative_to(ROOT).as_posix()
+            template.write_bytes(lib.git("show", f"{plan['base']}:{relative}"))
+            patch.setattr(run.audit, "TEMPLATE", template)
         manifest, packets = run.audit.build(
             folder,
             plan,
@@ -203,6 +208,15 @@ def audit_coverage(folder, plan, findings, sources, first, token, original):
             sources,
         )
     assert len(manifest["tasks"]) == len(packets)
+    if "audit_route" in first:
+        # 实交稿按原模板和读件验收；物理表行号只能在交接时重建的表上核对。
+        root = folder / "audit"
+        assert (root / "plan.json").read_bytes() == encode(manifest)
+        ledger = json.loads((root / "accepted.json").read_bytes())
+        assert [r["task"] for r in ledger["records"]] == manifest["tasks"]
+        issues = run.audit.read_issues(root, packets, ledger["records"])
+        run.audit.audit_drafts.assess(stage, plan, sources, first, issues)
+        assert issues == ledger["issues"]
     main = Counter()
     for raw, positions in packets.values():
         refs = re.findall(r"^\* ([^\t\n]+)\t", raw.decode(), re.MULTILINE)
@@ -304,7 +318,7 @@ def handoff(folder, stage, plan, state, findings, sources, parallel, original):
     return {
         "handoff": token,
         "preflight_scope": audit_coverage(
-            folder, plan, findings, sources, doc, token, original
+            folder, stage, plan, findings, sources, doc, token, original
         ),
         "editors": len(records),
         "tips": len(tips),

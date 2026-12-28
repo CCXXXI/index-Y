@@ -4,7 +4,7 @@ import json
 import re
 from collections import defaultdict
 
-from agent_proofread import peer, reports, review, sheet
+from agent_proofread import audit_drafts, peer, reports, review, sheet
 from agent_proofread.review import encode, reference, save, sha
 
 TEMPLATE = peer.TEMPLATE.with_name("audit.md")
@@ -144,9 +144,9 @@ def notes(root, name, packet):
     def parse(i, line):
         address = f"V{name}:{i}"
         fields = line.split("\t")
-        if len(fields) != 4 or not all(s.strip() for s in fields):
-            raise ValueError(f"{address} 须四列非空")
-        ref, quote, cite, issue = fields
+        if len(fields) not in (4, 5) or not all(s.strip() for s in fields):
+            raise ValueError(f"{address} 须四列非空，可加第五列实值新译")
+        ref, quote, cite, issue, *new = fields
         if ref not in positions:
             raise ValueError(f"{address} 位置不属于本包")
         rel, n, final, jp = positions[ref]
@@ -161,6 +161,7 @@ def notes(root, name, packet):
                 "quote": quote,
                 "cite": cite,
                 "issue": issue,
+                **({"new": new[0]} if new else {}),
             }
         )
 
@@ -168,18 +169,22 @@ def notes(root, name, packet):
     return sha(encode([sha(material), sha(raw)])), issues
 
 
-def collect(folder, plan, sources, doc, token, number, receipts):
+def materials(folder, plan, sources, doc, token):
     root = folder / "audit"
-    if (
-        "audit_route" not in doc
-        or root.resolve() != root
-        or (root / "accepted.json").exists()
-    ):
-        raise ValueError("未分派预查、目录越界或已经收齐")
+    if "audit_route" not in doc or root.resolve() != root:
+        raise ValueError("未分派预查或目录越界")
     findings = json.loads((folder / "findings.json").read_bytes())
     manifest, packets = build(folder, plan, doc, token, findings, sources)
     if (root / "plan.json").read_bytes() != encode(manifest):
         raise ValueError("预查计划或首版漂移")
+    return manifest, packets
+
+
+def collect(folder, plan, sources, doc, token, number, receipts):
+    root = folder / "audit"
+    if (root / "accepted.json").exists():
+        raise ValueError("预查已经收齐")
+    manifest, packets = materials(folder, plan, sources, doc, token)
     if number is not None:
         name = f"{number:02}"
         if name not in packets or receipts:
@@ -192,18 +197,8 @@ def collect(folder, plan, sources, doc, token, number, receipts):
         for r in json.loads((folder / "accepted.json").read_bytes()) + doc["editors"]
     }
     records = peer.ordered_receipts(receipts, manifest["tasks"], owners, "预查")
-    issues = []
-    for rec, (name, packet) in zip(records, packets.items(), strict=True):
-        review.coverage(
-            root / f"{name}.md",
-            range(1, len(packet[0].decode().splitlines()) + 1),
-            rec["reads"],
-        )
-        seal, rows = notes(root, name, packet)
-        if rec["result"] != {"seal": seal}:
-            raise ValueError(f"预查包 {name} 交件指纹不符")
-        issues.extend(rows)
-    issues.sort(key=lambda r: (r["path"], r["line"]))
+    issues = read_issues(root, packets, records)
+    audit_drafts.assess(folder, plan, sources, doc, issues)
     data = encode(
         {
             "manifest": sha(encode(manifest)),
@@ -216,16 +211,60 @@ def collect(folder, plan, sources, doc, token, number, receipts):
     save(root / "accepted.json", data)
     review.guide(root / "report.md", report.decode())
     print(f"已验收 {len(records)} 包，{len(issues)} 项；完整审读报告，逐项仲裁。")
+    if count := sum("edit" in row for row in issues):
+        print(
+            f"可选草稿 {count} 项；审完整卷首版和报告后、手改前一次选择："
+            f"preview {folder} --since {token} --audit {sha(data)} --take 编号 …"
+        )
     verify(folder, doc, sha(data), show=True)
     print(f"若未改稿，确认后 apply {folder} --approve {token} --audit {sha(data)}")
+
+
+def read_issues(root, packets, records):
+    issues = []
+    for rec, (name, packet) in zip(records, packets.items(), strict=True):
+        review.coverage(
+            root / f"{name}.md",
+            range(1, len(packet[0].decode().splitlines()) + 1),
+            rec["reads"],
+        )
+        seal, rows = notes(root, name, packet)
+        if rec["result"] != {"seal": seal}:
+            raise ValueError(f"预查包 {name} 交件指纹不符")
+        issues.extend(rows)
+    issues.sort(key=lambda r: (r["path"], r["line"]))
+    return issues
+
+
+def select(folder, plan, sources, doc, initial, token, ids):
+    """按封存稿重新定位，不能把收件账本中自行填入的字段当作预查者的交件。"""
+    verify(folder, doc, token)
+    _, packets = materials(folder, plan, sources, doc, initial)
+    data = json.loads((folder / "audit/accepted.json").read_bytes())
+    issues = read_issues(folder / "audit", packets, data["records"])
+    audit_drafts.assess(folder, plan, sources, doc, issues)
+    if issues != data["issues"]:
+        raise ValueError("预查意见或草稿与交件不符")
+    return audit_drafts.select(folder, sources, doc, issues, ids)
 
 
 def render(initial, token, issues):
     lines = [f"# 首版 {initial} 预查 {token}；逐项终审，改过旧引不等于解决。"]
     for row in issues:
-        lines.append(
-            f"{row['id']} {reference(row['path'], row['line'])} {row['quote']} / {row['cite']}：{row['issue']}"
-        )
+        text = f"{row['id']} {reference(row['path'], row['line'])} {row['quote']}"
+        if "new" in row:
+            text += f"→{row['new']}"
+        text += f" / {row['cite']}：{row['issue']}"
+        if edit := row.get("edit"):
+            if "line" in edit:
+                text += f" 【可选 编辑 edits.tsv:{edit['line']} {edit['section']} {edit['old']}→{edit['new']}】"
+            else:
+                text += f" 【可选 新增 P@{edit['section']}】"
+            if row.get("conflicts"):
+                text += " 冲突：" + ",".join(row["conflicts"])
+        elif "blocked" in row:
+            text += f" 【仅意见：{row['blocked']}】"
+        lines.append(text)
     return ("\n".join(lines) + "\n").encode()
 
 

@@ -606,12 +606,23 @@ def preview(
     require_progress=False,
     receipt_dir=None,
     on_overlap=None,
+    take=None,
 ):
     inputs = input_id(folder)
     identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
     previous = reports.snapshot(folder, since, identity) if since is not None else None
     sources = sources or Sources()
-    findings, doc, models, tables, refs = decisions(folder, plan, sources, receipt_dir)
+    edited = None
+    if take is not None:
+        if previous is None or previous["inputs"] != inputs or receipt_dir is not None:
+            raise ValueError("选稿须使用未修改的归并首版")
+        digest, ids = take
+        edited, expected = audit.select(
+            folder, plan, sources, previous, since, digest, ids
+        )
+    findings, doc, models, tables, refs = decisions(
+        folder, plan, sources, receipt_dir, edited=edited
+    )
     total = sum(len(rows) for rows, _ in tables.values())
     prefilled = doc.get("prefilled", 0)
     print(f"预览输入：显式候选 {total - prefilled} 条，预填 {prefilled} 条。")
@@ -670,23 +681,54 @@ def preview(
                 if t["quote"] in after.get((t["path"], t["line"]), t["quote"])
             ]
     header = summary(result, details=False)
+    if take is not None:
+        actual = {(r["path"], r["line"]): r["after"] for r in result["rows"]}
+        if actual != expected:
+            raise ValueError("联合模拟与逐处选用的预查草稿不符，未写表")
+        header += f"\n预查 {digest} 选稿：{', '.join(ids)}"
     materials = reports.render(result, sources, header, since, previous, refs)
+    if take is not None:
+        audit.verify(folder, result, digest)
+        result["inputs"] = input_id(folder, edited=edited)
+    else:
+        result["inputs"] = inputs
     if inputs != input_id(folder) or source_id([code]) != plan["original"]:
         raise ValueError("预览期间材料或原文漂移")
-    result["inputs"] = inputs
     result["reports"] = {name: sha(data) for name, data in materials.items()}
     raw = encode(result)
     token = sha(raw)
     (folder / "previews").mkdir(exist_ok=True)
-    for name, data in materials.items():
-        save(folder / name, data)
-    if since is None:
-        (folder / "delta.md").unlink(missing_ok=True)
-    save(folder / "previews" / f"{token}.json", raw)
-    save(folder / "preview.json", raw)
+    outputs = {**materials, f"previews/{token}.json": raw, "preview.json": raw}
+    if edited is not None:
+        save_selection(folder, {"edits.tsv": edited, **outputs})
+    else:
+        for name, data in outputs.items():
+            save(folder / name, data)
+        if since is None:
+            (folder / "delta.md").unlink(missing_ok=True)
     if receipt_dir is not None:
         return
     guide_preview(folder, token, header, materials, since, result)
+
+
+def save_selection(folder, outputs):
+    """最后发布预览指纹；写件失败仍可针对同一首版重新选稿。"""
+    saved = {}
+    try:
+        for name, data in outputs.items():
+            path = folder / name
+            before = path.read_bytes() if path.exists() else None
+            save(path, data)
+            saved[name] = before
+    except BaseException:
+        for name, before in reversed(saved.items()):
+            path = folder / name
+            if path.is_file() and path.read_bytes() == outputs[name]:
+                if before is None:
+                    path.unlink()
+                else:
+                    save(path, before)
+        raise
 
 
 def guide_preview(folder, token, header, materials, since, doc):
@@ -706,7 +748,7 @@ def guide_preview(folder, token, header, materials, since, doc):
     print(f"确认后 apply {folder} --approve {token}{suffix}")
 
 
-def input_id(folder):
+def input_id(folder, *, edited=None):
     files = ["plan.json", "accepted.json", "findings.json", "decisions.json"]
     if (folder / "joined.json").exists():
         files.append("joined.json")
@@ -720,7 +762,15 @@ def input_id(folder):
             for p in (folder / "candidates").glob("*.tsv")
         )
     )
-    return sha(encode({k: sha((folder / k).read_bytes()) for k in files}))
+    digests = {
+        k: sha(
+            edited
+            if k == "edits.tsv" and edited is not None
+            else (folder / k).read_bytes()
+        )
+        for k in files
+    }
+    return sha(encode(digests))
 
 
 def totals(doc):

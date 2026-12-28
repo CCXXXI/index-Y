@@ -338,6 +338,14 @@ def stats(folder):
     applied = json.loads((folder / "applied.json").read_bytes())
     doc = snapshot(folder, applied["approval"])
     workers, unchanged = audit.verify(folder, doc, applied.get("audit"))
+    preflight = {}
+    if "audit_route" in doc:
+        issues = json.loads((folder / "audit/accepted.json").read_bytes())["issues"]
+        preflight = {
+            "audit_retained": len(unchanged),
+            "audit_proposed": sum("new" in t for t in issues),
+            "audit_selectable": sum("edit" in t for t in issues),
+        }
     raw = (folder / "plan.json").read_bytes()
     plan = json.loads(raw)
     receipts = (folder / "accepted.json").read_bytes()
@@ -410,7 +418,7 @@ def stats(folder):
             "packs/*/edits.tsv",
             "packs/*/decisions.json",
         ],
-        "edit_flags": ["--set", "--retry", "--repair"],
+        "edit_flags": ["--set", "--retry", "--repair", "--take"],
         "artifact": {
             "code": doc["code"],
             "characters": plan["chars"],
@@ -419,11 +427,7 @@ def stats(folder):
             **(
                 {
                     "editors": doc["editors"] + workers,
-                    **(
-                        {"audit_retained": len(unchanged)}
-                        if "audit_route" in doc
-                        else {}
-                    ),
+                    **preflight,
                     "tips": len(doc["tips"]),
                     "peer_proposed": sum("new" in tip for tip in doc["tips"]),
                     "peer_added": len(doc.get("peer_added", [])),
@@ -922,6 +926,14 @@ def main():
             )
         elif stage == "preview":
             cmd.add_argument("--since", help="与本轮已审预览指纹对比，另生成 delta.md")
+            cmd.add_argument("--audit", help="选稿时给出已审预查收件指纹")
+            cmd.add_argument(
+                "--take",
+                nargs="+",
+                action="extend",
+                metavar="编号",
+                help="仅在未改首版与 --since、--audit 同用；逐个列预查草稿编号，联合预览通过才写表",
+            )
         elif stage == "apply":
             cmd.add_argument("--audit", help="已审全的预查报告对应的收件指纹")
             cmd.add_argument(
@@ -968,6 +980,11 @@ def main():
             p.error("check --since 须同时指定 --preview")
     if args.stage == "stats":
         return print(json.dumps(stats(folder)))
+    if args.stage == "preview" and (
+        bool(args.take) != (args.audit is not None)
+        or (args.take and args.since is None)
+    ):
+        p.error("预查选稿须同时指定 --since 首版指纹 --audit 收件指纹 --take 编号 …")
     if args.stage in reading and args.all_volumes and args.find is None:
         p.error("--all-volumes 须与 --find 同用")
     if args.stage == "lookup" and not (has_query(args) or args.reports):
@@ -1030,7 +1047,13 @@ def main():
                         raise ValueError("预查未收齐，保留归并首版，只读审阅")
                     audit.verify(folder, doc, sha(ledger.read_bytes()))
             if args.stage == "preview":
-                return batch.preview(folder, plan, args.since, sources=sources)
+                selection = None
+                if args.take:
+                    approved(folder, args.since)
+                    selection = args.audit, args.take
+                return batch.preview(
+                    folder, plan, args.since, sources=sources, take=selection
+                )
             budget = read_stage(args, folder, plan, sources)
         if args.stage == "check" and args.preview:
             with stage_result(

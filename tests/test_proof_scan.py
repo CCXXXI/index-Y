@@ -438,8 +438,13 @@ def test_local_problems_collected_before_corpus_scan(env, monkeypatch):
     doc = base_doc()
     tables, refs = batch.sheet.read(folder, {"vol": VOL1}, doc, [f])
     (folder / "accepted.json").write_text("[]", encoding="utf8")
+
+    def decisions(*args, edited=None):
+        assert edited is None  # 普通预览只读现有候选，不注入预查草稿。
+        return [f], doc, [], tables, refs
+
     monkeypatch.setattr(batch, "input_id", lambda *args: "identity")
-    monkeypatch.setattr(batch, "decisions", lambda *args: ([f], doc, [], tables, refs))
+    monkeypatch.setattr(batch, "decisions", decisions)
     monkeypatch.setattr(batch, "Sources", make_sources)
     monkeypatch.setattr(
         ar, "scan_corpus", lambda *args: pytest.fail("本地已能查出的错误不应整批扫描")
