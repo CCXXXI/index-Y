@@ -99,15 +99,14 @@ def main(y_root: str | None = None) -> int:
         if not os.path.isdir(ytext):
             bad.append(f"{vol}/{yvol}: Y 缺少 OEBPS/Text 正文目录")
             continue
-        y_files = [name for name in os.listdir(ytext) if name.endswith(".xhtml")]
         units = {p.stem.upper() for p in adir.glob("*.xhtml") if p.is_file()}
-        for name in y_files:
-            if (
-                (code := jp_align.unit_code(name))
-                and code not in units
-                and code not in TEXTUAL_IMAGE_HEADERS
-            ):
-                bad.append(f"{vol}/{name}: Y 数字正文缺少 JP 单元 {code}")
+        y_by_unit: dict[str, list[str]] = {}
+        for name in os.listdir(ytext):
+            if not (code := jp_align.unit_code(name)):
+                continue
+            y_by_unit.setdefault(code.upper(), []).append(name)
+            if code.upper() not in units and code.upper() not in TEXTUAL_IMAGE_HEADERS:
+                bad.append(f"{vol}/{name}: Y 正文缺少 JP 单元 {code}")
         vol_checked = 0
         vol_failed = False
         for f in sorted(os.listdir(adir)):
@@ -117,22 +116,15 @@ def main(y_root: str | None = None) -> int:
             if unit.upper() in TEXTUAL_IMAGE_HEADERS:
                 exempted += 1
                 continue
-            # 内容序后只可接 end 或下划线后缀；既避免 1 前缀误配 10，
-            # 也允许无对应 Y 文件的非数字单元（如 fm01）诚实跳过。
-            exact = f"{unit}.xhtml".upper()
-            prefixed = f"{unit}_".upper()
-            candidates = [
-                name
-                for name in y_files
-                if name.upper() == exact or name.upper().startswith(prefixed)
-            ]
+            # 两个方向都按直读器解析的单元配对，不能把 SP 篇名后的下划线当描述后缀。
+            candidates = y_by_unit.get(unit.upper(), [])
             if not candidates:
                 if jp_align.unit_code(f) is None:
-                    continue  # 非数字包装单元（如 fm01）无对应 Y 文件时合法缺席
+                    continue  # 包装单元（如 fm01）无对应 Y 文件时合法缺席
                 if unit.upper() in UNPAIRED_NUMERIC_UNITS:
                     exempted += 1
                     continue
-                bad.append(f"{vol}/{unit}: 数字正文单元在 Y 中缺失")
+                bad.append(f"{vol}/{unit}: 正文单元在 Y 中缺失")
                 vol_failed = True
                 continue
             if len(candidates) != 1:

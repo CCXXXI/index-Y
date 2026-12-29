@@ -134,6 +134,48 @@ def test_gate_requires_complete_alignment(tmp_path, monkeypatch, failure):
     assert check.main() == 1
 
 
+def test_sp_direct_lookup_and_gate_use_exact_named_chapters(tmp_path, monkeypatch):
+    root, check = load_jp_check(tmp_path, monkeypatch)
+    jp = check.jp_align
+    monkeypatch.setattr(jp, "ROOT", root)
+    tools = root / "index-X/tools"
+    tools.mkdir(parents=True)
+    (tools / "bw_sp.py").touch()
+    sp = types.ModuleType("bw_sp")
+    names = frozenset({"S1_25-Mark_Space.xhtml", "S1_25-Afterwords.xhtml"})
+    sp.__dict__["SP_CHAPTER_FILES"] = names
+    monkeypatch.setitem(sys.modules, "bw_sp", sp)
+    page = tmp_path / "index-jp/【S1_25】SP/item/xhtml/p-002.xhtml"
+    page.parent.mkdir(parents=True)
+    page.write_text("原文", encoding="utf-8")
+    cache = tmp_path / "index-jp/.cache/bw_aligned/S1_25"
+    cache.mkdir()
+    (cache.parent / "manifest.json").write_text(
+        json.dumps({"S1_25": {"status": "pass", "units": len(names)}}), encoding="utf-8"
+    )
+    folder = root / "EPUB/【S1_25】SP/OEBPS/Text"
+    folder.mkdir(parents=True)
+    for name in names:
+        (cache / name).write_text(f"<p>{name}</p>\n", encoding="utf-8")
+        (folder / name).write_text("译文\n", encoding="utf-8")
+        unit = jp.unit_code(f"OEBPS/Text/{name}")
+        assert unit == Path(name).stem
+        assert jp.jp_at(cache, unit, 1, 1)["jp"] == name
+    for other in ("S1_25-Cover", "S1_25-Mark_Space_extra", "S2_11-Afterwords"):
+        assert jp.unit_code(other + ".xhtml") is None
+    assert check.main() == 0
+    story = folder / "S1_25-Mark_Space.xhtml"
+    story.write_text("多了\n一行\n", encoding="utf-8")
+    assert check.main() == 1
+    story.write_text("译文\n", encoding="utf-8")
+    wrong = story.rename(folder / "S1_25-Mark_Space_extra.xhtml")
+    assert check.main() == 1
+    wrong.rename(story)
+    (cache / story.name).rename(cache / "S1_25-Other.xhtml")
+    assert not jp.aligned_vols(tmp_path / "index-jp")
+    assert check.main() == 1
+
+
 def test_assert_x_clean_rejects_untracked_epub_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
