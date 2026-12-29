@@ -173,7 +173,28 @@ def pair_lines(part: Part, aligned_dir: Path, overlap: int) -> list[str]:
     return out
 
 
-def pair_text(i, c, code, aligned_dir, overlap):
+def wrap_pairs(lines, limit):
+    """仅折长正文，保留主行与 ctx 的读件边界；不折定位用的横幅。"""
+    if max(map(len, lines)) <= limit:
+        return lines
+    note = "# 续行去掉开头的「+ 」或「ctx + 」后无缝接回上行，沿用其 L 行号、语种和主区间归属。"
+    if len(note) > limit or any(
+        len(row) > limit and row.startswith(("#", "== ")) for row in lines
+    ):
+        raise ValueError(f"初读行长上限 {limit} 不足以容纳说明或横幅")
+    result = [lines[0], note]
+    for row in lines[1:]:
+        result.append(row[:limit])
+        if len(row) > limit:
+            prefix = "ctx + " if row.startswith("ctx ") else "+ "
+            width = limit - len(prefix)
+            result.extend(
+                prefix + row[j : j + width] for j in range(limit, len(row), width)
+            )
+    return result
+
+
+def pair_text(i, c, code, aligned_dir, overlap, line_chars=None):
     lines = [
         f"# chunk-{i:02d} 中日逐行对照材料（派生自 Y 产物与 ../index-jp/.cache/bw_aligned/{code}）",
         "# 行号=Y 源文件物理行号，两侧一一对应；CN=Y 剥标签文本（ruby 写作 基文〔注音〕，如 空间移动〔Teleport〕）；JP=日文原文同行剥标签文本",
@@ -183,6 +204,8 @@ def pair_text(i, c, code, aligned_dir, overlap):
     for part in c.parts:
         lines.append("")
         lines.extend(pair_lines(part, aligned_dir, overlap))
+    if line_chars is not None:
+        lines = wrap_pairs(lines, line_chars)
     return os.linesep.join([*lines, ""])
 
 
@@ -198,9 +221,14 @@ def main() -> int:
         help="每块目标中文字符数（默认：对照卷 12000，未对齐卷 15000）",
     )
     ap.add_argument("--overlap", type=int, default=10, help="上下文重叠行数")
+    ap.add_argument(
+        "--line-chars", type=int, help="初读工具的单行字符上限，超长对照正文无损折行"
+    )
     args = ap.parse_args()
 
-    doc = make_plan(args.vol, args.target_chars, args.overlap)
+    doc = make_plan(
+        args.vol, args.target_chars, args.overlap, line_chars=args.line_chars
+    )
     show(doc)
     return 0
 
@@ -214,10 +242,13 @@ def make_plan(
     verify=False,
     aligned=None,
     batch_kib=None,
+    line_chars=None,
 ):
     """命令行与整轮入口共用一份切块、任务和模板。复验只比对，不重写材料。"""
     if (target_chars is not None and target_chars <= 0) or overlap < 0:
         raise ValueError("目标字符数须为正数，重叠行数不能为负")
+    if line_chars is not None and (type(line_chars) is not int or line_chars <= 0):
+        raise ValueError("初读行长上限须为正整数")
     if batch_kib is not None and (
         not isinstance(batch_kib, dict)
         or batch_kib.keys() != DEFAULT_BATCH_KIB.keys()
@@ -258,7 +289,7 @@ def make_plan(
         scopes.append(parts)
         if aligned_dir and folder is not None:
             path = folder / f"chunk-{i:02d}.txt"
-            raw = pair_text(i, c, code, aligned_dir, overlap).encode()
+            raw = pair_text(i, c, code, aligned_dir, overlap, line_chars).encode()
             if verify:
                 if not path.is_file() or path.read_bytes() != raw:
                     raise ValueError(f"对照材料缺失或漂移：{path}")
@@ -285,6 +316,10 @@ def make_plan(
         if not aligned_dir:
             materials[path.name] = hashlib.sha256(raw).hexdigest()
         for line, text in enumerate(raw.decode().splitlines(), 1):
+            if not aligned_dir and line_chars is not None and len(text) > line_chars:
+                raise ValueError(
+                    f"初读行长超限，不能折写源文件：{path.name}:{line}（{len(text)} 字符）"
+                )
             if strip_cn(text) and (path.name, line) not in covered:
                 raise ValueError(f"遗漏正文：{path.name}:{line}")
 
@@ -308,6 +343,7 @@ def make_plan(
         "overlap": overlap,
         "paired": bool(aligned_dir),
         "chars": sum(c.chars for c in chunks),
+        **({"line_chars": line_chars} if line_chars is not None else {}),
         **({"batch_kib": batch_kib} if batch_kib is not None else {}),
         "scopes": scopes,
         "materials": materials,
@@ -323,6 +359,8 @@ def show(doc):
     print(
         f"{doc['vol']}: {n} 个正文文件 -> {len(tasks)} 块（目标 {doc['target']} 字符/块，共 {doc['chars']} 字符）"
     )
+    if "line_chars" in doc:
+        print(f"初读行长已核验：每行至多 {doc['line_chars']} 字符（含上下文）。")
     print(
         "以下每行是一个完整 task JSON，原样复制、按波组成 delegate_task 的 tasks 数组即可"
         "（仓库只读，定位清单仅写 scratch；任务内 output_schema 仅为传输约束）："

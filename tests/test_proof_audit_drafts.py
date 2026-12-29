@@ -140,6 +140,11 @@ def test_select_frozen_drafts_and_recheck_joint_render(copy_repo, tmp_path):
     args = ("preview", folder, "--since", initial, "--audit", token, "--take")
     for ids, error in [
         (["V01:2", "V01:2"], "重复"),
+        (["V01:2,3", "V01:2"], "重复"),
+        (["V01:2,4"], "冲突"),
+        (["V01:2,5"], "V01:5"),
+        (["V01:2,"], "编号"),
+        (["V01:2-3"], "编号"),
         (["V01:2", "V01:4"], "冲突"),
         (["V01:2", "V01:5"], "V01:5"),
         (["V01:6"], "V01:6"),
@@ -160,7 +165,8 @@ def test_select_frozen_drafts_and_recheck_joint_render(copy_repo, tmp_path):
     rt.run(root, *args, "V01:2", error="变化")
     assert "手改" in rt.text(folder, "edits.tsv")
     rt.write(folder / "edits.tsv", original)
-    result = rt.run(root, *args, "V01:8", "V01:3", "V01:2")
+    result = rt.run(root, *args, "V01:8,3", "V01:2")
+    assert "选稿：V01:8, V01:3, V01:2" in result
     assert "delta.md" in result and f"--audit {token}" in result
     revised = rt.text(folder, "edits.tsv")
     assert "P@03:2\t=|走\t前进吧\t行け\t改命令" in revised

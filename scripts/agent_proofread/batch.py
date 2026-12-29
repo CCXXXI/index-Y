@@ -746,7 +746,9 @@ def guide_preview(folder, token, header, materials, since, doc):
     print(header)
     report = "preview.md" if since is None else "delta.md"
     guide(folder / report, materials[report].decode())
-    print(f"定点回查：lookup {folder} --scan sheet,{Path(report).stem} 正则 --around 0")
+    print(
+        f"定点回查：lookup {folder} --rows 编辑表行号 … --scan sheet,{Path(report).stem} 正则 --around 0"
+    )
     print(f"修改后 preview {folder} --since {token}")
     suffix = ""
     if "audit_route" in doc:
@@ -806,10 +808,12 @@ def scan_materials(folder, plan, keys, edited, output):
     return files
 
 
-def scan(folder, plan, scans, tallies, around, *, edited=None):
+def scan(folder, plan, scans, tallies, around, *, rows=(), edited=None):
     if around < 0:
         raise ValueError("上下文行数不能为负")
     requests = defaultdict(list)
+    if rows:
+        requests["sheet"] = []
     for show, queries in ((True, scans), (False, tallies)):
         for targets, expr in queries:
             pattern = search_pattern(expr)
@@ -823,6 +827,12 @@ def scan(folder, plan, scans, tallies, around, *, edited=None):
         name = SCAN_FILES[key]
         lines = files[key].decode().splitlines()
         matches = set()
+        if key == "sheet" and rows:
+            for n in rows:
+                if not 1 <= n <= len(lines):
+                    raise ValueError(f"edits.tsv 行号无效：{n}（共 {len(lines)} 行）")
+                matches.add(n - 1)
+            print(f"# {name} 指定 {len(matches)} 行", file=output)
         for show, pattern in searches:
             hits = {i for i, line in enumerate(lines) if pattern.search(line)}
             label = "匹配" if show else "计数"

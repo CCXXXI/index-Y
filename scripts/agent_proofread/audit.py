@@ -222,7 +222,7 @@ def collect(folder, plan, sources, doc, token, number, receipts):
     if count := sum("edit" in row for row in issues):
         print(
             f"可选草稿 {count} 项；审完整卷首版和报告后、手改前一次选择："
-            f"preview {folder} --since {token} --audit {sha(data)} --take 编号 …"
+            f"preview {folder} --since {token} --audit {sha(data)} --take 编号 …（同包可用逗号逐个列行号）"
         )
     verify(folder, doc, sha(data), show=True)
     print(f"若未改稿，确认后 apply {folder} --approve {token} --audit {sha(data)}")

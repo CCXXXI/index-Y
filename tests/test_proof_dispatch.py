@@ -174,6 +174,56 @@ def test_new_paired_plan_compact_and_goal_contract(modules, monkeypatch, tmp_pat
     )
 
 
+def test_initial_reader_limit_keeps_source_lines_and_requires_continuations(
+    modules, monkeypatch, tmp_path
+):
+    planner, review = modules
+    _, (page,) = build_inputs(modules, monkeypatch, tmp_path, paired=True, n_files=1)
+    page.write_text(
+        "<p>短</p>\n<h1>" + "汉" * 300 + "</h1>\n<p>末</p>\n", encoding="utf8"
+    )
+    jp = ["短", "あ い　" * 100, "終"]
+    monkeypatch.setattr(planner.jp_align, "paired_lines", lambda *_: jp)
+    folder = tmp_path / "round"
+    folder.mkdir()
+    original = planner.make_plan(CODE, 100, 1, folder)
+    assert "line_chars" not in original
+    paths = sorted(folder.glob("chunk-*.txt"))
+    before = [path.read_text(encoding="utf8").splitlines() for path in paths]
+    plan = planner.make_plan(CODE, 100, 1, folder, line_chars=120)
+    assert plan["line_chars"] == 120
+    assert plan["scopes"] == original["scopes"] and len(paths) == 3
+    assert planner.make_plan(CODE, 100, 1, folder, line_chars=120, verify=True) == plan
+    with pytest.raises(ValueError, match="漂移"):
+        planner.make_plan(CODE, 100, 1, folder, verify=True)
+    for i, path in enumerate(paths):
+        rows = path.read_text(encoding="utf8").splitlines()
+        assert max(map(len, rows)) <= 120
+        prefix = "+ " if i == 1 else "ctx + "
+        joined = []
+        for row in rows:
+            if row.startswith(prefix):
+                joined[-1] += row[len(prefix) :]
+            elif not row.startswith("#"):
+                joined.append(row)
+        assert joined == [row for row in before[i] if not row.startswith("#")]
+        receipt = receipt_for(folder, plan, i)
+        assert review.validate(folder, plan, receipt) == i + 1
+        # 只缺一行折出的内容：主区间不放过，ctx 不转为必读正文。
+        skip = next(j for j, row in enumerate(rows) if row.startswith(prefix))
+        receipt["reads"][path.resolve().as_posix()] = [
+            [1, skip, sha("\n".join(rows[:skip]))],
+            [skip + 2, len(rows), sha("\n".join(rows[skip + 1 :]))],
+        ]
+        if i == 1:
+            with pytest.raises(ValueError, match="阅读覆盖缺口"):
+                review.validate(folder, plan, receipt)
+        else:
+            assert review.validate(folder, plan, receipt) == i + 1
+    with pytest.raises(ValueError, match="行长"):
+        planner.make_plan(CODE, 100, 1, folder, line_chars=5)
+
+
 def test_new_unpaired_goal_has_abs_paths_and_line_ranges(
     modules, monkeypatch, tmp_path
 ):
@@ -244,6 +294,8 @@ def test_validate_new_unpaired_plan_coverage_and_scope(modules, monkeypatch, tmp
     gap["reads"][first] = [[lo, lo, sha(line)]] if lo < hi else []
     with pytest.raises(ValueError, match="阅读覆盖"):
         review.validate(folder, plan, gap)
+    with pytest.raises(ValueError, match="行长.*xhtml"):
+        plan_chunks.make_plan(CODE, 40, 1, folder, line_chars=8)
 
 
 def test_exporter_matching_contract_for_wave_subsets(modules, monkeypatch, tmp_path):

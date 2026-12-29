@@ -256,9 +256,15 @@ def test_replay_round(repo):
     assert spec["wait"]["between"] == ["collect", "apply"]
     assert "delta" in spec["wait"]["groups"]["validation"]
     assert spec["wait"]["query_files"] == ["query-*.md", "recall-*.txt"]
-    assert {"--find", "--scope", "--index", "--reports", "--scan", "--tally"} <= set(
-        spec["wait"]["query_flags"]
-    )
+    assert {
+        "--find",
+        "--scope",
+        "--index",
+        "--reports",
+        "--rows",
+        "--scan",
+        "--tally",
+    } <= set(spec["wait"]["query_flags"])
     assert spec["artifact"]["worker_findings"] == [3, 0]  # 归并前按回执顺序
     assert spec["artifact"]["lines"]["附带"] == {"纯问叹": 0, "其他": 1}
     assert spec["artifact"]["hits"] == 4 and spec["artifact"]["reported"] == 2
@@ -791,8 +797,6 @@ def test_retry_failed_changes_and_preview_together(repo):
         "2",
         "new",
         "新字",
-        "--set",
-        "2",
         "reason",
         "",
         "--set",
@@ -1060,6 +1064,13 @@ def test_scan_sheet_and_preview_by_physical_line_before_publication(repo):
     write(folder / "edits.tsv", rows)
     run(repo, "preview", folder)
     token = sha(text(folder, "preview.json"))
+    out = run(
+        repo, "lookup", folder, "--rows", "3", "2", "--rows", "3", "--around", "0"
+    )
+    assert sha(rows) in out and out.count("* edits.tsv:") == 2
+    assert "* edits.tsv:3 " + rows.splitlines()[2] in out and "edits.tsv:1 " not in out
+    run(repo, "lookup", folder, "--rows", "0", error="行号")
+    run(repo, "lookup", folder, "--claim", "1", "--rows", "2", error="不可")
     args = [
         "check",
         folder,
@@ -1072,6 +1083,7 @@ def test_scan_sheet_and_preview_by_physical_line_before_publication(repo):
         "--done",
         "1",
     ]
+    run(repo, *args, "--rows", "2", "4", error="行号")
     for name, pattern, error in [
         ("sheet,../edits.tsv", "正", "回查来源"),
         ("preview", "[", "正则"),
@@ -1087,6 +1099,8 @@ def test_scan_sheet_and_preview_by_physical_line_before_publication(repo):
     out = run(
         repo,
         *args,
+        "--rows",
+        "2",
         "--scan",
         "sheet,preview",
         "新字|正字",
@@ -1221,13 +1235,32 @@ def test_checked_field_edits_are_bound_to_the_reviewed_sheet(repo):
     args = ["check", folder, "--sheet", key, "--set", "2", "new", "新字", "--done", "1"]
     run(repo, "check", folder, "--sheet", key, error="须同时指定")
     run(repo, "check", folder, "--set", "2", "new", "字", error="须同时指定")
+    run(repo, "check", folder, "--sheet", key, "--set", "2", error="字段")
+    run(
+        repo,
+        "check",
+        folder,
+        "--sheet",
+        key,
+        "--set",
+        "2",
+        "new",
+        "新字",
+        "cite",
+        error="字段",
+    )
+    run(repo, *args, "--set", "2", "reason", "改。", "new", "又改", error="重复字段")
     assert key in run(repo, *args, "--set", "3", "cite", "错引", error="依据")
     run(repo, *args, "--lookup", "未登记", error="未登记词")
     run(repo, *args, "--done", "99", error="批次")
     assert text(folder, "edits.tsv") == rows and not (folder / "progress.json").exists()
     assert sha(text(folder, "preview.json")) == approval
-    log = run(repo, *args, "--set", "3", "reason", "另卷补正。")
-    new = rows.replace("正字", "新字").replace("补正。", "另卷补正。")
+    log = run(repo, *args, "--set", "3", "reason", "另卷补正。", "new", "别卷")
+    new = (
+        rows.replace("正字", "新字")
+        .replace("补正。", "另卷补正。")
+        .replace("他卷", "别卷")
+    )
     assert path.read_bytes() == new.encode()
     assert f"--sheet {sha(new)}" in log and "未审批次 0" in log
     run(repo, *args, error="编辑表指纹")

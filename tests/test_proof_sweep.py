@@ -71,12 +71,24 @@ def test_prepare_freezes_independent_batch_sizes(copy_repo, tmp_path):
         ("--review-kib", "0"),
         ("--sweep-kib", "-1"),
         ("--audit-kib", "0"),
+        ("--line-chars", "0"),
     ):
         rt.run(root, "prepare", rt.CODE, option, value, error="正整数")
     assert not list(rounds.glob("*/plan.json"))
-    rt.run(root, "prepare", rt.CODE, "--target-chars", "14", "--sweep-kib", "24")
+    rt.run(
+        root,
+        "prepare",
+        rt.CODE,
+        "--target-chars",
+        "14",
+        "--sweep-kib",
+        "24",
+        "--line-chars",
+        "2000",
+    )
     [folder] = rounds.iterdir()
     plan = json.loads(rt.text(folder, "plan.json"))
+    assert plan["line_chars"] == 2000
     assert plan["batch_kib"] == {"review": 16, "sweep": 24, "audit": 64}
     rt.dump(folder / "readers.json", rt.receipts(folder))
     rt.run(root, "collect", folder, folder / "readers.json", "--sweep")

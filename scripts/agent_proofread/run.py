@@ -10,6 +10,7 @@ import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import date as day
+from itertools import batched
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -70,6 +71,8 @@ def prepare(args):
     budgets = {k: getattr(args, f"{k}_kib") for k in plan_chunks.DEFAULT_BATCH_KIB}
     if any(v <= 0 for v in budgets.values()):
         raise ValueError("分包目标须为正整数 KiB")
+    if args.line_chars is not None and args.line_chars <= 0:
+        raise ValueError("初读行长上限须为正整数")
     base = head()
     vol = jp_align.resolve_vol(args.volume, review.Y)
     code = jp_align.vol_code(vol)
@@ -84,7 +87,12 @@ def prepare(args):
     ROUNDS.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(dir=ROUNDS, prefix=code + "-"))
     plan = plan_chunks.make_plan(
-        vol, args.target_chars, args.overlap, folder, batch_kib=budgets
+        vol,
+        args.target_chars,
+        args.overlap,
+        folder,
+        batch_kib=budgets,
+        line_chars=args.line_chars,
     )
     if head() != base or original != source_id([code]):
         raise ValueError("准备期间基线变化")
@@ -113,6 +121,7 @@ def frozen(folder, sources=None):
         verify=True,
         aligned=sources.aligned,
         batch_kib=plan.get("batch_kib"),
+        line_chars=plan.get("line_chars"),
     )
     if plan != dict(rebuilt, base=plan["base"], original=plan["original"]):
         raise ValueError("计划、模板或阅读材料漂移")
@@ -397,6 +406,7 @@ def stats(folder):
                 "--contrast",
                 "--scope",
                 "--reports",
+                "--rows",
                 "--scan",
                 "--tally",
                 "--index",
@@ -583,6 +593,26 @@ def finish(folder, models, do_commit, *, full=False):
     clean()
 
 
+def field_changes(groups):
+    """将同行修改还原为独立单格，重复和撤销冲突仍按单格核验。"""
+    changes = []
+    for number, *fields in groups:
+        if not fields or len(fields) % 2:
+            raise ValueError(f"--set {number} 后须成对指定字段和值")
+        changes.extend((number, key, value) for key, value in batched(fields, 2))
+    return changes
+
+
+def draft_ids(groups):
+    ids = []
+    for group in groups:
+        packet, _, numbers = group.partition(":")
+        if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", numbers):
+            raise ValueError(f"须逐个列出同包预查草稿编号：{group}")
+        ids.extend(f"{packet}:{n}" for n in numbers.split(","))
+    return ids
+
+
 def retry_changes(folder, token, inputs, changes, drops):
     if not re.fullmatch(r"[0-9a-f]{64}", token):
         raise ValueError("草稿须为完整指纹")
@@ -663,6 +693,10 @@ def has_query(args):
     )
 
 
+def has_scan(args):
+    return bool(args.scan or args.tally or args.rows)
+
+
 def read_stage(args, folder, plan, sources):
     if args.stage == "lookup" and args.claim is not None:
         if not args.full or not args.scope:
@@ -680,9 +714,15 @@ def read_stage(args, folder, plan, sources):
         used = 0
         if args.reports:
             used = review.recall(folder, args.reports, args.around)
-        if args.scan or args.tally:
+        if has_scan(args):
             text = batch.scan(
-                folder, plan, args.scan, args.tally, args.around, edited=edited
+                folder,
+                plan,
+                args.scan,
+                args.tally,
+                args.around,
+                rows=args.rows,
+                edited=edited,
             )
             used += review.deliver_recall(folder, text, review.INLINE_BYTES - used)
         if has_query(args):
@@ -754,6 +794,9 @@ def main():
     prep.add_argument("volume")
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
+    prep.add_argument(
+        "--line-chars", type=int, help="初读工具的单行字符上限，超长对照正文无损折行"
+    )
     for key, label in (
         ("review", "常规审读"),
         ("sweep", "包外补漏"),
@@ -825,6 +868,7 @@ def main():
                 full=False,
                 scan=[],
                 tally=[],
+                rows=[],
             )
             cmd.add_argument(
                 "--around",
@@ -851,6 +895,14 @@ def main():
                 help="正则 [query-*.md 文件名 …]，回查本轮既有报告，合并 --around 行邻文",
             )
             if stage != "collect":
+                cmd.add_argument(
+                    "--rows",
+                    type=int,
+                    action="extend",
+                    nargs="+",
+                    metavar="行号",
+                    help="按物理行号回查当前 edits.tsv，与 --scan sheet 合并邻行",
+                )
                 for flag, label in (
                     ("--scan", "回查原行"),
                     ("--tally", "只计匹配行数"),
@@ -942,9 +994,9 @@ def main():
                 "--set",
                 dest="changes",
                 action="append",
-                nargs=3,
-                metavar=("行号", "字段", "值"),
-                help="改五列候选的 old/new/cite/reason；可重复，整批局检通过才写入",
+                nargs="+",
+                metavar=("行号", "字段或值"),
+                help="行号后跟一对或多对字段和值（old/new/cite/reason），另一行另用 --set；整批局检通过才写入",
             )
             cmd.add_argument(
                 "--done",
@@ -975,7 +1027,7 @@ def main():
                 nargs="+",
                 action="extend",
                 metavar="编号",
-                help="仅在未改首版与 --since、--audit 同用；逐个列预查草稿编号，联合预览通过才写表",
+                help="仅在未改首版与 --since、--audit 同用；逐个列编号如 V01:2,5 V03:7，联合预览通过才写表",
             )
         elif stage == "apply":
             cmd.add_argument("--audit", help="已审全的预查报告对应的收件指纹")
@@ -1013,6 +1065,7 @@ def main():
     if folder.parent != ROUNDS:
         raise ValueError("不属于本仓库的校对轮次目录")
     if args.stage == "check":
+        args.changes = field_changes(args.changes or [])
         if isinstance(args.index, str):
             args.index = review.search_pattern(args.index)
         if args.drop and args.retry is None:
@@ -1031,11 +1084,11 @@ def main():
     if args.stage in reading and args.all_volumes and args.find is None:
         p.error("--all-volumes 须与 --find 同用")
     if args.stage == "lookup":
-        if not (has_query(args) or args.reports or args.scan or args.tally):
+        if not (has_query(args) or args.reports or has_scan(args)):
             p.error(
-                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--scan 或 --tally"
+                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--rows、--scan 或 --tally"
             )
-        if args.claim is not None and (args.scan or args.tally):
+        if args.claim is not None and has_scan(args):
             p.error("--claim 不可与终审回查同用")
     name = args.stage
     if name == "finish" and args.commit:
@@ -1050,7 +1103,7 @@ def main():
                 (folder / "packs").exists()
                 and not (folder / "joined.json").exists()
                 and args.stage not in ("pack", "seal", "join")
-                and (args.stage not in ("context", "lookup") or args.scan or args.tally)
+                and (args.stage not in ("context", "lookup") or has_scan(args))
             ):
                 raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
             if args.stage == "apply":
@@ -1097,7 +1150,7 @@ def main():
                 selection = None
                 if args.take:
                     approved(folder, args.since)
-                    selection = args.audit, args.take
+                    selection = args.audit, draft_ids(args.take)
                 return batch.preview(
                     folder, plan, args.since, sources=sources, take=selection
                 )
