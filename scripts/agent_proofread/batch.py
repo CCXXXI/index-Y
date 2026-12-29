@@ -1,5 +1,6 @@
 """按一次审定的全部候选预演；只输出可复核、可逐处归属的独立修订。"""
 
+import io
 import json
 import re
 import shutil
@@ -23,11 +24,21 @@ from agent_proofread.review import (
     guide,
     merge,
     save,
+    search_pattern,
     sha,
+    show_matches,
     source_id,
 )
 from sync import x2y
 from sync.epub_text import text_files
+
+SCAN_FILES = {
+    "sheet": "edits.tsv",
+    "preview": "preview.md",
+    "delta": "delta.md",
+    "audit": "audit/report.md",
+    "first": "audit/first.md",
+}
 
 
 def decisions(
@@ -735,6 +746,7 @@ def guide_preview(folder, token, header, materials, since, doc):
     print(header)
     report = "preview.md" if since is None else "delta.md"
     guide(folder / report, materials[report].decode())
+    print(f"定点回查：lookup {folder} --scan sheet,{Path(report).stem} 正则 --around 0")
     print(f"修改后 preview {folder} --since {token}")
     suffix = ""
     if "audit_route" in doc:
@@ -746,6 +758,79 @@ def guide_preview(folder, token, header, materials, since, doc):
         audit.verify(folder, doc, digest, show=True)
         suffix = f" --audit {digest}"
     print(f"确认后 apply {folder} --approve {token}{suffix}")
+
+
+def scan_materials(folder, plan, keys, edited, output):
+    """回查已生成的报告，不将其当成当前编辑表的模拟或批准凭据。"""
+    paths = {key: folder / SCAN_FILES[key] for key in keys}
+    if any(path.resolve() != path for path in paths.values()):
+        raise ValueError("回查来源越界")
+    files = {}
+    if "sheet" in paths:
+        if edited is None:
+            edited = paths["sheet"].read_bytes()
+            print(f"# 编辑表 --sheet {sha(edited)}", file=output)
+        else:
+            print(f"# 本次局检拟写表 {sha(edited)}，写入以局检回执为准", file=output)
+        files["sheet"] = edited
+    if keys == {"sheet"}:
+        return files
+
+    token = sha((folder / "preview.json").read_bytes())
+    identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
+    doc = reports.archived(folder, token, identity)
+    peer.verify_receipts(folder, doc)
+    print(f"# 已生成预览 {token}", file=output)
+    if doc["inputs"] != input_id(folder, edited=edited):
+        print("# 输入已变，预览为旧版，勿套用旧表行号。", file=output)
+    for key in keys & {"preview", "delta"}:
+        path = paths[key]
+        if not path.is_file() or sha(raw := path.read_bytes()) != doc["reports"].get(
+            path.name
+        ):
+            raise ValueError(f"{path.name} 未生成或漂移")
+        files[key] = raw
+    if keys & {"audit", "first"}:
+        ledger = folder / "audit/accepted.json"
+        if not ledger.is_file():
+            raise ValueError("预查未收齐，不能回查预查意见或首版存档")
+        digest = sha(ledger.read_bytes())
+        initial, first, report, _, _ = audit.sealed(folder, doc, digest)
+        print(f"# 预查 {digest}，表行号对应归并首版 {initial}", file=output)
+        files["audit"] = report
+        if "first" in paths:
+            raw = paths["first"].read_bytes()
+            if sha(raw) != first["reports"]["preview.md"]:
+                raise ValueError("预查首版报告漂移")
+            files["first"] = raw
+    return files
+
+
+def scan(folder, plan, scans, tallies, around, *, edited=None):
+    if around < 0:
+        raise ValueError("上下文行数不能为负")
+    requests = defaultdict(list)
+    for show, queries in ((True, scans), (False, tallies)):
+        for targets, expr in queries:
+            pattern = search_pattern(expr)
+            for key in dict.fromkeys(targets.split(",")):
+                if key not in SCAN_FILES:
+                    raise ValueError(f"无效回查来源：{key}")
+                requests[key].append((show, pattern))
+    output = io.StringIO()
+    files = scan_materials(folder, plan, requests.keys(), edited, output)
+    for key, searches in requests.items():
+        name = SCAN_FILES[key]
+        lines = files[key].decode().splitlines()
+        matches = set()
+        for show, pattern in searches:
+            hits = {i for i, line in enumerate(lines) if pattern.search(line)}
+            label = "匹配" if show else "计数"
+            print(f"# {name} {label} {len(hits)} 行：{pattern.pattern}", file=output)
+            if show:
+                matches.update(hits)
+        show_matches(output, name, lines, matches, around)
+    return output.getvalue()
 
 
 def input_id(folder, *, edited=None):

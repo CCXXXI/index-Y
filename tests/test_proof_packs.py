@@ -74,6 +74,7 @@ def submit(root, folder, number, rows, *, error=None):
 
 def test_packs_merge_sources_and_require_empty_packet(packets):
     root, folder, packs = packets
+    rt.run(root, "lookup", folder, "--scan", "sheet", ".", error="尚未归并")
     with ThreadPoolExecutor(max_workers=2) as workers:
         second = workers.submit(submit, root, folder, 2, TWO)
         first = workers.submit(

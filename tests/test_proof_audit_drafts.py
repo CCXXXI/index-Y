@@ -48,6 +48,61 @@ def deliver(root, folder, audit):
     return rt.run(root, "audit", folder, path)
 
 
+def test_scan_sealed_advice_with_first_and_revised_previews(copy_repo, tmp_path):
+    root, folder, audit = handoff(copy_repo, tmp_path)
+    initial = rt.sha(rt.text(folder, "preview.json"))
+    before = rt.text(folder, "preview.md")
+    assert initial in rt.run(root, "lookup", folder, "--scan", "preview", "出发吧")
+    rt.run(root, "lookup", folder, "--scan", "audit", ".", error="预查未收齐")
+    rt.write(
+        audit / "01.tsv",
+        rt.text(audit, "01.tsv") + "S1_01-03:2\t出发\t行け\t改命令\t前进\n",
+    )
+    deliver(root, folder, audit)
+    token = rt.sha(rt.text(audit, "accepted.json"))
+    rt.run(
+        root, "preview", folder, "--since", initial, "--audit", token, "--take", "V01:2"
+    )
+    final = rt.sha(rt.text(folder, "preview.json"))
+    call = (
+        "lookup",
+        folder,
+        "--scan",
+        "first,preview,sheet,delta",
+        "出发吧|前进吧",
+        "--scan",
+        "audit",
+        "^V01:2 ",
+        "--around",
+        "0",
+    )
+    out = rt.run(root, *call)
+    assert all(s in out for s in (initial, token, final, "* audit/report.md:2 V01:2 "))
+    assert rt.text(audit, "first.md") == before and "前进吧" not in before
+    for name in ["audit/first.md", "preview.md", "edits.tsv", "delta.md"]:
+        lines = rt.text(folder, name).splitlines()
+        matches = [
+            f"* {name}:{i} {s}"
+            for i, s in enumerate(lines, 1)
+            if "出发吧" in s or "前进吧" in s
+        ]
+        assert (
+            matches
+            and [s for s in out.splitlines() if s.startswith(f"* {name}:")] == matches
+        )
+    for name in [
+        "audit/first.md",
+        "audit/report.md",
+        "delta.md",
+        "packs/received.json",
+    ]:
+        path = folder / name
+        old = path.read_bytes()
+        path.write_bytes(old + b" ")
+        rt.run(root, *call, error="漂移")
+        path.write_bytes(old)
+
+
 def test_select_frozen_drafts_and_recheck_joint_render(copy_repo, tmp_path):
     root, folder, audit = handoff(copy_repo, tmp_path)
     saved = {

@@ -256,7 +256,7 @@ def test_replay_round(repo):
     assert spec["wait"]["between"] == ["collect", "apply"]
     assert "delta" in spec["wait"]["groups"]["validation"]
     assert spec["wait"]["query_files"] == ["query-*.md", "recall-*.txt"]
-    assert {"--find", "--scope", "--index", "--reports"} <= set(
+    assert {"--find", "--scope", "--index", "--reports", "--scan", "--tally"} <= set(
         spec["wait"]["query_flags"]
     )
     assert spec["artifact"]["worker_findings"] == [3, 0]  # 归并前按回执顺序
@@ -1049,6 +1049,110 @@ def test_recover_specific_rows_and_query_windows_without_marking_or_recursion(re
     report.write_bytes(report.read_bytes() + b"x")
     run(repo, "check", folder, "--done", "1", *args, error="漂移")
     assert not (folder / "progress.json").exists()
+
+
+def test_scan_sheet_and_preview_by_physical_line_before_publication(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    rows = SHEET + "1\t=\t正字\t=\t订正。\nP@S1_02\t另卷\t他卷\t誤字\t补正。\n"
+    write(folder / "edits.tsv", rows)
+    run(repo, "preview", folder)
+    token = sha(text(folder, "preview.json"))
+    args = [
+        "check",
+        folder,
+        "--sheet",
+        sha(rows),
+        "--set",
+        "2",
+        "new",
+        "新字",
+        "--done",
+        "1",
+    ]
+    for name, pattern, error in [
+        ("sheet,../edits.tsv", "正", "回查来源"),
+        ("preview", "[", "正则"),
+        ("delta", "正", "delta.md"),
+    ]:
+        run(repo, *args, "--scan", name, pattern, error=error)
+    saved = text(folder, "preview.md")
+    write(folder / "preview.md", saved + "伪造\n")
+    run(repo, *args, "--tally", "preview", ".", error="漂移")
+    assert not (folder / "progress.json").exists()
+    assert text(folder, "edits.tsv") == rows
+    write(folder / "preview.md", saved)
+    out = run(
+        repo,
+        *args,
+        "--scan",
+        "sheet,preview",
+        "新字|正字",
+        "--scan",
+        "sheet",
+        "订正",
+        "--tally",
+        "sheet",
+        "另卷",
+        "--around",
+        "0",
+        "--preview",
+        "--since",
+        token,
+    )
+    revised = rows.replace("正字", "新字")
+    assert out.count("* edits.tsv:2 " + revised.splitlines()[1]) == 1
+    assert "* edits.tsv:3 " not in out and "edits.tsv 计数 1 行" in out
+    assert "旧版" in out and token in out and text(folder, "edits.tsv") == revised
+    for i, line in enumerate(saved.splitlines(), 1):
+        if "正字" in line:
+            assert f"* preview.md:{i} {line}\n" in out
+    out = run(
+        repo,
+        "context",
+        folder,
+        "S1_02-01:2",
+        "--scan",
+        "sheet",
+        "订正|补正",
+        "--tally",
+        "delta",
+        "不存在",
+        "--around",
+        "1",
+    )
+    assert "JP 誤字" in out and "delta.md 计数 0 行" in out
+    assert out.count("  edits.tsv:1 ") == 1 and out.count("* edits.tsv:") == 2
+    assert "旧版" not in out and not list(folder.glob("query-*.md"))
+
+
+def test_scan_spill_is_not_a_query_or_an_acknowledgement(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    reason = "长理由" * 4000
+    write(folder / "edits.tsv", SHEET + f"-1\t{reason}\n")
+    out = run(repo, "lookup", folder, "--scan", "sheet", "长理由", "--around", "0")
+    [path] = folder.glob("recall-*.txt")
+    assert path.name in out and reason not in out
+    assert f"* edits.tsv:2 -1\t{reason}\n" in text(folder, path.name)
+    assert (
+        not list(folder.glob("query-*.md")) and not (folder / "progress.json").exists()
+    )
+    run(
+        repo,
+        "lookup",
+        folder,
+        "--scan",
+        "sheet",
+        "长理由",
+        "--around",
+        "-1",
+        error="不能为负",
+    )
 
 
 def test_next_budget_and_partial_resume_through_cli(repo):

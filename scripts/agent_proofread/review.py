@@ -705,6 +705,17 @@ def read_query(folder, name, digest):
     return raw, meta
 
 
+def show_matches(output, name, lines, matches, around):
+    """同一文件的邻行只印一次，保留全部命中标记和原行号。"""
+    stop = 0
+    for n in sorted(matches):
+        end = min(len(lines), n + around + 1)
+        for i in range(max(stop, n - around), end):
+            prefix = "* " if i in matches else "  "
+            print(f"{prefix}{name}:{i + 1} {lines[i]}", file=output)
+        stop = end
+
+
 def recall(folder, args, around):
     """只搜本轮原报告。回查片段不另存为可确认的报告，避免递归命中。"""
     if around < 0:
@@ -721,13 +732,7 @@ def recall(folder, args, around):
         lines = raw.decode().splitlines()
         matches = {i for i, line in enumerate(lines) if pattern.search(line)}
         total += len(matches)
-        stop = 0
-        for n in sorted(matches):
-            end = min(len(lines), n + around + 1)
-            for i in range(max(stop, n - around), end):
-                prefix = "* " if i in matches else "  "
-                print(f"{prefix}{name}:{i + 1} {lines[i]}", file=output)
-            stop = end
+        show_matches(output, name, lines, matches, around)
     print(f"# 既有查询报告匹配 {total} 行，* 标命中（不确认原报告）", file=output)
     return deliver_recall(folder, output.getvalue(), INLINE_BYTES)
 

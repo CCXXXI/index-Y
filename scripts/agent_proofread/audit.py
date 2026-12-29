@@ -113,6 +113,8 @@ def prepare(folder, stage, plan, sources):
     root = stage / "audit"
     root.mkdir()
     save(root / "plan.json", encode(manifest))
+    # 预查意见对应首版的表行号和终态，后续预览会覆盖 preview.md。
+    save(root / "first.md", (stage / "preview.md").read_bytes())
     for name, (body, _) in packets.items():
         save(root / f"{name}.md", body)
         save(root / f"{name}.tsv", (HEADER + "\n").encode())
@@ -214,6 +216,9 @@ def collect(folder, plan, sources, doc, token, number, receipts):
     save(root / "accepted.json", data)
     review.guide(root / "report.md", report.decode())
     print(f"已验收 {len(records)} 包，{len(issues)} 项；完整审读报告，逐项仲裁。")
+    print(
+        f"合并回查：lookup {folder} --scan preview,sheet 正则 --scan audit 编号 --around 0"
+    )
     if count := sum("edit" in row for row in issues):
         print(
             f"可选草稿 {count} 项；审完整卷首版和报告后、手改前一次选择："
@@ -271,12 +276,10 @@ def render(initial, token, issues):
     return ("\n".join(lines) + "\n").encode()
 
 
-def verify(folder, doc, token, *, show=False):
-    """应用、登记与历史统计使用同一套封存证据，不从当前工作树猜旧译。"""
+def sealed(folder, doc, token):
+    """一次验收归并首版、预查报告与逐包交件，回查也只取已封存的意见。"""
     if "audit_route" not in doc:
-        if token is not None:
-            raise ValueError("本轮无预查")
-        return [], []
+        raise ValueError("本轮无预查")
     root = folder / "audit"
     path = root / "accepted.json"
     if (
@@ -291,10 +294,11 @@ def verify(folder, doc, token, *, show=False):
     raw = (root / "plan.json").read_bytes()
     manifest = json.loads(raw)
     initial = manifest["preview"]
+    report = (root / "report.md").read_bytes()
     if (
         sha(raw) != data["manifest"]
         or not re.fullmatch("[0-9a-f]{64}", initial)
-        or (root / "report.md").read_bytes() != render(initial, token, data["issues"])
+        or report != render(initial, token, data["issues"])
     ):
         raise ValueError("预查计划或报告漂移")
     raw = (folder / "previews" / f"{initial}.json").read_bytes()
@@ -320,11 +324,19 @@ def verify(folder, doc, token, *, show=False):
                 "reworked": False,
             }
         )
+    return initial, first, report, data["issues"], workers
+
+
+def verify(folder, doc, token, *, show=False):
+    """应用、登记与历史统计使用同一套封存证据，不从当前工作树猜旧译。"""
+    if "audit_route" not in doc and token is None:
+        return [], []
+    _, first, _, issues, workers = sealed(folder, doc, token)
     final = {(r["path"], r["line"]): r["before"] for r in first["rows"]}
     final.update({(r["path"], r["line"]): r["after"] for r in doc["rows"]})
     retained = [
         r["id"]
-        for r in data["issues"]
+        for r in issues
         if r["quote"] in final.get((r["path"], r["line"]), r["quote"])
     ]
     if show:

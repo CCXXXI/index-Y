@@ -21,7 +21,7 @@ def source(reported, rule):
     return "同题扩查" if tags else "未标来源"
 
 
-def snapshot(folder, token, identity):
+def archived(folder, token, identity):
     if not re.fullmatch("[0-9a-f]{64}", token):
         raise ValueError("对比基准须为已审预览的完整指纹")
     path = folder / "previews" / f"{token}.json"
@@ -30,6 +30,11 @@ def snapshot(folder, token, identity):
     doc = json.loads(raw)
     if doc["identity"] != identity:
         raise ValueError("对比基准不属于本轮计划和回执")
+    return doc
+
+
+def snapshot(folder, token, identity):
+    doc = archived(folder, token, identity)
     codes = {doc["code"]} | {jp_align.vol_code(h["path"]) for h in doc["hits"]}
     if source_id(codes) != doc["sources"]:
         raise ValueError("对比基准的原文或对齐材料已变化，请不带 --since 全量复核")

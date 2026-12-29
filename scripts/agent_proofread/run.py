@@ -397,6 +397,8 @@ def stats(folder):
                 "--contrast",
                 "--scope",
                 "--reports",
+                "--scan",
+                "--tally",
                 "--index",
             ],
             "groups": {
@@ -621,7 +623,7 @@ def check(args, folder, plan, query, *, sources=None):
         state.confirm(args.done)
         if args.received:
             state.receive(args.received)
-        remaining = query(state, doc)
+        remaining = query(state, doc, edited)
     except ValueError, SystemExit:
         if edited is not None and inputs == batch.input_id(folder):
             raw = encode({"inputs": inputs, "changes": changes})
@@ -674,10 +676,15 @@ def read_stage(args, folder, plan, sources):
             folder / "packs", packet, plan, sources, args.scope
         )
 
-    def query(state=None, decisions=None):
+    def query(state=None, decisions=None, edited=None):
         used = 0
         if args.reports:
             used = review.recall(folder, args.reports, args.around)
+        if args.scan or args.tally:
+            text = batch.scan(
+                folder, plan, args.scan, args.tally, args.around, edited=edited
+            )
+            used += review.deliver_recall(folder, text, review.INLINE_BYTES - used)
         if has_query(args):
             used += review.query(
                 folder,
@@ -816,9 +823,14 @@ def main():
                 next=False,
                 contrast=False,
                 full=False,
+                scan=[],
+                tally=[],
             )
             cmd.add_argument(
-                "--around", type=int, default=2, help="基线前后各补几行，默认 2"
+                "--around",
+                type=int,
+                default=2,
+                help="基线或回查命中前后各补几行，默认 2",
             )
             cmd.add_argument("--find", help="按正则查本卷 X/Y 基线原始行，合并命中邻文")
             cmd.add_argument(
@@ -838,6 +850,18 @@ def main():
                 nargs="+",
                 help="正则 [query-*.md 文件名 …]，回查本轮既有报告，合并 --around 行邻文",
             )
+            if stage != "collect":
+                for flag, label in (
+                    ("--scan", "回查原行"),
+                    ("--tally", "只计匹配行数"),
+                ):
+                    cmd.add_argument(
+                        flag,
+                        nargs=2,
+                        action="append",
+                        metavar=("来源", "正则"),
+                        help=f"{label}，可重复；用逗号并列 {','.join(batch.SCAN_FILES)}",
+                    )
             mode = cmd.add_mutually_exclusive_group()
             mode.add_argument(
                 "--full", action="store_true", help="展开已确认读件中的重复位置"
@@ -1006,10 +1030,13 @@ def main():
         p.error("预查选稿须同时指定 --since 首版指纹 --audit 收件指纹 --take 编号 …")
     if args.stage in reading and args.all_volumes and args.find is None:
         p.error("--all-volumes 须与 --find 同用")
-    if args.stage == "lookup" and not (has_query(args) or args.reports):
-        p.error(
-            "lookup 需要查询词、--contrast、--context、--find、--rules、--scope 或 --reports"
-        )
+    if args.stage == "lookup":
+        if not (has_query(args) or args.reports or args.scan or args.tally):
+            p.error(
+                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--scan 或 --tally"
+            )
+        if args.claim is not None and (args.scan or args.tally):
+            p.error("--claim 不可与终审回查同用")
     name = args.stage
     if name == "finish" and args.commit:
         name = "commit"
@@ -1022,7 +1049,8 @@ def main():
             if (
                 (folder / "packs").exists()
                 and not (folder / "joined.json").exists()
-                and args.stage not in ("pack", "seal", "join", "context", "lookup")
+                and args.stage not in ("pack", "seal", "join")
+                and (args.stage not in ("context", "lookup") or args.scan or args.tally)
             ):
                 raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
             if args.stage == "apply":
