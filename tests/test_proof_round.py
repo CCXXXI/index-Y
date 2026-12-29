@@ -876,6 +876,63 @@ def test_check_reports_multiple_independent_sheet_errors(repo):
     assert not (folder / "preview.json").exists()
 
 
+def test_check_reports_expansion_duplicate_and_overlap_in_same_revision(repo):
+    folder = prepare(repo)
+    wave = folder / "wave.json"
+    dump(wave, receipts(folder))
+    run(repo, "collect", folder, wave)
+    edits = folder / "edits.tsv"
+    good = SHEET + "1\t=\t正字\t=\t订正。\n"
+    write(edits, good)
+    run(repo, "preview", folder)
+    approved = (folder / "preview.json").read_bytes()
+    raw = (
+        good
+        + "P@01:2\t=\t不能展开\t=\t有既有规则。\n"
+        + "P@01:3\t=\t统一\t=\t定位。\n"
+        + "?01:3\t另查。\n"
+        + "P\t错字错字\t两个字\t誤字\t交叠。\n"
+        + "P\t用\t他\t共有\t待改。\n"
+    )
+    write(edits, raw)
+    log = run(
+        repo,
+        "check",
+        folder,
+        "--sheet",
+        sha(raw),
+        "--set",
+        "7",
+        "old",
+        "共用",
+        "--done",
+        "1",
+        "--preview",
+        error="edits.tsv:3",
+    )
+    assert "纯文本段" in log and "未检查" in log
+    [duplicate] = [s for s in log.splitlines() if "候选内 old 重复" in s]
+    assert (
+        "共用" in duplicate
+        and "edits.tsv:4" in duplicate
+        and "edits.tsv:7" in duplicate
+    )
+    [overlap] = [s for s in log.splitlines() if "候选交叠" in s]
+    assert (
+        f"{FILE}:2" in overlap and "edits.tsv:2" in overlap and "edits.tsv:6" in overlap
+    )
+    assert "--retry " in log and "局检通过" not in log
+    assert f"@stage {folder.name} preview " not in log
+    assert (
+        edits.read_bytes() == raw.encode() and not (folder / "progress.json").exists()
+    )
+    assert (folder / "preview.json").read_bytes() == approved
+    run(repo, "preview", folder, error="edits.tsv:3")
+    assert (folder / "preview.json").read_bytes() == approved
+    write(edits, good)
+    run(repo, "check", folder, "--done", "1", "--preview")
+
+
 def test_query_merges_search_context_and_reuses_only_confirmed_evidence(repo):
     folder = collect_wave(repo, needles=["错字\t誤字\n"])
     args = ["--find", "旧字|开头|另卷|共用", "--around", "0"]

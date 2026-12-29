@@ -52,9 +52,18 @@ def decisions(
     if doc.keys() - {"accept", "reject", "replace", "correct", "bounds", "locate"}:
         raise ValueError("未知裁决字段")
     sources = sources or Sources()
-    tables, refs = sheet.read(
-        folder, plan, doc, findings, sources=sources, edited=edited
-    )
+    try:
+        tables, refs = sheet.read(
+            folder, plan, doc, findings, sources=sources, edited=edited
+        )
+    except sheet.InvalidRows as exc:
+        if not partial:
+            raise
+        tables, refs = sheet.tables_for(exc.parsed)
+        raise structure_error(tables, refs, doc, str(exc)) from exc
+    # refs 按 (段, old) 唯一；同键多行不能用最后一行的来源和定位代替整组。
+    if partial and len(refs) != sum(len(rows) for rows, _ in tables.values()):
+        raise structure_error(tables, refs, doc)
     validate_decisions(plan, findings, doc, partial=partial)
     vf.verify(plan["vol"], findings, JP, sources.aligned)
     models = list(dict.fromkeys(r["model"] for r in records))
@@ -103,6 +112,12 @@ def validate_decisions(plan, findings, doc, *, partial):
         f.update(changes)
 
 
+def bound_literal(literal):
+    if not isinstance(literal, str) or not literal or "\n" in literal:
+        raise ValueError("定界片段须为单行非空字面值")
+    return literal
+
+
 def candidates(tables, doc, stage=None):
     """局检只在内存合表。完整预览和应用另在临时目录生成生产规则。"""
     groups = {}
@@ -132,10 +147,7 @@ def candidates(tables, doc, stage=None):
             changed["rules/" + target.name] = sha(content)
         for old, new, note in rows:
             if old in anchored:
-                literal = anchored[old]
-                if not isinstance(literal, str) or not literal or "\n" in literal:
-                    raise ValueError("定界片段须为单行非空字面值")
-                bounds[section, old] = literal
+                bounds[section, old] = bound_literal(anchored[old])
             tags = origins[old].split(",") if old in origins else []
             if set(tags) - allowed or len(set(tags)) != len(tags):
                 raise ValueError(f"{name} 来源须为不重复的采纳编号或 P：{old}")
@@ -175,6 +187,16 @@ def check_note(code, note, jp, sources, location, page):
     return cites
 
 
+def clashes(name, section, rows, refs, doc):
+    path = ROOT / "rules" / f"{section}.tsv"
+    old_keys = {r[0] for r in ar.parse_tsv(path)} if path.exists() else set()
+    old_keys.difference_update(doc.get("replace", {}).get(name, []))
+    for old, _, _ in rows:
+        if old in old_keys:
+            yield f"{refs[name, old]} 与既有规则撞 old：{old}；核对旧 Y 和 replace"
+            old_keys.remove(old)
+
+
 def check_local(plan, findings, doc, tables, refs, sources):
     """合报已知撞键和采纳引文问题。复杂映射仍以实际命中逐处投射为准。"""
     problems = []
@@ -182,16 +204,11 @@ def check_local(plan, findings, doc, tables, refs, sources):
     main = jp_align.vol_code(plan["vol"])
     for name, (rows, origins) in tables.items():
         section = "_common" if name == "_common" else ar.resolve_vol(name)
-        path = ROOT / "rules" / f"{section}.tsv"
-        old_keys = {r[0] for r in ar.parse_tsv(path)} if path.exists() else set()
-        old_keys.difference_update(doc.get("replace", {}).get(name, []))
-        for old, new, _ in rows:
-            where = refs[name, old]
-            if old in old_keys:
-                problems.append(f"{where} 与既有规则撞 old：{old}；核对旧 Y 和 replace")
-            if name in (main, "_common"):
+        problems.extend(clashes(name, section, rows, refs, doc))
+        if name in (main, "_common"):
+            for old, new, _ in rows:
                 for tag in origins.get(old, "").split(","):
-                    linked[tag].append((old, new, where))
+                    linked[tag].append((old, new, refs[name, old]))
     for i in doc["accept"]:
         f = findings[i - 1]
         evidence = f.get("jp_evidence")
@@ -250,6 +267,59 @@ def check(folder, plan, *, edited=None, sources=None):
     return findings, doc
 
 
+def structure_error(tables, refs, doc, *errors):
+    """坏表只比较可定位的旧串，不以残缺的来源、引文或目标作裁决。"""
+    problems = list(errors)
+    anchored = doc.get("bounds", {})
+    for name, (rows, _) in tables.items():
+        for old, count in Counter(old for old, _, _ in rows).items():
+            if count > 1:
+                problems.append(f"{refs[name, old]} 候选内 old 重复: {old[:40]}")
+        try:
+            vol = "_common" if name == "_common" else ar.resolve_vol(name)
+            problems.extend(clashes(name, vol, rows, refs, doc))
+        except SystemExit as exc:
+            problems.append(f"{name} 未检查：{exc}")
+            continue
+        if name == "_common":
+            continue
+        if name != jp_align.vol_code(vol):
+            problems.append(f"{name} 未检查：按卷码或 _common 命名候选")
+            continue
+        valid = {}
+        bounds = {}
+        for row in rows:
+            old = row[0]
+            if old in valid:
+                continue
+            try:
+                ar.validate([row])
+                if old in anchored:
+                    bounds[vol, old] = bound_literal(anchored[old])
+            except (ValueError, SystemExit) as exc:
+                problems.append(f"{refs[name, old]} 未检查：{exc}")
+                continue
+            valid[old] = row
+        if valid:
+            items, errors = scan_volume(vol, list(valid.values()), bounds, refs)
+            problems.extend(errors)
+            for _, path, raw, spots in items:
+                check_overlaps(
+                    path.relative_to(X).as_posix(), raw, spots, problems, refs
+                )
+    return ValueError(
+        "局检失败（未展开项未检查落点；整表裁决、引文和定位须修正后重检）：\n"
+        + "\n".join(problems)
+    )
+
+
+def scan_volume(vol, rows, bounds, refs):
+    files = ((vol, path) for path in text_files(X / vol))
+    code = jp_align.vol_code(vol)
+    labels = {(vol, old): refs[code, old] for old, _, _ in rows}
+    return ar.scan_files({vol: rows}, bounds, files, labels=labels)
+
+
 def check_tables(folder, plan, findings, doc, tables, refs, sources):
     check_local(plan, findings, doc, tables, refs, sources)
     groups, bounds, _, _ = candidates(tables, doc)
@@ -258,11 +328,9 @@ def check_tables(folder, plan, findings, doc, tables, refs, sources):
     for vol, rows in groups.items():
         if vol == "*":
             continue  # 通用段没有指定卷，不能预设命中范围。
-        files = ((vol, path) for path in text_files(X / vol))
-        local = {vol: rows}
-        items, errors = ar.scan_files(local, bounds, files)
+        items, errors = scan_volume(vol, rows, bounds, refs)
         problems.extend(errors)
-        check_spots(items, problems, rule_keys(local), sources, doc, refs=refs)
+        check_spots(items, problems, rule_keys({vol: rows}), sources, doc, refs=refs)
         known.update(
             {
                 path.relative_to(X).as_posix(): (raw, spots)
@@ -342,6 +410,33 @@ def rule_keys(groups):
     return keys
 
 
+def rule_label(key, refs):
+    section, old = key
+    name = "_common" if section == "*" else jp_align.vol_code(section)
+    return refs[name, old] if refs else old
+
+
+def check_overlaps(rel, raw, spots, problems, refs, on_overlap=None):
+    spans = sorted((a, b, key) for key, matches in spots.items() for a, b in matches)
+    # 按交叠连通区间分组；长串内的多个不相邻短串也属同一仲裁组。
+    i = 0
+    while i < len(spans):
+        start, end, _ = spans[i]
+        j = i + 1
+        while j < len(spans) and spans[j][0] < end:
+            end = max(end, spans[j][1])
+            j += 1
+        if j > i + 1:
+            line = raw.count("\n", 0, start) + 1
+            place = f"{rel}:{line}"
+            group = list(dict.fromkeys(key for _, _, key in spans[i:j]))
+            labels = " / ".join(rule_label(key, refs) for key in group)
+            problems.append(f"{place} 候选交叠：{labels}")
+            if on_overlap:
+                on_overlap(place, group)
+        i = j
+
+
 def check_spots(
     items, problems, keys, sources, doc, *, refs=None, on_overlap=None, projecting=False
 ):
@@ -350,41 +445,18 @@ def check_spots(
     targets = doc.get("targets", {})
     fallback = defaultdict(dict)
 
-    def label(key):
-        section, old = key
-        name = "_common" if section == "*" else jp_align.vol_code(section)
-        return refs[name, old] if refs else old
-
     for vol, path, raw, spots in items:
         if not spots:
             continue
         code = jp_align.vol_code(vol)
         rel = path.relative_to(X).as_posix()
         _, _, jp = sources.lines(rel)
-        spans = sorted(
-            (a, b, key) for key, matches in spots.items() for a, b in matches
-        )
-        # 按交叠连通区间分组；长串内的多个不相邻短串也属同一仲裁组。
-        i = 0
-        while i < len(spans):
-            start, end, _ = spans[i]
-            j = i + 1
-            while j < len(spans) and spans[j][0] < end:
-                end = max(end, spans[j][1])
-                j += 1
-            if j > i + 1:
-                line = raw.count("\n", 0, start) + 1
-                place = f"{rel}:{line}"
-                group = list(dict.fromkeys(key for _, _, key in spans[i:j]))
-                problems.append(f"{place} 候选交叠：{' / '.join(map(label, group))}")
-                if on_overlap:
-                    on_overlap(place, group)
-            i = j
+        check_overlaps(rel, raw, spots, problems, refs, on_overlap)
         for key, positions in spots.items():
             note = keys[key][2]
+            source = f"{rule_label(key, refs)} " if refs else ""
             lines = [raw.count("\n", 0, a) + 1 for a, _ in positions]
             if key in targets and (len(lines) != 1 or (rel, lines[0]) != targets[key]):
-                source = f"{label(key)} " if refs else ""
                 places = "、".join(scope.reference(rel, n) for n in lines)
                 problems.append(
                     f"{source}定位或预填候选存在未确认落点：{places} {key[1]}，请显式定界"
@@ -401,7 +473,6 @@ def check_spots(
                         page,
                     )
                 except ValueError as exc:
-                    source = f"{label(key)} " if refs else ""
                     problems.append(f"{source}{exc}（旧串：{key[1]}）")
                     continue
                 if projecting and (page is not None or jp is None):
@@ -511,16 +582,7 @@ def simulate(folder, doc, sources, tables, *, on_overlap=None, refs=None, corpus
                 )
             return seqs[vol]
 
-        labels = (
-            {
-                (section, old): refs[
-                    "_common" if section == "*" else jp_align.vol_code(section), old
-                ]
-                for section, old in keys
-            }
-            if refs
-            else None
-        )
+        labels = {key: rule_label(key, refs) for key in keys} if refs else None
         items, problems = ar.scan_corpus(groups, bounds, labels=labels, corpus=corpus)
         fallback = check_spots(
             items,

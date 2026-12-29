@@ -34,15 +34,16 @@ def show_index(raw, pattern=True, *, stream=None):
             print(n, key, file=stream)
 
 
-def check_rows(rows, parse):
-    """同一层的独立行一次报全；有错时不向后续核验提供残表。"""
-    errors = []
+def row_errors(rows, parse):
     for row in rows:
         try:
             parse(*row)
         except ValueError as exc:
-            errors.append(str(exc))
-    if errors:
+            yield str(exc)
+
+
+def check_rows(rows, parse):
+    if errors := list(row_errors(rows, parse)):
         raise ValueError("\n".join(errors))
 
 
@@ -174,6 +175,11 @@ class Entry:
         return f"原文「{self.cite}」；{self.reason}" if self.cite else self.reason
 
 
+def add_ref(refs, key, label):
+    # 同段同旧串共用一组 X 命中，诊断必须保留每个实际编写位置。
+    refs[key] = f"{refs[key]}、{label}" if key in refs else label
+
+
 def tables_for(entries):
     tables, refs = {}, {}
     for e in entries:
@@ -181,7 +187,11 @@ def tables_for(entries):
         rows.append((e.old, e.new, e.note))
         origins[e.old] = e.origin
         where = f"edits.tsv:{e.line}"
-        refs[e.section, e.old] = f"{where} {e.anchor} {e.note}" if e.anchor else where
+        add_ref(
+            refs,
+            (e.section, e.old),
+            f"{where} {e.anchor} {e.note}" if e.anchor else where,
+        )
     # 与分卷文件走相同的表序；表内严格保留编辑次序。
     return {k: tables[k] for k in sorted(tables, key=Path)}, refs
 
@@ -198,13 +208,21 @@ def read(folder, plan, choices, findings, *, sources=None, edited=None):
             rows = ar.parse_tsv(path, origins=origins)
             tables[path.stem] = rows, origins
             for n, (old, _, _) in enumerate(rows, 2):
-                refs[path.stem, old] = f"{path.name}:{n}"
+                add_ref(refs, (path.stem, old), f"{path.name}:{n}")
         return tables, refs
 
     if paths or choices["accept"] != [] or choices["reject"] != {}:
         raise ValueError("edits.tsv 不可与分卷候选或手填 accept/reject 混用")
     raw = sheet.read_bytes() if edited is None else edited
     return tables_for(entries(raw, plan, choices, findings, sources))
+
+
+class InvalidRows(ValueError):
+    """已展开项仅供失败时补查冲突，不作为解析成功的返回值。"""
+
+    def __init__(self, errors, parsed):
+        super().__init__("\n".join(errors))
+        self.parsed = parsed
 
 
 def entries(raw, plan, choices, findings, sources, *, prefill=None):
@@ -312,6 +330,7 @@ def entries(raw, plan, choices, findings, sources, *, prefill=None):
             )
         )
 
-    check_rows(enumerate(lines[1:], 2), parse)
+    if errors := list(row_errors(enumerate(lines[1:], 2), parse)):
+        raise InvalidRows(errors, result)
     choices["accept"] = sorted(accepted)
     return result

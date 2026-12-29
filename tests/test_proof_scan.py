@@ -44,6 +44,7 @@ DEFAULT_X2 = (
 
 class FakeSources:
     def __init__(self, jp_lines, page_texts, exempt=()):
+        self.aligned = {}
         self._jp_lines = jp_lines
         self._page_texts = page_texts
         self.pages = {code: [f"{code}/page.xhtml"] for code in page_texts}
@@ -483,6 +484,72 @@ def test_local_check_detects_same_position_overlap_before_scan(env, monkeypatch)
     with pytest.raises(ValueError, match="交叠") as exc:
         batch.check(folder, plan)
     assert all(f"edits.tsv:{n}" in str(exc.value) for n in (2, 3))
+
+
+@pytest.mark.parametrize("single_sheet", [True, False])
+def test_duplicate_keeps_each_owner_and_its_real_spans(env, monkeypatch, single_sheet):
+    _, folder, make_sources = env
+    monkeypatch.setattr(ar, "scan_corpus", lambda *a: pytest.fail("局检不得扫描全库"))
+    (folder / "findings.json").write_text("[]", encoding="utf8")
+    (folder / "decisions.json").write_text('{"accept":[],"reject":{}}', encoding="utf8")
+    rows = [("共用", "甲"), ("共", "乙"), ("共用", "丙"), ("共用", "丁")]
+    if single_sheet:
+        name = "edits.tsv"
+        (folder / name).write_text(
+            batch.sheet.HEADER
+            + "\n"
+            + "".join(f"P\t{old}\t{new}\t共有\t改。\n" for old, new in rows)
+            + "P@S1_02\t共用\t戊\t共有\t另一卷。\n",
+            encoding="utf8",
+        )
+    else:
+        name = "S1_01.tsv"
+        write_candidates(
+            folder, "S1_01", [(s, t, "原文「共有」；改。") for s, t in rows]
+        )
+        write_candidates(folder, "S1_02", [("共用", "戊", "原文「共有」；另一卷。")])
+    with pytest.raises(ValueError) as exc:
+        batch.check(folder, {"vol": VOL1, "tasks": []}, sources=make_sources())
+    messages = str(exc.value).splitlines()
+    [dup] = [line for line in messages if "候选内 old 重复" in line]
+    [overlap] = [line for line in messages if "候选交叠" in line]
+    assert all(f"{name}:{i}" in dup and f"{name}:{i}" in overlap for i in (2, 4, 5))
+    assert f"{name}:3" not in dup and f"{name}:3" in overlap and f"{F1}:3" in overlap
+    assert "S1_02.tsv" not in dup and "edits.tsv:6" not in dup
+
+
+def test_local_conflicts_respect_bounds_and_never_use_unexpanded_rows(env, monkeypatch):
+    _, folder, make_sources = env
+    monkeypatch.setattr(batch, "simulate", lambda *a, **kw: pytest.fail("残表不可预览"))
+    (folder / "findings.json").write_text("[]", encoding="utf8")
+    (folder / "decisions.json").write_text(
+        '{"accept":[],"reject":{},"bounds":{"(?<=前)错字":"错字","共用":""}}',
+        encoding="utf8",
+    )
+    plan = {"vol": VOL1, "tasks": [], "paired": True, "scopes": [[[F1, 2, 5]]]}
+    raw = (
+        batch.sheet.HEADER + "\n"
+        "P@01:2\t前错字\t甲\t=\t段落不合格。\n"
+        "P\t(?<=前)错字\t乙\t誤字\t只匹配第一个错字。\n"
+        "P\t错字旧字\t丙\t誤字\t只匹配第二个错字。\n"
+        "P\t错字错字\t丁\t誤字\t跨两处。\n"
+        "P\t[\t戊\t共有\t正则无效。\n"
+        "P\t共用\t己\t共有\t定界无效。\n"
+        "P\t前\t庚\t前\t已存在。\n"
+    ).encode()
+    with pytest.raises(ValueError) as exc:
+        batch.check(folder, plan, edited=raw, sources=make_sources())
+    lines = str(exc.value).splitlines()
+    [overlap] = [s for s in lines if "候选交叠" in s]
+    assert all(f"edits.tsv:{n}" in overlap for n in (3, 4, 5))
+    assert "edits.tsv:2" not in overlap and "edits.tsv:8" not in overlap
+    for n, cause in [
+        (2, "纯文本段"),
+        (6, "正则编译失败"),
+        (7, "定界片段"),
+        (8, "撞 old"),
+    ]:
+        assert any(f"edits.tsv:{n}" in line and cause in line for line in lines)
 
 
 def test_revise_only_named_cells_preserving_other_bytes():
