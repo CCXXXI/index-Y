@@ -401,6 +401,7 @@ def replay(folder, fix, tmp, patch):
         aligned=sources.aligned,
         batch_kib=plan.get("batch_kib"),
         line_chars=plan.get("line_chars"),
+        workflow=plan.get("workflow"),
     )
     assert (
         dict(actual, base=base, original=review.source_id([original["code"]], sources))

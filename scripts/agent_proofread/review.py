@@ -113,6 +113,11 @@ def validate(folder, plan, record):
         raise ValueError("派发 goal/context 不属于本轮")
     i = matches[0]
     n = i + 1
+    if (
+        "option" in plan["tasks"][i]
+        and task.get("option") != plan["tasks"][i]["option"]
+    ):
+        raise ValueError(f"块 {n} 初读路由与计划不符")
     # 新计划按顶层公共完整 schema 验收；旧计划（无顶层字段）按各任务原 schema 验收。
     expected = plan.get("output_schema")
     if expected is None:
@@ -940,6 +945,8 @@ def sweep_batches(plan, sources, batches, offset):
 def collect(
     folder, plan, receipts, extra, *, sources=None, scope_words=(), sweep=False
 ):
+    full = plan.get("workflow", {}).get("mode") == "full"
+    sweep = full or sweep
     index = folder / "review.json"
     if index.exists():
         prior = json.loads(index.read_bytes())
@@ -1116,6 +1123,11 @@ def collect(
     print(
         f"验收 {len(records)} 块，去重后 {len(findings)} 项；已并入机械线索 {len(hints)} 行。"
     )
+    if full:
+        print(
+            f"先读 review.md 开头总览及各块备注，再 pack {folder}；整卷表和进度由归并生成。"
+        )
+        return
     if not (folder / "progress.json").exists():
         guide_batches(folder, batches)
     print(

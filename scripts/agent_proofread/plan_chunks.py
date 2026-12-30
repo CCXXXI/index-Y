@@ -7,8 +7,8 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 该段只列 CN 并标注兜底。非 pass 卷维持旧形态（goal 直指 xhtml 行区间，locator 核对）。
 
 输出计划：完整 output_schema 只放计划顶层公共字段（源为模板【output_schema】节）供
-collect 验收；tasks 每项只有精简 goal（含材料绝对正斜杠路径、主区间指引与自载模板
-指令）和短传输 output_schema，不带重复 context，可逐项原样交 delegate_task。
+collect 验收；tasks 每项含精简 goal（材料绝对正斜杠路径、主区间指引与自载模板
+指令）和短传输 output_schema，完整轮次带初读路由，可逐项原样交 delegate_task。
 show 逐行打印可直接复制的 task JSON。分派按上下文大小、并发上限和复核能力分波。
 切块规则：
 - 按 EPUB 的 OPF spine 阅读顺序选取正文；作品级包装页（Cover/Back_cover/
@@ -46,7 +46,7 @@ WRAPPER_SUFFIXES = (
 
 CHUNK_DIR = ROOT / ".triage" / "proofread_chunks"
 TEMPLATE = ROOT / ".agents/skills/agent-proofread/templates/chapter-agent-prompt.md"
-DEFAULT_BATCH_KIB = {"review": 16, "sweep": 32, "audit": 64}
+DEFAULT_BATCH_KIB = {"review": 20, "sweep": 24, "audit": 64}
 
 
 def batch_bytes(plan, stage):
@@ -243,6 +243,7 @@ def make_plan(
     aligned=None,
     batch_kib=None,
     line_chars=None,
+    workflow=None,
 ):
     """命令行与整轮入口共用一份切块、任务和模板。复验只比对，不重写材料。"""
     if (target_chars is not None and target_chars <= 0) or overlap < 0:
@@ -337,8 +338,14 @@ def make_plan(
             for k, v in schema["properties"].items()
         },
     }
+    option = (
+        {"option": workflow["routes"][0]}
+        if workflow and workflow["mode"] == "full"
+        else {}
+    )
     return {
         "vol": vol,
+        **({"workflow": workflow} if workflow is not None else {}),
         "target": target,
         "overlap": overlap,
         "paired": bool(aligned_dir),
@@ -349,7 +356,7 @@ def make_plan(
         "materials": materials,
         "template": hashlib.sha256(template.strip().encode()).hexdigest(),
         "output_schema": schema,
-        "tasks": [{"goal": g, "output_schema": transport} for g in goals],
+        "tasks": [{**option, "goal": g, "output_schema": transport} for g in goals],
     }
 
 

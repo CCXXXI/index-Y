@@ -133,7 +133,7 @@ def repo(copy_repo, tmp_path):
 
 
 def prepare(root):
-    run(root, "prepare", CODE, "--target-chars", "8")
+    run(root, "prepare", CODE, "--manual", "--target-chars", "8")
     [p] = (root / ".triage/agent_proofread").glob("*/plan.json")
     return p.parent
 

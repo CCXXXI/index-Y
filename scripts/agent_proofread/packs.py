@@ -136,7 +136,12 @@ def layout(folder, plan, routes=None):
     findings = json.loads((folder / "findings.json").read_bytes())
     packets = partition(state, findings)
     root = folder / "packs"
-    if root.exists() and routes is None:
+    if plan["workflow"]["mode"] == "full":
+        expected = plan["workflow"]["routes"]
+        if routes is not None and routes != expected:
+            raise ValueError("编辑路由与准备时的计划不符")
+        routes = expected
+    elif root.exists() and routes is None:
         routes = json.loads((root / "plan.json").read_bytes()).get("routes")
     dispatch = peer.dispatch(folder, packets, routes) if routes is not None else {}
     manifest = encode(
@@ -156,13 +161,44 @@ def layout(folder, plan, routes=None):
     return state, findings, packets, manifest
 
 
-def pack(folder, plan, routes=None):
+def verify_sweep(plan, state, sources):
+    """按冻结主区间和常规展示重取差集；差集可以为空，不能只看开启标志。"""
+    regular = [b for b in state.batches if not b.get("sweep")]
+    offset = sum(size for b in regular for _, size in b["pages"])
+    expected = list(review.sweep_batches(plan, sources, regular, offset))
+    if (
+        encode(state.batches) != encode([*regular, *(b for _, b in expected)])
+        or state.report.decode().splitlines()[offset:]
+        != "\n".join(text for text, _ in expected).splitlines()
+    ):
+        raise ValueError("包外补漏范围或读件与初读主区间不符")
+
+
+def verify_handoff(folder, plan, doc):
+    """收件索引确定应交角色，归并后的再预览和发布均不得缩减。"""
+    state = progress.load(folder, plan)
+    state.require_complete()
+    packets = partition(state, json.loads((folder / "findings.json").read_bytes()))
+    expected = [(p.name, role) for p, role in peer.roles(packets)]
+    editors = doc.get("editors", [])
+    if (
+        not (folder / "joined.json").is_file()
+        or doc.get("packages") != len(packets)
+        or [(e["packet"], e["role"]) for e in editors] != expected
+        or doc.get("audit_route") != plan["workflow"]["routes"][1]
+    ):
+        raise ValueError("完整并行缺少对应的归并、编辑、增量复核或终审预查")
+
+
+def pack(folder, plan, routes=None, *, sources=None):
     state, findings, packets, manifest = layout(folder, plan, routes)
     tasks = json.loads(manifest).get("tasks", [])
     if review.merge(folder, plan, [])[0] != findings:
         raise ValueError("发现与回执不符")
     root = folder / "packs"
     if not root.exists():
+        if plan["workflow"]["mode"] == "full":
+            verify_sweep(plan, state, sources or review.Sources())
         with tempfile.TemporaryDirectory(dir=folder) as tmp:
             stage = Path(tmp) / "packs"
             stage.mkdir()
@@ -191,7 +227,8 @@ def pack(folder, plan, routes=None):
         )
     if tasks:
         print(
-            f"混合派发 {len(tasks)} 项，按 packs/plan.json 的 tasks 核对回执，不重复派发："
+            f"混合派发 {len(tasks)} 项，按 packs/plan.json 的 tasks 核对回执，不重复派发。"
+            f"全部交回后 join {folder} 编辑和复核回执…："
         )
         for task in tasks:
             print(json.dumps(task, ensure_ascii=False, separators=(",", ":")))
@@ -732,6 +769,11 @@ def repair(folder, plan, sources, packets, findings, inputs, parts, prefill, pat
 
 
 def join(folder, plan, sources, receipts=(), *, request=None, route=None):
+    if plan["workflow"]["mode"] == "full":
+        deep = plan["workflow"]["routes"][1]
+        if route is not None and route != deep:
+            raise ValueError("预查路由与准备时的计划不符")
+        route = deep
     _, findings, packets, manifest = layout(folder, plan)
     root = folder / "packs"
     if not root.is_dir():

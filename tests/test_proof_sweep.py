@@ -34,7 +34,7 @@ def build(tmp_path):
 @pytest.fixture
 def sweep(copy_repo, tmp_path):
     root = copy_repo(build, tmp_path)
-    rt.run(root, "prepare", rt.CODE, "--target-chars", "14")
+    rt.run(root, "prepare", rt.CODE, "--manual", "--target-chars", "14")
     [folder] = (root / ".triage/agent_proofread").iterdir()
     rt.dump(folder / "readers.json", rt.receipts(folder))
     rt.run(root, "collect", folder, folder / "readers.json", "--sweep")
@@ -79,17 +79,18 @@ def test_prepare_freezes_independent_batch_sizes(copy_repo, tmp_path):
         root,
         "prepare",
         rt.CODE,
+        "--manual",
         "--target-chars",
         "14",
         "--sweep-kib",
-        "24",
+        "30",
         "--line-chars",
         "2000",
     )
     [folder] = rounds.iterdir()
     plan = json.loads(rt.text(folder, "plan.json"))
     assert plan["line_chars"] == 2000
-    assert plan["batch_kib"] == {"review": 16, "sweep": 24, "audit": 64}
+    assert plan["batch_kib"] == {"review": 20, "sweep": 30, "audit": 64}
     rt.dump(folder / "readers.json", rt.receipts(folder))
     rt.run(root, "collect", folder, folder / "readers.json", "--sweep")
     frozen = rt.text(folder, "review.json")
@@ -97,7 +98,7 @@ def test_prepare_freezes_independent_batch_sizes(copy_repo, tmp_path):
     assert rt.text(folder, "review.json") == frozen
     for invalid in ({"review": 1}, {**plan["batch_kib"], "review": True}):
         rt.dump(folder / "plan.json", {**plan, "batch_kib": invalid})
-        rt.run(root, "pack", folder, error="正整数")
+        rt.run(root, "pack", folder, error="计划指纹")
     assert not (folder / "packs").exists()
     plan["batch_kib"]["audit"] = 8
     rt.dump(folder / "plan.json", plan)
@@ -136,9 +137,9 @@ def test_sweep_pages_cover_readable_lines_once(monkeypatch):
         list(review.sweep_batches(plan, sources, read, 9))
 
 
-def receipts(packs, output):
+def receipts(packs, output, roles=("主编", "增量复核", "包外补漏")):
     tasks = json.loads(rt.text(packs, "plan.json"))["tasks"]
-    assert [t["goal"].split("：")[0] for t in tasks] == ["主编", "增量复核", "包外补漏"]
+    assert [t["goal"].split("：")[0] for t in tasks] == list(roles)
     result = []
     for i, (job, log) in enumerate(zip(tasks, output, strict=True)):
         path = Path(job["goal"].split("读取 ")[1].split("，按")[0])

@@ -1,4 +1,4 @@
-"""通读校对：prepare → 分派 → collect → 按批审定与 check → preview → 终审 → apply → finish。"""
+"""通读校对：prepare → collect → pack → seal → join → audit → 终审 → apply → finish。"""
 
 import argparse
 import io
@@ -67,6 +67,18 @@ def alignment(root):
         raise ValueError("中日行结构不一致")
 
 
+def workflow(manual):
+    if manual:
+        return {"mode": "manual"}
+    key = "indexy.proofreadRoutes"
+    routes = git("config", "--local", "--default", "", "--get", key).decode().split()
+    if len(routes) != 2 or routes[0] == routes[1]:
+        raise ValueError(
+            f"完整并行须在本机配置两个不同的路由：git config --local {key} '主编路由 深编路由'"
+        )
+    return {"mode": "full", "routes": routes}
+
+
 def prepare(args):
     budgets = {k: getattr(args, f"{k}_kib") for k in plan_chunks.DEFAULT_BATCH_KIB}
     if any(v <= 0 for v in budgets.values()):
@@ -79,6 +91,7 @@ def prepare(args):
     if not code:
         raise ValueError("无法解析卷码")
     status_row((ROOT / STATUS).read_text(encoding="utf8"), code)
+    policy = workflow(args.manual)
     clean()
     alignment(review.Y)
     original = source_id([code])
@@ -93,13 +106,26 @@ def prepare(args):
         folder,
         batch_kib=budgets,
         line_chars=args.line_chars,
+        workflow=policy,
     )
     if head() != base or original != source_id([code]):
         raise ValueError("准备期间基线变化")
     plan.update(base=base, original=original)
     (folder / "candidates").mkdir()
-    save(folder / "plan.json", encode(plan))
+    raw = encode(plan)
+    save(folder / "plan.json", raw)
+    save(folder / "plan.sha256", sha(raw).encode())
     print(f"本轮目录：{folder.relative_to(ROOT).as_posix()}")
+    if policy["mode"] == "full":
+        editor, deep = policy["routes"]
+        print(
+            f"完整并行：初读、主编={editor}；深编、增量复核、包外补漏、终审预查={deep}。"
+        )
+        print(
+            "先核对实际可用路由与读件上限。初读收齐用 collect D 回执…，再 pack D，不写整卷表。"
+        )
+    else:
+        print("手动模式：初读后集中主审，collect D 回执… --next。")
     print("分包目标（KiB）：" + "、".join(f"{k}={v}" for k, v in budgets.items()))
     plan_chunks.show(plan)
 
@@ -122,6 +148,7 @@ def frozen(folder, sources=None):
         aligned=sources.aligned,
         batch_kib=plan.get("batch_kib"),
         line_chars=plan.get("line_chars"),
+        workflow=plan["workflow"],
     )
     if plan != dict(rebuilt, base=plan["base"], original=plan["original"]):
         raise ValueError("计划、模板或阅读材料漂移")
@@ -134,6 +161,9 @@ def snapshot(folder, token):
         raise ValueError("预览指纹不匹配")
     doc = json.loads(raw)
     peer.verify_receipts(folder, doc)
+    plan = json.loads((folder / "plan.json").read_bytes())
+    if plan.get("workflow", {}).get("mode") == "full":
+        packs.verify_handoff(folder, plan, doc)
     return doc
 
 
@@ -792,6 +822,11 @@ def main():
     stages = p.add_subparsers(dest="stage", required=True)
     prep = stages.add_parser("prepare", help="检查资格和基线，冻结独立派发材料")
     prep.add_argument("volume")
+    prep.add_argument(
+        "--manual",
+        action="store_true",
+        help="仅按明确要求改用集中主审；默认完整并行，路由取本仓库本机 indexy.proofreadRoutes",
+    )
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)
     prep.add_argument(
@@ -823,13 +858,15 @@ def main():
                 "--routes",
                 nargs=2,
                 metavar=("主编", "深编"),
-                help="按路由名生成混合任务；有发现的包并发独立增量复核，纯补查包由深编负责",
+                help="手动模式指定主编、深编；完整并行自动沿用准备时的路由",
             )
         elif stage == "join":
             cmd.add_argument(
                 "--repair", type=Path, help="按本轮冲突指纹一次返修并重验相关包"
             )
-            cmd.add_argument("--audit", help="按指定路由同步生成独立终审预查任务")
+            cmd.add_argument(
+                "--audit", help="手动模式指定预查路由；完整并行自动使用深编路由"
+            )
             cmd.add_argument(
                 "receipts",
                 type=Path,
@@ -944,7 +981,7 @@ def main():
             cmd.add_argument(
                 "--sweep",
                 action="store_true",
-                help="按初读主区间另列未展示正文，交独立补漏包",
+                help="按初读主区间另列未展示正文，交独立补漏包（完整并行自动开启）",
             )
             cmd.add_argument(
                 "--needles",
@@ -1099,6 +1136,9 @@ def main():
     budget = review.INLINE_BYTES
     try:
         with stage_result(folder, name, fingerprint):
+            stamp = folder / "plan.sha256"
+            if not stamp.is_file() or stamp.read_bytes() != fingerprint.encode():
+                raise ValueError("准备时的计划指纹缺失或漂移，不可更换模式、路由或材料")
             if (
                 (folder / "packs").exists()
                 and not (folder / "joined.json").exists()
@@ -1112,8 +1152,16 @@ def main():
                 return finish(folder, args.model, args.commit, full=args.full)
             sources = review.Sources()
             plan = frozen(folder, sources)
+            if plan["workflow"]["mode"] == "full":
+                joined = (folder / "joined.json").is_file()
+                if args.stage in ("check", "preview") and not joined:
+                    raise ValueError(
+                        "完整并行须先 pack、逐包交回并归并，不能直接集中审定"
+                    )
+                if args.stage == "collect" and joined:
+                    raise ValueError("已归并，不可重建收件索引")
             if args.stage == "pack":
-                return packs.pack(folder, plan, args.routes)
+                return packs.pack(folder, plan, args.routes, sources=sources)
             if args.stage == "seal":
                 return packs.seal(folder, plan, sources, args.number, audit=args.peer)
             if args.stage == "join":
@@ -1141,6 +1189,8 @@ def main():
                 and (folder / "joined.json").is_file()
             ):
                 doc = json.loads((folder / "preview.json").read_bytes())
+                if plan["workflow"]["mode"] == "full":
+                    packs.verify_handoff(folder, plan, doc)
                 if "audit_route" in doc:
                     ledger = folder / "audit/accepted.json"
                     if not ledger.is_file():

@@ -41,7 +41,7 @@ def make_packets(copy_repo, tmp_path, *options):
     rt.write(jp / rt.VOL / "text/page.xhtml", "誤字共有行け!!")
     rt.write(aligned / "S1_01/S1_01-02.xhtml", "\n誤字\n\n")
     rt.write(aligned / "S1_01/S1_01-03.xhtml", "\n行け!!\n\n")
-    rt.run(root, "prepare", rt.CODE, "--target-chars", "12")
+    rt.run(root, "prepare", rt.CODE, "--manual", "--target-chars", "12")
     [folder] = (root / ".triage/agent_proofread").iterdir()
     a, b = rt.receipts(folder)
     b["result"]["findings"] = [dict(a["result"]["findings"][0], file=second)]

@@ -138,6 +138,11 @@ class Progress:
 def load(folder, plan):
     raw = (folder / "review.json").read_bytes()
     index = json.loads(raw)
+    if (
+        plan.get("workflow", {}).get("mode") == "full"
+        and index.get("sweep") is not True
+    ):
+        raise ValueError("完整并行缺少包外补漏索引")
     ledger = folder / "progress.json"
     state = json.loads(ledger.read_bytes()) if ledger.exists() else None
     digest = sha(raw)

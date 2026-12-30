@@ -35,7 +35,7 @@
 
 - **同步上游**（index-X 推进 pin 起新轮并分流提交）：流程见 `.agents/skills/sync-triage/SKILL.md`。入口：`uv run python scripts/sync/run_all.py --sync`。
 - **阅读校对**（维护者阅读 Y 产物时记下的可疑词句）：流程见 `.agents/skills/proofreading/SKILL.md`。
-- **agent 通读校对**（子 agent 按章通读整卷 Y 产物找问题）：流程见 `.agents/skills/agent-proofread/SKILL.md`。入口：`uv run python scripts/agent_proofread/run.py prepare <卷>`。
+- **agent 通读校对**：`/agent-proofread <卷>` 默认完整并行，路由配置、执行条件及集中主审入口见 `.agents/skills/agent-proofread/SKILL.md`。脚本从 `uv run --locked python scripts/agent_proofread/run.py prepare <卷>` 开始。
 - **规则日文依据核查**（index-jp 资源更新后，全量生效规则回当前原文核查）：流程见 `.agents/skills/rule-jp-audit/SKILL.md`。入口：`uv run python scripts/rule_jp_audit.py units`。
 
 ## 提交信息
