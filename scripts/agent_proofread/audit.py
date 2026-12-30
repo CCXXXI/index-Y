@@ -4,6 +4,7 @@ import json
 import re
 from collections import defaultdict
 
+import jp_align
 from agent_proofread import audit_drafts, peer, plan_chunks, reports, review, sheet
 from agent_proofread.review import encode, reference, save, sha
 
@@ -334,13 +335,16 @@ def verify(folder, doc, token, *, show=False):
     _, first, _, issues, workers = sealed(folder, doc, token)
     final = {(r["path"], r["line"]): r["before"] for r in first["rows"]}
     final.update({(r["path"], r["line"]): r["after"] for r in doc["rows"]})
-    retained = [
-        r["id"]
-        for r in issues
-        if r["quote"] in final.get((r["path"], r["line"]), r["quote"])
+    remaining = [
+        r for r in issues if r["quote"] in final.get((r["path"], r["line"]), r["quote"])
     ]
+    retained = [r["id"] for r in remaining]
     if show:
         print(
-            f"预查 --audit {token}；终态仍含所引片段，须逐条 --retain 编号 理由：{', '.join(retained) or '无'}"
+            f"预查 --audit {token}；终态仍含所引片段，核实后保留才逐条 --retain 编号 理由：{', '.join(retained) or '无'}"
         )
+        if any(jp_align.vol_code(r["path"]) != doc["code"] for r in remaining):
+            print(
+                "卷外独立问题也须当轮核实，确认有误用 P@卷码 补正；不同题不是保留理由。"
+            )
     return workers, retained

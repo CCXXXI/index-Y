@@ -10,12 +10,12 @@ from test_proof_packs import make_packets, submit
 from test_proof_peer import sent
 
 
-def handoff(copy_repo, tmp_path):
+def handoff(copy_repo, tmp_path, *, extra=""):
     root, folder, packs = make_packets(
         copy_repo, tmp_path, "--routes", "editor", "deep"
     )
     logs = [
-        submit(root, folder, 1, "1\t错字错字\t正确文字\t誤字\t改叠用\n"),
+        submit(root, folder, 1, "1\t错字错字\t正确文字\t誤字\t改叠用\n" + extra),
         rt.run(root, "seal", folder, "1", "--peer"),
         submit(root, folder, 2, "2@02:2\t错字再\t首处修正\t誤字\t改错\n"),
         rt.run(root, "seal", folder, "2", "--peer"),
@@ -208,6 +208,31 @@ def test_select_frozen_drafts_and_recheck_joint_render(copy_repo, tmp_path):
     assert stats["artifact"]["audit_proposed"] == 6
     assert stats["artifact"]["audit_selectable"] == 4
     assert stats["artifact"]["audit_retained"] == 3
+
+
+def test_cross_volume_advice_is_resolved_in_the_same_round(copy_repo, tmp_path):
+    root, folder, audit = handoff(
+        copy_repo, tmp_path, extra="P@S1_02\t另\t他\t誤字\t称呼\n"
+    )
+    # 附带卷同一句还有另一处问题，不属于首版的修改区间。
+    rt.write(
+        audit / "01.tsv",
+        rt.text(audit, "01.tsv") + "S1_02-01:2\t卷\t誤字\t量词\t册\n",
+    )
+    log = deliver(root, folder, audit)
+    assert "卷外独立问题" in log and "V01:2" in log
+    assert "可选 新增 P@S1_02" in rt.text(audit, "report.md")
+    token = rt.sha(rt.text(audit, "accepted.json"))
+    initial = rt.sha(rt.text(folder, "preview.json"))
+    result = rt.run(
+        root, "preview", folder, "--since", initial, "--audit", token, "--take", "V01:2"
+    )
+    assert "卷外独立问题" not in result
+    assert "P@S1_02\t卷\t册" in rt.text(folder, "edits.tsv")
+    final = rt.sha(rt.text(folder, "preview.json"))
+    rt.run(root, "apply", folder, "--approve", final, "--audit", token)
+    page = "EPUB/【S1_02】测试/OEBPS/Text/S1_02-01_Test.xhtml"
+    assert "<p>他册</p>" in rt.text(root, page)
 
 
 def test_draft_checks_its_text_node_and_whole_corpus(tmp_path, monkeypatch):
