@@ -1,3 +1,4 @@
+import os
 import shutil
 from collections.abc import Callable
 from functools import cache
@@ -12,7 +13,13 @@ def copy_repo(tmp_path_factory: pytest.TempPathFactory):
 
     @cache
     def template(build: Callable[[Path], Path]) -> Path:
-        return build(tmp_path_factory.mktemp("template"))
+        # commit 返回后，后台维护仍可能在复制期间删除 .git/objects/maintenance.lock。
+        with pytest.MonkeyPatch.context() as patch:
+            index = int(os.environ.get("GIT_CONFIG_COUNT") or 0)
+            patch.setenv("GIT_CONFIG_COUNT", str(index + 1))
+            patch.setenv(f"GIT_CONFIG_KEY_{index}", "maintenance.auto")
+            patch.setenv(f"GIT_CONFIG_VALUE_{index}", "false")
+            return build(tmp_path_factory.mktemp("template"))
 
     def copy(build: Callable[[Path], Path], tmp_path: Path) -> Path:
         root = template(build)

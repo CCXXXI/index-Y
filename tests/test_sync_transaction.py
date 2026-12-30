@@ -121,6 +121,23 @@ def aligned_repo(copy_repo, tmp_path):
     return copy_repo(build_aligned_repo, tmp_path)
 
 
+def test_copy_repo_disables_auto_maintenance_only_during_build(
+    copy_repo, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "true")
+
+    def build(parent):
+        repo = build_repo(parent)
+        for root in (repo, repo / "index-X"):
+            assert git(root, "config", "--bool", "maintenance.auto").strip() == b"false"
+        return repo
+
+    repo = copy_repo(build, tmp_path)
+    assert git(repo, "config", "--bool", "maintenance.auto").strip() == b"true"
+
+
 def advance(repo, text="新词"):
     x = repo / "index-X"
     (x / CHAPTER).write_text(f"<p>{text}</p>\n", encoding="utf-8", newline="\n")
