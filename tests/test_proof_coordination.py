@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 from types import SimpleNamespace
 
+import pytest
 import test_proof_round as rt
 from test_proof_packs import ONE, TWO, make_packets, submit
 from test_proof_peer import sent
@@ -47,6 +48,7 @@ def test_preflight_delimits_fallback_paths_and_adjacent_final_lines(
     assert "邻 L1 <p>丙</p>" in packets["02"][0].decode()
 
 
+@pytest.mark.wsl_fast
 def test_shared_scope_is_atomic_and_does_not_silence_local_evidence(
     copy_repo, tmp_path
 ):
@@ -81,6 +83,7 @@ def test_shared_scope_is_atomic_and_does_not_silence_local_evidence(
     assert rt.sha(rt.text(packs, "conflicts.json")) in log
 
 
+@pytest.mark.wsl_fast
 def test_repair_frozen_group_and_roll_back_two_packages(copy_repo, tmp_path):
     root, folder, packs = make_packets(
         copy_repo, tmp_path, "--routes", "editor", "deep"
@@ -124,6 +127,7 @@ def test_repair_frozen_group_and_roll_back_two_packages(copy_repo, tmp_path):
     )
 
 
+@pytest.mark.wsl_fast
 def test_physical_overlap_requires_explicit_repair(copy_repo, tmp_path):
     root, folder, packs = make_packets(copy_repo, tmp_path)
     submit(root, folder, 1, ONE)
@@ -140,6 +144,7 @@ def test_physical_overlap_requires_explicit_repair(copy_repo, tmp_path):
     assert json.loads(rt.text(folder, "joined.json"))["lines"]["2"] == ["01:2", "02:2"]
 
 
+@pytest.mark.wsl_fast
 def test_preflight_requires_original_reads_and_final_arbitration(copy_repo, tmp_path):
     root, folder, packs = make_packets(
         copy_repo, tmp_path, "--routes", "editor", "deep"

@@ -50,6 +50,7 @@ def remote_tag_names(bare: Path) -> list[str]:
 
 
 @pytest.mark.parametrize("follow_tags", [True, False])
+@pytest.mark.wsl_fast
 def test_tag_push_only_publishes_target_tag(tmp_path: Path, follow_tags: bool) -> None:
     repo = init_repo(tmp_path / "repo")
     old = commit(repo, "old")
@@ -71,6 +72,7 @@ def test_tag_push_only_publishes_target_tag(tmp_path: Path, follow_tags: bool) -
     assert git(bare, "rev-parse", f"{tag}^{{commit}}") == head
 
 
+@pytest.mark.wsl_fast
 def test_tag_compares_fetched_main_not_stale_origin_main(tmp_path: Path) -> None:
     repo = init_repo(tmp_path / "repo")
     b = commit(repo, "b")

@@ -42,6 +42,7 @@ def init_repo(path: Path) -> None:
     git(path, "init", "-q")
 
 
+@pytest.mark.wsl_fast
 def test_repo_root_reuses_lookup_until_working_directory_changes(tmp_path, monkeypatch):
     root = tmp_path / "repo"
     x = root / "index-X"
@@ -112,6 +113,7 @@ def load_jp_check(base: Path, monkeypatch: pytest.MonkeyPatch, units=1):
 @pytest.mark.parametrize(
     "failure", ["missing", "empty", "partial", "no-files", "exception", "other-unit"]
 )
+@pytest.mark.wsl_fast
 def test_gate_requires_complete_alignment(tmp_path, monkeypatch, failure):
     root, check = load_jp_check(tmp_path, monkeypatch, 2 if failure == "partial" else 1)
     folder = root / "EPUB" / "【S1_01】fixture" / "OEBPS/Text"
@@ -134,6 +136,7 @@ def test_gate_requires_complete_alignment(tmp_path, monkeypatch, failure):
     assert check.main() == 1
 
 
+@pytest.mark.wsl_fast
 def test_sp_direct_lookup_and_gate_use_exact_named_chapters(tmp_path, monkeypatch):
     root, check = load_jp_check(tmp_path, monkeypatch)
     jp = check.jp_align
@@ -176,6 +179,7 @@ def test_sp_direct_lookup_and_gate_use_exact_named_chapters(tmp_path, monkeypatc
     assert check.main() == 1
 
 
+@pytest.mark.wsl_fast
 def test_assert_x_clean_rejects_untracked_epub_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -189,6 +193,7 @@ def test_assert_x_clean_rejects_untracked_epub_source(
         lib.assert_x_clean()
 
 
+@pytest.mark.wsl_fast
 def test_update_x_rejects_head_mismatch_before_render(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -227,6 +232,7 @@ def test_update_x_rejects_head_mismatch_before_render(
     assert not rendered
 
 
+@pytest.mark.wsl_fast
 def test_freshness_checks_full_tree_and_exposes_reusable_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -345,6 +351,7 @@ def test_stranded_rules_backup_blocks_finish_without_data_loss(
     assert calls == []
 
 
+@pytest.mark.wsl_fast
 def test_sync_with_stranded_rules_backup_is_rejected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -376,6 +383,7 @@ def test_sync_with_stranded_rules_backup_is_rejected(
 @pytest.mark.parametrize(
     "recognized_volume", [False, True], ids=["missing-volume", "zero-pairs"]
 )
+@pytest.mark.wsl_fast
 def test_jp_alignment_rejects_missing_pass_volume_and_zero_pairs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -390,6 +398,7 @@ def test_jp_alignment_rejects_missing_pass_volume_and_zero_pairs(
     assert "S1_01" in capsys.readouterr().out
 
 
+@pytest.mark.wsl_fast
 def test_jp_alignment_rejects_missing_numeric_unit_with_matched_sibling(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -406,6 +415,7 @@ def test_jp_alignment_rejects_missing_numeric_unit_with_matched_sibling(
     assert "S1_01-2" in capsys.readouterr().out
 
 
+@pytest.mark.wsl_fast
 def test_jp_alignment_allows_registered_numeric_absence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -419,6 +429,7 @@ def test_jp_alignment_allows_registered_numeric_absence(
     assert check.main() == 0
 
 
+@pytest.mark.wsl_fast
 def test_jp_alignment_uses_exact_unit_code_on_prefix_collision(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -443,6 +454,7 @@ def test_jp_alignment_uses_exact_unit_code_on_prefix_collision(
     assert correct.name in capsys.readouterr().out
 
 
+@pytest.mark.wsl_fast
 def test_jp_alignment_skips_unpaired_nonnumeric_unit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

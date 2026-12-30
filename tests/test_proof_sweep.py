@@ -41,6 +41,7 @@ def sweep(copy_repo, tmp_path):
     return root, folder
 
 
+@pytest.mark.wsl_fast
 def test_sweep_owns_only_missing_positions_and_keeps_context(sweep):
     root, folder = sweep
     frozen = rt.text(folder, "review.json")
@@ -64,6 +65,7 @@ def test_sweep_owns_only_missing_positions_and_keeps_context(sweep):
     assert not (folder / "edits.tsv").exists()
 
 
+@pytest.mark.wsl_fast
 def test_prepare_freezes_independent_batch_sizes(copy_repo, tmp_path):
     root = copy_repo(build, tmp_path)
     rounds = root / ".triage/agent_proofread"
@@ -157,6 +159,7 @@ def receipts(packs, output, roles=("主编", "增量复核", "包外补漏")):
     return result
 
 
+@pytest.mark.wsl_fast
 def test_peer_candidates_disjoint_only_and_approved(sweep):
     root, folder = sweep
     rt.run(root, "pack", folder, "--routes", "writer", "deep")
@@ -216,6 +219,7 @@ def test_peer_candidates_disjoint_only_and_approved(sweep):
     assert "外段新" in rt.text(root / "EPUB" / rt.VOL / "OEBPS/Text", rt.FILE)
 
 
+@pytest.mark.wsl_fast
 def test_joint_failure_keeps_writer_and_all_evidence(sweep):
     root, folder = sweep
     rt.run(root, "pack", folder, "--routes", "writer", "deep")

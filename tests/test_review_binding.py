@@ -101,6 +101,7 @@ def answer(triage, n=0, i=0, *, kind="ok", key=None):
     )
 
 
+@pytest.mark.wsl_fast
 def test_replan_cannot_cancel_escalation(review):
     sr, av, triage, _, _, prepare = review
     prepare(14)
@@ -153,6 +154,7 @@ def test_aggregate_checks_live_source_and_snapshot(review, change, monkeypatch):
     assert output.exists()
 
 
+@pytest.mark.wsl_fast
 def test_repair_prompt_and_dynamic_location(review):
     sr, _, triage, page, unit, prepare = review
     prepare()
@@ -316,6 +318,7 @@ def test_pending_reassignment_ignores_old_task_late_results(
     assert [item["id"] for item in suspect] == [13]
 
 
+@pytest.mark.wsl_fast
 def test_sampling_reassignment_late_old_results_cannot_fill_new_tasks(
     review, monkeypatch
 ):
@@ -462,6 +465,7 @@ def old_task_lines(triage, n, ids, key, kind="ok"):
 
 
 @pytest.mark.parametrize("late", ["none", "before", "after", "legacy"])
+@pytest.mark.wsl_fast
 def test_sampling_after_pending_never_revives_reassigned_answers(review, late):
     sr, av, triage, _, unit, prepare = review
     prepare(14)
@@ -543,6 +547,7 @@ def test_sampling_after_pending_never_revives_reassigned_answers(review, late):
     assert [item["id"] for item in suspect] == [sampled[-1]]
 
 
+@pytest.mark.wsl_fast
 def test_lost_latest_receipt_and_reused_number_late_keys_stay_stale(review):
     sr, av, triage, _, unit, prepare = review
     prepare(14)
@@ -605,6 +610,7 @@ def test_lost_latest_receipt_and_reused_number_late_keys_stay_stale(review):
     assert av.main() == 0
 
 
+@pytest.mark.wsl_fast
 def test_broken_task_repair_and_manual_review_keep_ownership(review):
     sr, av, triage, _, _, prepare = review
     prepare(14)
@@ -696,6 +702,7 @@ def test_damaged_ledger_does_not_authorize_old_receipts(review, bad):
     assert triage_files(triage) == before
 
 
+@pytest.mark.wsl_fast
 def test_interrupted_plan_dispatch_does_not_revive_old_answers(review, monkeypatch):
     sr, av, triage, _, unit, prepare = review
     prepare(14)

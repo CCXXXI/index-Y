@@ -25,6 +25,7 @@ def prepare(root):
     return folder, log
 
 
+@pytest.mark.wsl_fast
 def test_complete_by_default(project):
     folder, log = prepare(project)
     plan = json.loads(rt.text(folder, "plan.json"))
@@ -115,6 +116,7 @@ def test_complete_by_default(project):
     ]
 
 
+@pytest.mark.wsl_fast
 def test_freeze_before_first_receipt(project):
     folder, _ = prepare(project)
     original = rt.text(folder, "plan.json")
@@ -145,6 +147,7 @@ def test_freeze_before_first_receipt(project):
     rt.run(project, "pack", folder)
 
 
+@pytest.mark.wsl_fast
 def test_missing_routes_never_downgrade(project):
     for names in (None, "one", "same same", "one two three"):
         if names:
@@ -164,6 +167,7 @@ def test_missing_routes_never_downgrade(project):
     assert "editors" not in json.loads(rt.text(folder, "preview.json"))
 
 
+@pytest.mark.wsl_fast
 def test_complete_with_no_gaps_and_with_no_advice(copy_repo, tmp_path):
     root = copy_repo(rt.build_repo, tmp_path)
     routes(root, "writer deep")

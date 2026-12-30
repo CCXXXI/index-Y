@@ -72,6 +72,7 @@ def submit(root, folder, number, rows, *, error=None):
     return rt.run(root, "seal", folder, str(number), error=error)
 
 
+@pytest.mark.wsl_fast
 def test_packs_merge_sources_and_require_empty_packet(packets):
     root, folder, packs = packets
     rt.run(root, "lookup", folder, "--scan", "sheet", ".", error="尚未归并")
@@ -119,6 +120,7 @@ def test_packs_merge_sources_and_require_empty_packet(packets):
     assert "packs/*/edits.tsv" in spec["edits"]
 
 
+@pytest.mark.wsl_fast
 def test_packs_reject_wrong_owner_pending_drift_and_mixed_modes(packets):
     root, folder, packs = packets
     rt.run(root, "check", folder, "--done", "1", error="编辑包")
@@ -138,6 +140,7 @@ def test_packs_reject_wrong_owner_pending_drift_and_mixed_modes(packets):
     assert not (folder / "preview.json").exists()
 
 
+@pytest.mark.wsl_fast
 def test_packs_arbitrate_and_reseal_without_partial_state(packets):
     root, folder, packs = packets
     submit(root, folder, 1, ONE)
@@ -166,6 +169,7 @@ def test_packs_arbitrate_and_reseal_without_partial_state(packets):
     assert json.loads(rt.text(folder, "preview.json"))["accepted"] == 2
 
 
+@pytest.mark.wsl_fast
 def test_local_check_and_cross_packet_page_override(packets):
     root, folder, packs = packets
     error = submit(
@@ -185,6 +189,7 @@ def test_local_check_and_cross_packet_page_override(packets):
     assert not (folder / "edits.tsv").exists()
 
 
+@pytest.mark.wsl_fast
 def test_no_borrowed_prefill_or_duplicate_control(packets):
     root, folder, packs = packets
     submit(root, folder, 1, ONE + "!S1_01-03:2\n", error="预填不属于")
@@ -196,6 +201,7 @@ def test_no_borrowed_prefill_or_duplicate_control(packets):
     rt.run(root, "pack", folder, error="漂移")
 
 
+@pytest.mark.wsl_fast
 def test_neighbor_dependency_precedes_edit_and_cycle_stops(packets):
     root, folder, packs = packets
     # 先改第 3 行会让第 2 行的跨段前瞻失配；X 实际落点互不交叠。

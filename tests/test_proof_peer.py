@@ -37,6 +37,7 @@ def sent(packs, results):
     return records
 
 
+@pytest.mark.wsl_fast
 def test_mixed_self_repair_and_evidence(mixed_packets):
     root, folder, packs = mixed_packets
     rt.run(root, "pack", folder, "--routes", "other", "deep", error="漂移")
@@ -105,6 +106,7 @@ def test_mixed_self_repair_and_evidence(mixed_packets):
     rt.run(root, "stats", folder, error="编辑回执")
 
 
+@pytest.mark.wsl_fast
 def test_parallel_notes_survive_repair_and_delta(mixed_packets):
     root, folder, packs = mixed_packets
     rt.write(packs / "02/tips.tsv", TIPS + "02:2\t错字再\t誤字\t再字是否恰当\n")

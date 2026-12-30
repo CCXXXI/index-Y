@@ -188,6 +188,7 @@ def candidates(folder, *, reject=None):
     )
 
 
+@pytest.mark.wsl_fast
 def test_replay_round(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
@@ -296,6 +297,7 @@ def test_replay_round(repo):
     assert git(repo, "rev-parse", "HEAD") == before
 
 
+@pytest.mark.wsl_fast
 def test_incomplete_or_stale_delivery(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
@@ -323,6 +325,7 @@ def test_incomplete_or_stale_delivery(repo):
     assert not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_block_misplaced_evidence_and_drift(repo):
     folder = prepare(repo)
     path = folder / "wave.json"
@@ -346,6 +349,7 @@ def test_block_misplaced_evidence_and_drift(repo):
     assert git(repo, "status", "--porcelain") == "A  other.txt"
 
 
+@pytest.mark.wsl_fast
 def test_misalignment_requires_current_original_page(repo):
     # 行数相同不代表语义对齐。只允许以具体原文页纠正错行。
     write(
@@ -372,6 +376,7 @@ def test_misalignment_requires_current_original_page(repo):
     assert "text/page.xhtml" in report and "誤字" in report and "ずれ" not in report
 
 
+@pytest.mark.wsl_fast
 def test_unpaired_zero_findings_and_no_fake_fix(repo):
     # 本卷不按行对齐，别卷仍受全树门禁保护。
     manifest = repo.parent / "index-jp/.cache/bw_aligned/manifest.json"
@@ -420,6 +425,7 @@ def test_unpaired_zero_findings_and_no_fake_fix(repo):
     run(repo, "prepare", CODE, error="已通校")
 
 
+@pytest.mark.wsl_fast
 def test_explicit_bounds_replacement_and_interrupted_commit(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
@@ -487,6 +493,7 @@ def text(folder, name):
     return (folder / name).read_text(encoding="utf8")
 
 
+@pytest.mark.wsl_fast
 def test_indexed_evidence_keeps_reverse_only_hits_and_all_anchors(repo):
     folder = collect_wave(
         repo,
@@ -522,6 +529,7 @@ def test_indexed_evidence_keeps_reverse_only_hits_and_all_anchors(repo):
     run(repo, "lookup", folder, "誤字", error="未登记词")
 
 
+@pytest.mark.wsl_fast
 def test_batch_context_is_read_only_and_merges_windows(repo):
     folder = collect_wave(repo)
     original = {f: f.read_bytes() for f in folder.rglob("*") if f.is_file()}
@@ -556,6 +564,7 @@ def test_batch_context_is_read_only_and_merges_windows(repo):
 SOURCED = HEADER.rstrip("\n") + "\t来源\n"
 
 
+@pytest.mark.wsl_fast
 def test_source_links_follow_changed_quotes_not_whole_line(repo):
     folder = collect_wave(repo, more=[{"quote": "开头错字"}])
     dump(folder / "decisions.json", {"accept": [1, 2], "reject": {}})
@@ -598,6 +607,7 @@ def test_source_links_follow_changed_quotes_not_whole_line(repo):
     )
 
 
+@pytest.mark.wsl_fast
 def test_three_columns_leave_unexplained_hits_unassigned(repo):
     # 附带卷无直读，不能丢掉核实过的实际原文页。
     dump(
@@ -611,6 +621,7 @@ def test_three_columns_leave_unexplained_hits_unassigned(repo):
     assert "回查原文页 text/page.xhtml：誤字共有" in text(folder, "preview.md")
 
 
+@pytest.mark.wsl_fast
 def test_preview_flags_markup_changes_for_editor(repo):
     folder = collect_wave(repo)
     run(repo, "preview", folder)
@@ -627,6 +638,7 @@ def test_preview_flags_markup_changes_for_editor(repo):
     assert f"标记或 ruby 变化：{FILE}:2" in log and "<rt>读音" not in log
 
 
+@pytest.mark.wsl_fast
 def test_preview_since_compares_by_location_and_binds_review(repo):
     folder = collect_wave(repo)
     main = folder / "candidates/S1_01.tsv"
@@ -667,6 +679,7 @@ def test_preview_since_compares_by_location_and_binds_review(repo):
 
 
 @pytest.mark.parametrize("side", ["before", "after", "line", "rules"])
+@pytest.mark.wsl_fast
 def test_actual_git_lines_fail_closed_even_when_counts_and_hashes_match(repo, side):
     folder = collect_wave(repo)
     run(repo, "preview", folder)
@@ -685,6 +698,7 @@ def test_actual_git_lines_fail_closed_even_when_counts_and_hashes_match(repo, si
     assert not (folder / "applied.json").exists()
 
 
+@pytest.mark.wsl_fast
 def test_mixed_origin_cross_line_and_new_rule_table(repo):
     folder = collect_wave(repo, more=[{"quote": "旧词共用", "jp_evidence": "共有"}])
     dump(folder / "decisions.json", {"accept": [1, 2], "reject": {}})
@@ -707,6 +721,7 @@ def test_mixed_origin_cross_line_and_new_rule_table(repo):
     )
 
 
+@pytest.mark.wsl_fast
 def test_since_rejects_invalid_baseline_and_changed_collateral_original(repo):
     folder = collect_wave(repo)
     run(repo, "preview", folder)
@@ -727,6 +742,7 @@ def test_since_rejects_invalid_baseline_and_changed_collateral_original(repo):
 SHEET = "来源\t旧\t新\t引文\t理由\n"
 
 
+@pytest.mark.wsl_fast
 def test_edit_sheet_full_round_and_revision(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
@@ -777,6 +793,7 @@ def test_edit_sheet_full_round_and_revision(repo):
     assert "上报 2 项，采纳 1 项" in git(repo, "show", "-s", "--format=%b", "HEAD^")
 
 
+@pytest.mark.wsl_fast
 def test_retry_failed_changes_and_preview_together(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -858,6 +875,7 @@ def test_retry_failed_changes_and_preview_together(repo):
     run(repo, "apply", folder, "--approve", sha(old), error="指纹")
 
 
+@pytest.mark.wsl_fast
 def test_check_reports_multiple_independent_sheet_errors(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -876,6 +894,7 @@ def test_check_reports_multiple_independent_sheet_errors(repo):
     assert not (folder / "preview.json").exists()
 
 
+@pytest.mark.wsl_fast
 def test_check_reports_expansion_duplicate_and_overlap_in_same_revision(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -933,6 +952,7 @@ def test_check_reports_expansion_duplicate_and_overlap_in_same_revision(repo):
     run(repo, "check", folder, "--done", "1", "--preview")
 
 
+@pytest.mark.wsl_fast
 def test_query_merges_search_context_and_reuses_only_confirmed_evidence(repo):
     folder = collect_wave(repo, needles=["错字\t誤字\n"])
     args = ["--find", "旧字|开头|另卷|共用", "--around", "0"]
@@ -976,6 +996,7 @@ def test_query_merges_search_context_and_reuses_only_confirmed_evidence(repo):
     run(repo, "lookup", folder, "--all-volumes", error="--find")
 
 
+@pytest.mark.wsl_fast
 def test_next_returns_whole_unconfirmed_batches_and_does_not_acknowledge(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1009,6 +1030,7 @@ def test_next_returns_whole_unconfirmed_batches_and_does_not_acknowledge(repo):
     assert text(folder, "review.md") not in log
 
 
+@pytest.mark.wsl_fast
 def test_received_is_a_resumption_hint_not_review_or_acceptance(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1029,6 +1051,7 @@ def test_received_is_a_resumption_hint_not_review_or_acceptance(repo):
     assert "错字错字" not in run(repo, "lookup", folder, "错字")
 
 
+@pytest.mark.wsl_fast
 def test_scope_before_edit_and_advisories_do_not_approve_or_replace_preview(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1082,6 +1105,7 @@ def test_scope_before_edit_and_advisories_do_not_approve_or_replace_preview(repo
     )
 
 
+@pytest.mark.wsl_fast
 def test_recover_specific_rows_and_query_windows_without_marking_or_recursion(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1112,6 +1136,7 @@ def test_recover_specific_rows_and_query_windows_without_marking_or_recursion(re
     assert not (folder / "progress.json").exists()
 
 
+@pytest.mark.wsl_fast
 def test_scan_sheet_and_preview_by_physical_line_before_publication(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1199,6 +1224,7 @@ def test_scan_sheet_and_preview_by_physical_line_before_publication(repo):
     assert "旧版" not in out and not list(folder.glob("query-*.md"))
 
 
+@pytest.mark.wsl_fast
 def test_scan_spill_is_not_a_query_or_an_acknowledgement(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1226,6 +1252,7 @@ def test_scan_spill_is_not_a_query_or_an_acknowledgement(repo):
     )
 
 
+@pytest.mark.wsl_fast
 def test_next_budget_and_partial_resume_through_cli(repo):
     folder = prepare(repo)
     a, b = receipts(folder)
@@ -1249,6 +1276,7 @@ def test_next_budget_and_partial_resume_through_cli(repo):
     assert "共享邻文" in text(folder, "review.md")
 
 
+@pytest.mark.wsl_fast
 def test_check_index_locates_current_physical_rows_without_expanding_citations(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1277,6 +1305,7 @@ def test_check_index_locates_current_physical_rows_without_expanding_citations(r
     assert not (folder / "progress.json").exists()
 
 
+@pytest.mark.wsl_fast
 def test_checked_field_edits_are_bound_to_the_reviewed_sheet(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1331,6 +1360,7 @@ def test_checked_field_edits_are_bound_to_the_reviewed_sheet(repo):
     assert "错字\t新字\t原文「誤字」；订正。" in text(repo, f"rules/{VOL}.tsv")
 
 
+@pytest.mark.wsl_fast
 def test_edit_sheet_requires_explicit_complete_choices(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1357,6 +1387,7 @@ def test_edit_sheet_requires_explicit_complete_choices(repo):
     assert not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_collect_and_lookup_can_include_batch_queries(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1403,6 +1434,7 @@ def test_collect_and_lookup_can_include_batch_queries(repo):
     run(repo, "lookup", folder, error="查询词")
 
 
+@pytest.mark.wsl_fast
 def test_explicit_punctuation_selection_and_drift(repo):
     jp = repo.parent / "index-jp"
     file = Path("EPUB") / VOL / "OEBPS/Text" / FILE
@@ -1476,6 +1508,7 @@ def test_explicit_punctuation_selection_and_drift(repo):
     run(repo, "finish", folder, "--model", "editor", error="预览后输入")
 
 
+@pytest.mark.wsl_fast
 def test_position_edits_equal_explicit_and_bind_the_actual_hit(repo):
     jp = repo.parent / "index-jp"
     file = Path("EPUB") / VOL / "OEBPS/Text" / FILE
@@ -1533,6 +1566,7 @@ def test_position_edits_equal_explicit_and_bind_the_actual_hit(repo):
     assert "「先等一等，再出门。」" in text(repo, file)
 
 
+@pytest.mark.wsl_fast
 def test_check_partial_resume_and_confirmed_query_evidence(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1603,6 +1637,7 @@ def test_check_partial_resume_and_confirmed_query_evidence(repo):
     assert not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_same_report_shares_position_and_unseen_evidence_is_not_hidden(repo):
     folder = collect_wave(repo, needles=["共用\t共有\n"])
     log = run(repo, "lookup", folder, "共用", "--context", "S1_02-01:3")
@@ -1619,6 +1654,7 @@ def test_same_report_shares_position_and_unseen_evidence_is_not_hidden(repo):
     assert json.loads(text(folder, "preview.json"))["accepted"] == 1
 
 
+@pytest.mark.wsl_fast
 def test_partial_check_verifies_declared_volumes_without_cross_volume_scan(repo):
     folder = prepare(repo)
     wave = folder / "wave.json"
@@ -1643,6 +1679,7 @@ def test_partial_check_verifies_declared_volumes_without_cross_volume_scan(repo)
     assert not (folder / "preview.json").exists()
 
 
+@pytest.mark.wsl_fast
 def test_resume_keeps_all_lines_of_undecided_quote_visible(repo):
     folder = prepare(repo)
     a, b = receipts(folder)

@@ -121,6 +121,7 @@ def aligned_repo(copy_repo, tmp_path):
     return copy_repo(build_aligned_repo, tmp_path)
 
 
+@pytest.mark.wsl_fast
 def test_copy_repo_disables_auto_maintenance_only_during_build(
     copy_repo, tmp_path, monkeypatch
 ):
@@ -148,6 +149,7 @@ def advance(repo, text="新词"):
 
 
 @pytest.mark.parametrize("rename", [False, True])
+@pytest.mark.wsl_fast
 def test_hold_survives_unstaging_and_retry(aligned_repo: Path, rename: bool):
     repo = aligned_repo
     x = repo / "index-X"
@@ -183,6 +185,7 @@ def test_hold_survives_unstaging_and_retry(aligned_repo: Path, rename: bool):
 
 
 @pytest.mark.parametrize("failure", ["dirty-x", "jp", "jp-with-rules"])
+@pytest.mark.wsl_fast
 def test_finish_checks_actual_source_and_alignment(aligned_repo, failure):
     repo = aligned_repo
     git(repo, "config", "--local", "indexy.backupRepoId", "invalid")
@@ -210,6 +213,7 @@ def test_finish_checks_actual_source_and_alignment(aligned_repo, failure):
     assert pending == (rules.read_bytes(), (repo / CHAPTER).read_bytes())
 
 
+@pytest.mark.wsl_fast
 def test_offline_finish_preserves_annotated_material(aligned_repo):
     repo = aligned_repo
     rel = CHAPTER.removeprefix("EPUB/")
@@ -251,6 +255,7 @@ def test_offline_finish_preserves_annotated_material(aligned_repo):
     assert changes.read_bytes() == before
 
 
+@pytest.mark.wsl_fast
 def test_sync_rejects_reverse_before_checkout_and_accepts_annotated_tag(aligned_repo):
     repo = aligned_repo
     x = repo / "index-X"
@@ -287,6 +292,7 @@ def test_sync_rejects_reverse_before_checkout_and_accepts_annotated_tag(aligned_
     assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
 
 
+@pytest.mark.wsl_fast
 def test_finish_and_aggregate_reject_changed_source(aligned_repo):
     repo = aligned_repo
     start = git(repo, "rev-parse", "HEAD")
@@ -321,6 +327,7 @@ def test_finish_and_aggregate_reject_changed_source(aligned_repo):
         assert git(repo, "rev-parse", "HEAD") == start
 
 
+@pytest.mark.wsl_fast
 def test_rewrite_requires_verified_context_before_finish(aligned_repo):
     repo = aligned_repo
     x = repo / "index-X"
@@ -344,6 +351,7 @@ def test_rewrite_requires_verified_context_before_finish(aligned_repo):
 
 
 @pytest.mark.parametrize("kind", ["modify", "add-delete", "rename"])
+@pytest.mark.wsl_fast
 def test_finish_preserves_distinct_staged_rules(aligned_repo, kind):
     repo = aligned_repo
     advance(repo)
@@ -366,6 +374,7 @@ def test_finish_preserves_distinct_staged_rules(aligned_repo, kind):
     assert not (repo / ".triage/rules_backup").exists()
 
 
+@pytest.mark.wsl_fast
 def test_ignored_file_cannot_be_omitted_from_sync(aligned_repo):
     repo = aligned_repo
     x = repo / "index-X"
@@ -392,6 +401,7 @@ def test_ignored_file_cannot_be_omitted_from_sync(aligned_repo):
     assert result.returncode and "图.jpg" in result.stderr, result
 
 
+@pytest.mark.wsl_fast
 def test_direct_commit_requires_rendered_tree_and_alignment(aligned_repo):
     repo = aligned_repo
     before = git(repo, "rev-parse", "HEAD")
@@ -407,6 +417,7 @@ def test_direct_commit_requires_rendered_tree_and_alignment(aligned_repo):
     assert git(repo, "rev-parse", "HEAD") == before
 
 
+@pytest.mark.wsl_fast
 def test_archive_restores_orphaned_pins_and_extends_without_source_history(repo):
     x = repo / "index-X"
     first = git(x, "rev-parse", "HEAD").decode().strip()
@@ -443,6 +454,7 @@ def test_archive_restores_orphaned_pins_and_extends_without_source_history(repo)
     assert run(repo, "archive_x.py", "--verify", str(new)).returncode != 0
 
 
+@pytest.mark.wsl_fast
 def test_rewritten_base_rejects_rename_out_of_text(repo: Path):
     x = repo / "index-X"
     base = git(x, "rev-parse", "HEAD").decode().strip()
@@ -470,6 +482,7 @@ def backup(repo, monkeypatch):
     return backup_x, remote
 
 
+@pytest.mark.wsl_fast
 def test_backup_requires_explicit_push(backup):
     app, remote = backup
     with pytest.raises(SystemExit) as exc:
@@ -478,6 +491,7 @@ def test_backup_requires_explicit_push(backup):
     assert not git(remote, "for-each-ref")
 
 
+@pytest.mark.wsl_fast
 def test_standalone_backup_requires_configuration(repo):
     result = run(repo, "backup_x.py", "--push")
     assert result.returncode == 2 and "indexy.backupRepoId" in result.stderr, result
@@ -486,6 +500,7 @@ def test_standalone_backup_requires_configuration(repo):
 @pytest.mark.parametrize(
     "script,flag", [("run_all.py", "--f"), ("triage_text.py", "--c")]
 )
+@pytest.mark.wsl_fast
 def test_backup_capable_finish_requires_full_flag(aligned_repo, script, flag):
     repo = aligned_repo
     before = git(repo, "rev-parse", "HEAD")
@@ -497,6 +512,7 @@ def test_backup_capable_finish_requires_full_flag(aligned_repo, script, flag):
 
 
 @pytest.mark.parametrize("held", [False, True])
+@pytest.mark.wsl_fast
 def test_commit_backs_up_pins_only_on_advance(aligned_repo, held):
     repo = aligned_repo
     remote = repo.parent / "local backup.git"
@@ -541,6 +557,7 @@ def test_commit_backs_up_pins_only_on_advance(aligned_repo, held):
 
 
 @pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.wsl_fast
 def test_finish_reports_backup_failure_without_losing_sync(aligned_repo, deferred):
     repo = aligned_repo
     git(repo, "config", "--local", "indexy.backupRepoId", "invalid")
@@ -564,6 +581,7 @@ def test_finish_reports_backup_failure_without_losing_sync(aligned_repo, deferre
         assert not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_backup_bootstrap_increment_and_independent_restore(repo, backup, capsys):
     app, remote = backup
     x = repo / "index-X"
@@ -610,6 +628,7 @@ def test_backup_bootstrap_increment_and_independent_restore(repo, backup, capsys
     )
 
 
+@pytest.mark.wsl_fast
 def test_backup_race_cannot_move_even_fast_forward_or_partially_publish(
     repo, backup, monkeypatch
 ):
@@ -645,6 +664,7 @@ def test_backup_race_cannot_move_even_fast_forward_or_partially_publish(
 @pytest.mark.parametrize(
     "unsafe", ["private", "id", "fork", "actions", "owner", "archived"]
 )
+@pytest.mark.wsl_fast
 def test_backup_private_identity_guard(repo, monkeypatch, unsafe):
     monkeypatch.chdir(repo)
     monkeypatch.syspath_prepend(str(SYNC))

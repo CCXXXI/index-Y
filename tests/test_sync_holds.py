@@ -54,6 +54,7 @@ def commit_deferred(repo: Path, paths: list[str]) -> None:
 
 
 @pytest.mark.parametrize("reexport", [False, True])
+@pytest.mark.wsl_fast
 def test_pinback_hold_keeps_chapter_out_of_pure_commit(
     aligned_repo: Path, reexport: bool
 ):
@@ -95,6 +96,7 @@ def test_pinback_hold_keeps_chapter_out_of_pure_commit(
     commit_deferred(repo, ["rules/_common.tsv", CHAPTER])
 
 
+@pytest.mark.wsl_fast
 def test_stale_hold_still_pruned_when_no_rules_in_flight(aligned_repo: Path):
     repo = aligned_repo
     assert run(repo, "run_all.py").returncode == 0
@@ -125,6 +127,7 @@ def setup_renamed_upstream(repo: Path, edit_after_move: bool = True) -> str:
 
 
 @pytest.mark.parametrize("both", [False, True])
+@pytest.mark.wsl_fast
 def test_rename_hold_keeps_both_ends_across_finish_retry_and_rule_edit(
     aligned_repo: Path, both: bool
 ):
@@ -189,6 +192,7 @@ def test_rename_hold_keeps_both_ends_across_finish_retry_and_rule_edit(
 
 
 @pytest.mark.parametrize("after_pin", [False, True])
+@pytest.mark.wsl_fast
 def test_rename_survives_reexport_as_delete_and_add(
     aligned_repo: Path, after_pin: bool
 ):
@@ -218,6 +222,7 @@ def test_rename_survives_reexport_as_delete_and_add(
     commit_deferred(repo, ["rules/_common.tsv", DST])
 
 
+@pytest.mark.wsl_fast
 def test_pure_r_worktree_da_pairing_keeps_source(aligned_repo: Path):
     repo = aligned_repo
     target = setup_renamed_upstream(repo, edit_after_move=False)
@@ -255,6 +260,7 @@ def test_pure_r_worktree_da_pairing_keeps_source(aligned_repo: Path):
 
 
 @pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.wsl_fast
 def test_unpaired_da_keeps_independent_add_and_delete_independent(
     aligned_repo: Path, direct: bool
 ):
@@ -293,6 +299,7 @@ def test_unpaired_da_keeps_independent_add_and_delete_independent(
     assert in_head(repo, new_rel_path) and not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_explicit_pair_line_pairs_unrecognized_da_and_preserves_conflicts(
     aligned_repo: Path,
 ):
@@ -341,6 +348,7 @@ def test_explicit_pair_line_pairs_unrecognized_da_and_preserves_conflicts(
     assert git(repo, "rev-parse", "HEAD:index-X").decode().strip() == target
 
 
+@pytest.mark.wsl_fast
 def test_conflicting_explicit_pairs_do_not_delete_any_source(aligned_repo: Path):
     repo = aligned_repo
     x = repo / "index-X"

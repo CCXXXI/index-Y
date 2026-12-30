@@ -77,6 +77,7 @@ def verify_y_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, y_text: st
     return module
 
 
+@pytest.mark.wsl_fast
 def test_verify_y_rejects_stale_output_even_if_new_text_exists_elsewhere(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -86,6 +87,7 @@ def test_verify_y_rejects_stale_output_even_if_new_text_exists_elsewhere(
     assert exc_info.value.code != 0
 
 
+@pytest.mark.wsl_fast
 def test_verify_y_accepts_output_derived_from_current_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -93,6 +95,7 @@ def test_verify_y_accepts_output_derived_from_current_rules(
     assert module.main() == 0
 
 
+@pytest.mark.wsl_fast
 def test_verify_y_rejects_active_but_shadowed_candidate(tmp_path, monkeypatch):
     module = verify_y_fixture(tmp_path, monkeypatch, "<p>丁</p>")
     (module.RULES_DIR / "【S1_01】fixture.tsv").write_text(
@@ -102,6 +105,7 @@ def test_verify_y_rejects_active_but_shadowed_candidate(tmp_path, monkeypatch):
         module.main()
 
 
+@pytest.mark.wsl_fast
 def test_verify_y_rejects_matching_dirty_source(tmp_path, monkeypatch):
     module = verify_y_fixture(tmp_path, monkeypatch, "<p>改乙</p>")
     source = next((module.ROOT / "index-X/EPUB").rglob("*.xhtml"))
@@ -118,6 +122,7 @@ def test_verify_y_rejects_matching_dirty_source(tmp_path, monkeypatch):
     ],
     ids=["non-deletion-final-form", "deletion-original-hit"],
 )
+@pytest.mark.wsl_fast
 def test_verify_y_rejects_candidate_not_in_active_volume_rules(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

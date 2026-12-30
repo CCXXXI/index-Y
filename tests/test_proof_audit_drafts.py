@@ -48,6 +48,7 @@ def deliver(root, folder, audit):
     return rt.run(root, "audit", folder, path)
 
 
+@pytest.mark.wsl_fast
 def test_scan_sealed_advice_with_first_and_revised_previews(copy_repo, tmp_path):
     root, folder, audit = handoff(copy_repo, tmp_path)
     initial = rt.sha(rt.text(folder, "preview.json"))
@@ -103,6 +104,7 @@ def test_scan_sealed_advice_with_first_and_revised_previews(copy_repo, tmp_path)
         path.write_bytes(old)
 
 
+@pytest.mark.wsl_fast
 def test_select_frozen_drafts_and_recheck_joint_render(copy_repo, tmp_path):
     root, folder, audit = handoff(copy_repo, tmp_path)
     saved = {
@@ -210,6 +212,7 @@ def test_select_frozen_drafts_and_recheck_joint_render(copy_repo, tmp_path):
     assert stats["artifact"]["audit_retained"] == 3
 
 
+@pytest.mark.wsl_fast
 def test_cross_volume_advice_is_resolved_in_the_same_round(copy_repo, tmp_path):
     root, folder, audit = handoff(
         copy_repo, tmp_path, extra="P@S1_02\t另\t他\t誤字\t称呼\n"
@@ -289,6 +292,7 @@ def test_draft_checks_its_text_node_and_whole_corpus(tmp_path, monkeypatch):
     assert edited.decode() == rt.SHEET + "P@S1_01\t旧译结尾\t新译\t原文\t改译\n"
 
 
+@pytest.mark.wsl_fast
 def test_only_one_draft_per_field_and_no_rewriting_sealed_advice(
     copy_repo, tmp_path, monkeypatch
 ):

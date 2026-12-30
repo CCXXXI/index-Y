@@ -43,6 +43,7 @@ def apply_sparse_x(x: Path) -> None:
     git(x, "read-tree", "-mu", "HEAD")
 
 
+@pytest.mark.wsl_fast
 def test_control_sync_and_clean_rebuild(aligned_repo: Path, tmp_path: Path):
     advance(aligned_repo, "新词")
     assert run(aligned_repo, "run_all.py").returncode == 0
@@ -53,6 +54,7 @@ def test_control_sync_and_clean_rebuild(aligned_repo: Path, tmp_path: Path):
     assert clean_rebuild_status(aligned_repo, tmp_path, "rebuild") == ""
 
 
+@pytest.mark.wsl_fast
 def test_visible_inflight_rules_allowed(aligned_repo: Path):
     repo_path = aligned_repo
     extra = repo_path / "rules/旧卷.tsv"
@@ -68,6 +70,7 @@ def test_visible_inflight_rules_allowed(aligned_repo: Path):
     assert run(repo_path, "check_y_freshness.py").returncode == 0
 
 
+@pytest.mark.wsl_fast
 def test_ignored_new_rule_blocks_gates_and_commit_not_reproducible(
     aligned_repo: Path, tmp_path: Path
 ):
@@ -104,6 +107,7 @@ def test_ignored_new_rule_blocks_gates_and_commit_not_reproducible(
 
 
 @pytest.mark.parametrize("mode", ["skip-worktree", "assume-unchanged"])
+@pytest.mark.wsl_fast
 def test_hidden_rule_input_rejected(aligned_repo: Path, mode: str):
     repo_path = aligned_repo
     extra = repo_path / "rules/旧卷.tsv"
@@ -127,6 +131,7 @@ def test_hidden_rule_input_rejected(aligned_repo: Path, mode: str):
     assert checked.returncode != 0 and "旧卷.tsv" in combined(checked), checked
 
 
+@pytest.mark.wsl_fast
 def test_committed_mode_uses_committed_rules_not_local_tsv(aligned_repo: Path):
     repo_path = aligned_repo
     extra = repo_path / "rules/旧卷.tsv"
@@ -151,6 +156,7 @@ def test_committed_mode_uses_committed_rules_not_local_tsv(aligned_repo: Path):
     assert worktree.returncode != 0
 
 
+@pytest.mark.wsl_fast
 def test_sparse_x_new_image_rejected_and_commit_not_reproducible(
     aligned_repo: Path, tmp_path: Path
 ):
@@ -185,6 +191,7 @@ def test_sparse_x_new_image_rejected_and_commit_not_reproducible(
     assert clean_rebuild_status(repo_path, tmp_path, "rebuild-sparse") != ""
 
 
+@pytest.mark.wsl_fast
 def test_assume_unchanged_x_edit_rejected(aligned_repo: Path):
     repo_path = aligned_repo
     x = repo_path / "index-X"
@@ -200,6 +207,7 @@ def test_assume_unchanged_x_edit_rejected(aligned_repo: Path):
     assert checked.returncode != 0, checked
 
 
+@pytest.mark.wsl_fast
 def test_gitattributes_crlf_worktree_source_accepted(aligned_repo: Path):
     repo_path = aligned_repo
     x = repo_path / "index-X"
@@ -220,6 +228,7 @@ def test_gitattributes_crlf_worktree_source_accepted(aligned_repo: Path):
     assert checked.returncode == 0, combined(checked)
 
 
+@pytest.mark.wsl_fast
 def test_y_crlf_drift_rejected_and_committed_mode_ignores_local_edit(
     aligned_repo: Path,
 ):

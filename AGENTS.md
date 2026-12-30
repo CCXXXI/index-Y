@@ -29,7 +29,8 @@
 
 - 功能优先调用成熟库实现（如 argparse 解析命令行、colorama 输出颜色），不手写等价逻辑（如自行解析 sys.argv、拼 ANSI 转义序列）。
 - 增改 `scripts/` 后，提交前须跑全量 pytest、`uv run ruff format`、`uv run ruff check`、`uv run ty check`。
-- Windows 上默认从仓库根运行 `wsl.exe --shell-type login uv run --isolated --locked pytest`（WSL 内需安装 Linux 版 uv 和 Git）。直接测试当前工作树，保留 `--isolated` 以免覆盖 Windows 的 `.venv`。其他平台或无 WSL 时用 `uv run pytest`；涉及 Windows 特有行为时，另在 Windows 原生环境复测相关用例。
+- 全量入口：从仓库根运行 `uv run --locked python scripts/test.py`。Windows 有可用的 WSL（含 Linux 版 uv 和 Git）时，`wsl_fast` 组在 WSL 隔离环境中跑，其余在 Windows 原生跑；否则在当前平台跑全量。直接 `uv run pytest` 不分流，可指定用例在当前平台复测。
+- 新用例默认原生。只给两端多轮实测均明显受益、无需 Windows 特有行为的测试函数加 `@pytest.mark.wsl_fast`；参数化用例须所有参数都符合。涉及 Windows 特有行为的改动，仍须在 Windows 原生复测相关用例。
 
 ## 任务流程
 

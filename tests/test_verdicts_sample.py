@@ -980,6 +980,7 @@ def test_apply_rebuilds_unfinished_tasks_without_claiming_closure(
     assert "抽样审查闭环" not in capsys.readouterr().out
 
 
+@pytest.mark.wsl_fast
 def test_sample_auto_requires_matching_plan_and_current_judgments(
     tmp_path, monkeypatch, capsys
 ):
@@ -1115,6 +1116,7 @@ def test_sample_apply_completed_escalation_does_not_spin(
     assert task_snapshot(root) == before
 
 
+@pytest.mark.wsl_fast
 def test_lost_sample_plan_after_upgrade_never_resamples_or_autoreleases(
     tmp_path, monkeypatch
 ):

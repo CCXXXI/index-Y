@@ -23,6 +23,7 @@ def write_rule(repo: Path, body: str, name: str = "_common.tsv") -> Path:
     return path
 
 
+@pytest.mark.wsl_fast
 def test_export_tree_check_failure_preserves_hold_file(aligned_repo: Path):
     repo = aligned_repo
     x = repo / "index-X"
@@ -72,6 +73,7 @@ def test_export_tree_check_failure_preserves_hold_file(aligned_repo: Path):
     assert git(repo, "show", "HEAD:EPUB/旧卷/held.jpg") == b"held.jpg"
 
 
+@pytest.mark.wsl_fast
 def test_held_ignored_new_file_not_auto_committed_after_unignore(aligned_repo: Path):
     repo = aligned_repo
     x = repo / "index-X"
@@ -106,6 +108,7 @@ def test_held_ignored_new_file_not_auto_committed_after_unignore(aligned_repo: P
 
 
 @pytest.mark.parametrize("stage_name", ["rules_backup", "rules_backup.tmp"])
+@pytest.mark.wsl_fast
 def test_legacy_rules_backup_blocks_commit_finish_and_sync(aligned_repo, stage_name):
     repo = aligned_repo
     advance(repo)
@@ -131,6 +134,7 @@ def test_legacy_rules_backup_blocks_commit_finish_and_sync(aligned_repo, stage_n
         assert sole.read_text(encoding="utf-8") == "唯一备份内容\n"
 
 
+@pytest.mark.wsl_fast
 def test_staged_delete_with_worktree_file_conflict_rejected(aligned_repo: Path):
     repo = aligned_repo
     advance(repo)
@@ -149,6 +153,7 @@ def test_staged_delete_with_worktree_file_conflict_rejected(aligned_repo: Path):
     assert common.read_bytes() == disk_before
 
 
+@pytest.mark.wsl_fast
 def test_pure_staged_deletion_is_allowed_and_kept(aligned_repo: Path):
     repo = aligned_repo
     tracked = repo / "rules/旧卷.tsv"
@@ -174,6 +179,7 @@ def test_pure_staged_deletion_is_allowed_and_kept(aligned_repo: Path):
     assert "规则修正" in common.read_text(encoding="utf-8")
 
 
+@pytest.mark.wsl_fast
 def test_fully_staged_rules_stay_staged_and_out_of_pure_commit(aligned_repo: Path):
     repo = aligned_repo
     target = advance(repo)
@@ -204,6 +210,7 @@ def test_fully_staged_rules_stay_staged_and_out_of_pure_commit(aligned_repo: Pat
     assert not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_rules_edit_during_pure_commit_survives(aligned_repo: Path):
     repo = aligned_repo
     advance(repo)
@@ -237,6 +244,7 @@ def test_rules_edit_during_pure_commit_survives(aligned_repo: Path):
     assert not (repo / ".triage/rules_backup.tmp").exists()
 
 
+@pytest.mark.wsl_fast
 def test_hard_exit_before_pure_commit_leaves_rules_index_and_disk_intact(aligned_repo):
     repo = aligned_repo
     advance(repo)
@@ -278,6 +286,7 @@ def test_hard_exit_before_pure_commit_leaves_rules_index_and_disk_intact(aligned
     assert not git(repo, "ls-tree", "HEAD", "--", "rules/旧卷.tsv")
 
 
+@pytest.mark.wsl_fast
 def test_hard_exit_after_pure_commit_retry_is_idempotent(aligned_repo: Path):
     repo = aligned_repo
     target = advance(repo)
@@ -317,6 +326,7 @@ def test_hard_exit_after_pure_commit_retry_is_idempotent(aligned_repo: Path):
     assert git(repo, "ls-files", "-s", "--", "rules") == index_rules
 
 
+@pytest.mark.wsl_fast
 def test_dirty_rules_with_hold_retries_until_unheld(aligned_repo: Path):
     repo = aligned_repo
     x = repo / "index-X"
@@ -356,6 +366,7 @@ def test_dirty_rules_with_hold_retries_until_unheld(aligned_repo: Path):
     assert not git(repo, "status", "--porcelain")
 
 
+@pytest.mark.wsl_fast
 def test_deferred_rules_still_enforce_jp_gate_and_non_y_stray(aligned_repo: Path):
     repo = aligned_repo
     advance(repo)

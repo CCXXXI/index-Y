@@ -116,6 +116,7 @@ def test_x2y_import_does_not_require_x_or_rules(
 
 
 @pytest.mark.parametrize("dirty_kind", ["untracked", "tracked-dirty"])
+@pytest.mark.wsl_fast
 def test_x2y_rejects_dirty_x_before_creating_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dirty_kind: str
 ) -> None:
@@ -226,6 +227,7 @@ def import_proofread_overlap():
     return module
 
 
+@pytest.mark.wsl_fast
 def test_extract_pairs_reads_unicode_paths_with_quotepath_enabled(
     tmp_path: Path,
 ) -> None:
@@ -239,6 +241,7 @@ def test_extract_pairs_reads_unicode_paths_with_quotepath_enabled(
     ]
 
 
+@pytest.mark.wsl_fast
 def test_current_corpus_reads_unicode_ls_tree_paths(tmp_path: Path) -> None:
     repo, _ = make_overlap_repo(tmp_path)
     overlap = import_proofread_overlap()
@@ -275,6 +278,7 @@ def make_edit_repo(root: Path, name: str, old: str, new: str) -> tuple[Path, str
         ("甲与甲", "甲又与甲", "甲与丙", "不适用"),
     ],
 )
+@pytest.mark.wsl_fast
 def test_overlap_uses_positions_not_old_substrings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -308,6 +312,7 @@ def test_overlap_uses_positions_not_old_substrings(
 
 
 @pytest.mark.parametrize("kind", ["annotated", "lightweight", "unrelated"])
+@pytest.mark.wsl_fast
 def test_tag_checks_origin_without_fetching_tags(tmp_path, monkeypatch, kind):
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     repo, head = make_overlap_repo(tmp_path)
@@ -339,6 +344,7 @@ def test_tag_checks_origin_without_fetching_tags(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.parametrize("bookmark", [None, "local-bookmark", "v20261341T9033"])
+@pytest.mark.wsl_fast
 def test_tag_push_retry_succeeds_at_same_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bookmark: str | None
 ) -> None:
@@ -414,6 +420,7 @@ def test_tag_push_retry_succeeds_at_same_head(
     assert run_git(repo, "rev-parse", f"{push_attempts[-1]}^{{commit}}").strip() == head
 
 
+@pytest.mark.wsl_fast
 def test_deleted_file_keeps_its_own_identity(tmp_path: Path) -> None:
     repo, _ = make_overlap_repo(tmp_path)
     directory = repo / "EPUB" / VOLUME / "OEBPS/Text"

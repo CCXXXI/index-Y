@@ -28,5 +28,6 @@ exclude = ["index-X"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["wsl_fast: Windows 上可分流到 WSL 的实测高收益用例"]
 # 耗时集中的 Git 集成用例按小批次分发；局部调试可用 -n 0。
-addopts = "-n auto --maxprocesses=12 --maxschedchunk=1"
+addopts = "--strict-markers -n auto --maxprocesses=12 --maxschedchunk=1"
