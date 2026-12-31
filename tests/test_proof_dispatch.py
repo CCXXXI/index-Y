@@ -91,7 +91,6 @@ def receipt_for(
                 "file": name,
                 "line": lo,
                 "category": "错字",
-                "confidence": "高",
                 "issue": "错别字",
                 "jp_evidence": None,
                 "quote": "错字",
@@ -136,15 +135,15 @@ def test_new_paired_plan_compact_and_goal_contract(modules, monkeypatch, tmp_pat
     assert plan["paired"] is True
     full_schema = plan["output_schema"]
     finding_item = full_schema["properties"]["findings"]["items"]
-    assert set(finding_item["required"]) >= {
+    assert set(finding_item["required"]) == {
         "file",
         "line",
         "category",
         "quote",
         "issue",
         "jp_evidence",
-        "confidence",
     }
+    assert set(finding_item["properties"]) == {*finding_item["required"], "suggestion"}
     template = plan_chunks.TEMPLATE.read_text(encoding="utf-8")
     assert plan["template"] == sha(template.strip())
 
@@ -155,6 +154,11 @@ def test_new_paired_plan_compact_and_goal_contract(modules, monkeypatch, tmp_pat
         jsonschema.Draft202012Validator.check_schema(transport)
         assert transport != full_schema
         assert transport["required"] == ["findings", "stats"]
+        assert (
+            transport["properties"]["findings"]["items"]["required"]
+            == finding_item["required"]
+        )
+        assert "不读 index-X" in task["goal"] and "--side y" in task["goal"]
         assert compact(transport) < compact(full_schema)
         # 传输 schema 本身有效且可校验一份最小合法结果。
         jsonschema.validate({"findings": [], "stats": {"note": ""}}, transport)
@@ -247,6 +251,7 @@ def test_new_unpaired_goal_has_abs_paths_and_line_ranges(
         assert "context" not in task
         assert "\\" not in task["goal"]
         assert "第 " in task["goal"] and " 行" in task["goal"]
+        assert "不读 index-X" in task["goal"] and "--side y" in task["goal"]
         for name, lo, hi in parts:
             p = (text_dir / name).resolve().as_posix()
             assert f"{p} 第 {lo}-{hi} 行" in task["goal"]
@@ -350,12 +355,15 @@ def test_validate_new_plan_uses_full_schema_and_keeps_all_checks(
 
     assert review.validate(folder, plan, copy.deepcopy(base)) == 1
 
-    # 1. 能过精简传输 schema、但缺完整 schema 必填字段的结果必须被 collect 拒绝。
+    # 缺项在传输时拦截；能过传输的枚举错误仍须被 collect 拒绝。
     bad_full = copy.deepcopy(base)
-    bad_finding = copy.deepcopy(bad_full["result"]["findings"][0])
-    for key in ("category", "issue", "confidence", "jp_evidence"):
-        bad_finding.pop(key)
-    bad_full["result"]["findings"] = [bad_finding]
+    del bad_full["result"]["findings"][0]["issue"]
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad_full["result"], bad_full["task"]["output_schema"])
+    with pytest.raises(ValueError, match="schema"):
+        review.validate(folder, plan, bad_full)
+    bad_full = copy.deepcopy(base)
+    bad_full["result"]["findings"][0]["category"] = "未知"
     jsonschema.validate(bad_full["result"], bad_full["task"]["output_schema"])
     with pytest.raises(ValueError, match="schema"):
         review.validate(folder, plan, bad_full)
@@ -376,6 +384,10 @@ def test_validate_new_plan_uses_full_schema_and_keeps_all_checks(
     mutations = [
         (lambda r: r.update(instructions=[]), "模板"),
         (lambda r: r.update(reads={}), "阅读覆盖"),
+        (
+            lambda r: r["reads"].update({"C:\\repo\\index-X\\docs\\rulings.md": []}),
+            "初读越界",
+        ),
         (lambda r: r["result"]["findings"][0].update(line=9999), "主区间"),
         (
             lambda r: r["result"]["findings"][0].update(

@@ -46,6 +46,9 @@ WRAPPER_SUFFIXES = (
 
 CHUNK_DIR = ROOT / ".triage" / "proofread_chunks"
 TEMPLATE = ROOT / ".agents/skills/agent-proofread/templates/chapter-agent-prompt.md"
+READER_SCOPE = (
+    "初读只用本块、Y 和日文；不读 index-X（含规范）、其他包或回执；定位器仅 --side y。"
+)
 DEFAULT_BATCH_KIB = {"review": 20, "sweep": 24, "audit": 64}
 
 
@@ -324,20 +327,21 @@ def make_plan(
             if strip_cn(text) and (path.name, line) not in covered:
                 raise ValueError(f"遗漏正文：{path.name}:{line}")
 
-    # 传输只检查外层结构；完整验收约束从实读模板提取，与子任务共用同一来源。
+    # 传输即检查每条发现的必填项；类型细节、枚举和引文仍按完整契约验收。
     template = TEMPLATE.read_text(encoding="utf-8")
     m = re.search(r"【output_schema】[^\n]*\n(\{.*?\})\s*$", template, flags=re.DOTALL)
     if not m:
         sys.exit("模板【output_schema】节提取失败，请检查模板尾部格式")
     schema = json.loads(m.group(1))
-    transport = {
-        "type": schema["type"],
-        "required": schema["required"],
-        "properties": {
-            k: {field: v[field] for field in ("type", "required") if field in v}
-            for k, v in schema["properties"].items()
-        },
-    }
+
+    def shape(node):
+        result = {k: node[k] for k in ("type", "required") if k in node}
+        if "items" in node:
+            result["items"] = shape(node["items"])
+        return result
+
+    transport = shape(schema)
+    transport["properties"] = {k: shape(v) for k, v in schema["properties"].items()}
     option = (
         {"option": workflow["routes"][0]}
         if workflow and workflow["mode"] == "full"
@@ -356,7 +360,10 @@ def make_plan(
         "materials": materials,
         "template": hashlib.sha256(template.strip().encode()).hexdigest(),
         "output_schema": schema,
-        "tasks": [{**option, "goal": g, "output_schema": transport} for g in goals],
+        "tasks": [
+            {**option, "goal": READER_SCOPE + g, "output_schema": transport}
+            for g in goals
+        ],
     }
 
 

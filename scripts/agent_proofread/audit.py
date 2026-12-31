@@ -1,8 +1,10 @@
-"""归并首稿的独立终审预查。证据按位置归属，不向编辑表自动写回。"""
+"""归并首版预查与一次性增量终审。只收意见，不改表。"""
 
 import json
 import re
+import tempfile
 from collections import defaultdict
+from pathlib import Path
 
 import jp_align
 from agent_proofread import audit_drafts, peer, plan_chunks, reports, review, sheet
@@ -10,6 +12,8 @@ from agent_proofread.review import encode, reference, save, sha
 
 TEMPLATE = peer.TEMPLATE.with_name("audit.md")
 HEADER = "位置\t首版终态\t引文\t问题"
+LATE_HEADER = "位置\t送审终态\t引文\t问题"
+ROLES = {"audit": "终审预查", "recheck": "增量终审"}
 
 
 def targets(plan, doc, findings, sources):
@@ -49,6 +53,10 @@ def targets(plan, doc, findings, sources):
                 extras[key].append(f"规则 {rid}：{'；'.join(risks)}")
     for key, messages in extras.items():
         entries[key] = "\n".join([entries.get(key, ""), *messages]).strip()
+    return blocks_for(entries, current, sources)
+
+
+def blocks_for(entries, current, sources):
     positions = {}
     blocks = []
     for path, n in sorted(entries):
@@ -72,9 +80,60 @@ def targets(plan, doc, findings, sources):
     return current, blocks, positions
 
 
-def build(folder, plan, doc, token, findings, sources):
-    current, blocks, positions = targets(plan, doc, findings, sources)
-    template = TEMPLATE.read_text(encoding="utf8")
+def own_neighbors(plan, neighbors, positions, owned, sources):
+    """只分配本来就会展示的卷外邻行。原有主位置优先，跨包邻行归首次展示包。"""
+    for path, n in neighbors:
+        if path.partition("/")[0] == plan["vol"]:
+            continue
+        ref = reference(path, n)
+        if ref in positions:
+            if positions[ref][:2] != (path, n):
+                raise ValueError(f"终审预查位置重名：{ref}")
+            continue
+        xs, ys, jp = sources.lines(path)
+        final, original = ys[n - 1], jp[n - 1] if jp else None
+        owned[ref] = positions[ref] = (path, n, final, original)
+        x = f"X {xs[n - 1]}\n" if xs[n - 1] != final else ""
+        neighbors[path, n] = (
+            f"* {ref}\t卷外邻行（未改）\n{x}+ {final}\nJP {original or '无同行直读'}"
+        )
+
+
+def risks(first, doc):
+    """始终比较归并首版，不用最近一次 --since。机械排除不按关键词猜语义。"""
+    old, new = reports.locations(first), reports.locations(doc)
+    strip = str.maketrans("", "", "？！")
+    for key in sorted(old.keys() | new.keys()):
+        before = old[key][0]["after"] if key in old else new[key][0]["before"]
+        after = new[key][0]["after"] if key in new else old[key][0]["before"]
+        if before == after:
+            continue
+        if before.translate(strip) == after.translate(strip) and reports.markup(
+            before
+        ) == reports.markup(after):
+            continue
+        yield key, before
+
+
+def changed_targets(first, doc, sources):
+    current = reports.locations(doc)
+    entries = {}
+    for key, previous in risks(first, doc):
+        body = reports.entry(current[key]) if key in current else "撤销首版修订"
+        entries[key] = f"{body}\n首版 {previous}"
+    return blocks_for(entries, current, sources)
+
+
+def build(folder, plan, doc, token, findings, sources, *, first=None):
+    if first is None:
+        stage = "audit"
+        current, blocks, positions = targets(plan, doc, findings, sources)
+    else:
+        stage = "recheck"
+        current, blocks, positions = changed_targets(first, doc, sources)
+    template = (
+        TEMPLATE if first is None else TEMPLATE.with_name("recheck.md")
+    ).read_text(encoding="utf8")
     tasks, batches, packets = [], {}, {}
     for i, group in enumerate(
         review.split_blocks(
@@ -86,23 +145,30 @@ def build(folder, plan, doc, token, findings, sources):
             continue
         name = f"{i:02}"
         entries = {key: text for text, key, _ in group}
-        entries.update(reports.neighborhood(entries.keys(), current, sources))
+        owned = {ref: positions[ref] for _, _, ref in group}
+        neighbors = reports.neighborhood(entries.keys(), current, sources)
+        if first is None:
+            own_neighbors(plan, neighbors, positions, owned, sources)
+        entries.update(neighbors)
         header = template.format(
             number=name,
             directory=folder.relative_to(review.ROOT).as_posix(),
             token=token,
         )
         raw = reports.grouped(header, entries)
-        packets[name] = raw, {ref: positions[ref] for _, _, ref in group}
+        packets[name] = raw, owned
         batches[name] = sha(raw)
-        path = folder / "audit" / f"{name}.md"
+        path = folder / stage / f"{name}.md"
         tasks.append(
             {
                 "option": doc["audit_route"],
-                "goal": f"终审预查：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
+                "goal": f"{ROLES[stage]}：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
             }
         )
-    return {"preview": token, "tasks": tasks, "batches": batches}, packets
+    manifest = {"preview": token, "tasks": tasks, "batches": batches}
+    if first is not None:
+        manifest["audit"] = sha((folder / "audit/accepted.json").read_bytes())
+    return manifest, packets
 
 
 def prepare(folder, stage, plan, sources):
@@ -112,26 +178,32 @@ def prepare(folder, stage, plan, sources):
         folder, plan, json.loads(raw), sha(raw), findings, sources
     )
     root = stage / "audit"
-    root.mkdir()
-    save(root / "plan.json", encode(manifest))
+    write_packets(root, manifest, packets, HEADER)
     # 预查意见对应首版的表行号和终态，后续预览会覆盖 preview.md。
     save(root / "first.md", (stage / "preview.md").read_bytes())
+
+
+def write_packets(root, manifest, packets, header):
+    root.mkdir()
+    save(root / "plan.json", encode(manifest))
     for name, (body, _) in packets.items():
         save(root / f"{name}.md", body)
-        save(root / f"{name}.tsv", (HEADER + "\n").encode())
+        save(root / f"{name}.tsv", (header + "\n").encode())
 
 
-def guide(folder):
-    path = folder / "audit/plan.json"
+def guide(folder, stage="audit"):
+    path = folder / stage / "plan.json"
     tasks = json.loads(path.read_bytes())["tasks"]
     print(
-        f"终审预查 {len(tasks)} 包：按 {path} 的 tasks 派发；可同时审读 preview.md。收齐前不改表。"
+        f"{ROLES[stage]} {len(tasks)} 包：按 {path} 的 tasks 派发；可同时审读预览。收齐前不改表。"
     )
     for task in tasks:
         print(json.dumps(task, ensure_ascii=False))
 
 
 def notes(root, name, packet):
+    late = root.name == "recheck"
+    header = LATE_HEADER if late else HEADER
     material, positions = packet
     path = root / f"{name}.md"
     draft = root / f"{name}.tsv"
@@ -143,13 +215,15 @@ def notes(root, name, packet):
         raise ValueError(f"预查包 {name} 材料漂移")
     raw = draft.read_bytes()
     lines = raw.decode("utf-8-sig").splitlines()
-    if not lines or lines[0] != HEADER or len(set(lines)) != len(lines):
-        raise ValueError(f"{draft.name} 表头应为 {HEADER}，不得重复行")
+    if not lines or lines[0] != header or len(set(lines)) != len(lines):
+        raise ValueError(f"{draft.name} 表头应为 {header}，不得重复行")
     issues = []
 
     def parse(i, line):
-        address = f"V{name}:{i}"
+        address = f"{'R' if late else 'V'}{name}:{i}"
         fields = line.split("\t")
+        if late and len(fields) != 4:
+            raise ValueError(f"{address} 增量终审只收四列意见")
         if len(fields) not in (4, 5) or not all(s.strip() for s in fields):
             raise ValueError(f"{address} 须四列非空，可加第五列实值新译")
         ref, quote, cite, issue, *new = fields
@@ -186,11 +260,38 @@ def materials(folder, plan, sources, doc, token):
     return manifest, packets
 
 
-def collect(folder, plan, sources, doc, token, number, receipts):
-    root = folder / "audit"
+def collect(
+    folder, plan, sources, doc, token, number, receipts, *, stage="audit", start=False
+):
+    root = folder / stage
     if (root / "accepted.json").exists():
-        raise ValueError("预查已经收齐")
-    manifest, packets = materials(folder, plan, sources, doc, token)
+        raise ValueError(f"{ROLES[stage]}已经收齐")
+    prior = []
+    if stage == "audit":
+        manifest, packets = materials(folder, plan, sources, doc, token)
+    else:
+        if root.resolve() != root:
+            raise ValueError("增量终审目录越界")
+        digest = sha((folder / "audit/accepted.json").read_bytes())
+        initial, first, _, _, prior = sealed(folder, doc, digest)
+        reports.snapshot(folder, initial, doc["identity"])
+        manifest, packets = build(folder, plan, doc, token, [], sources, first=first)
+        if not packets:
+            raise ValueError("没有须独立复核的增量，无需 recheck")
+        if start and not root.exists():
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                staged = Path(tmp) / stage
+                write_packets(staged, manifest, packets, LATE_HEADER)
+                staged.rename(root)
+        if not root.is_dir() or (root / "plan.json").read_bytes() != encode(manifest):
+            raise ValueError(
+                "先 recheck D --start 当前预览指纹；已启动的送审版不得变化"
+            )
+        if start:
+            for name, (body, _) in packets.items():
+                if (root / f"{name}.md").read_bytes() != body:
+                    raise ValueError("增量终审材料漂移")
+            return guide(folder, stage)
     if number is not None:
         name = f"{number:02}"
         if name not in packets or receipts:
@@ -200,11 +301,14 @@ def collect(folder, plan, sources, doc, token, number, receipts):
         return
     owners = {
         r["id"]
-        for r in json.loads((folder / "accepted.json").read_bytes()) + doc["editors"]
+        for r in json.loads((folder / "accepted.json").read_bytes())
+        + doc["editors"]
+        + prior
     }
-    records = peer.ordered_receipts(receipts, manifest["tasks"], owners, "预查")
+    records = peer.ordered_receipts(receipts, manifest["tasks"], owners, ROLES[stage])
     issues = read_issues(root, packets, records)
-    audit_drafts.assess(folder, plan, sources, doc, issues)
+    if stage == "audit":
+        audit_drafts.assess(folder, plan, sources, doc, issues)
     data = encode(
         {
             "manifest": sha(encode(manifest)),
@@ -212,11 +316,18 @@ def collect(folder, plan, sources, doc, token, number, receipts):
             "issues": issues,
         }
     )
-    report = render(token, sha(data), issues)
+    report = render(token, sha(data), issues, stage=stage)
     save(root / "report.md", report)
     save(root / "accepted.json", data)
     review.guide(root / "report.md", report.decode())
     print(f"已验收 {len(records)} 包，{len(issues)} 项；完整审读报告，逐项仲裁。")
+    if stage == "recheck":
+        verify(folder, doc, digest, show=True)
+        verify(folder, doc, sha(data), show=True, stage=stage)
+        print(
+            f"仲裁后如有改动须重新预览，不再派发。若未改稿，确认后 apply {folder} --approve {token} --audit {digest} --recheck {sha(data)}"
+        )
+        return
     print(
         f"合并回查：lookup {folder} --scan preview,sheet 正则 --scan audit 编号 --around 0"
     )
@@ -257,8 +368,10 @@ def select(folder, plan, sources, doc, initial, token, ids):
     return audit_drafts.select(folder, sources, doc, issues, ids)
 
 
-def render(initial, token, issues):
-    lines = [f"# 首版 {initial} 预查 {token}；逐项终审，改过旧引不等于解决。"]
+def render(initial, token, issues, *, stage="audit"):
+    label = "首版" if stage == "audit" else "送审版"
+    kind = "预查" if stage == "audit" else ROLES[stage]
+    lines = [f"# {label} {initial} {kind} {token}；逐项终审，改过旧引不等于解决。"]
     for row in issues:
         text = f"{row['id']} {reference(row['path'], row['line'])} {row['quote']}"
         if "new" in row:
@@ -277,11 +390,11 @@ def render(initial, token, issues):
     return ("\n".join(lines) + "\n").encode()
 
 
-def sealed(folder, doc, token):
+def sealed(folder, doc, token, *, stage="audit"):
     """一次验收归并首版、预查报告与逐包交件，回查也只取已封存的意见。"""
     if "audit_route" not in doc:
         raise ValueError("本轮无预查")
-    root = folder / "audit"
+    root = folder / stage
     path = root / "accepted.json"
     if (
         not path.is_file()
@@ -289,7 +402,7 @@ def sealed(folder, doc, token):
         or sha(raw := path.read_bytes()) != token
     ):
         raise ValueError(
-            "预查未收齐或指纹不符，请先 audit 并在 apply 加 --audit 已审指纹"
+            f"{ROLES[stage]}未收齐或指纹不符，请先 {stage} 并在 apply 加 --{stage} 已审指纹"
         )
     data = json.loads(raw)
     raw = (root / "plan.json").read_bytes()
@@ -299,7 +412,12 @@ def sealed(folder, doc, token):
     if (
         sha(raw) != data["manifest"]
         or not re.fullmatch("[0-9a-f]{64}", initial)
-        or report != render(initial, token, data["issues"])
+        or report != render(initial, token, data["issues"], stage=stage)
+        or (
+            stage == "recheck"
+            and manifest.get("audit")
+            != sha((folder / "audit/accepted.json").read_bytes())
+        )
     ):
         raise ValueError("预查计划或报告漂移")
     raw = (folder / "previews" / f"{initial}.json").read_bytes()
@@ -308,31 +426,55 @@ def sealed(folder, doc, token):
     first = json.loads(raw)
     if any(first[k] != doc[k] for k in ("identity", "receipts", "audit_route")):
         raise ValueError("预查不属于本轮")
-    workers = []
-    for rec, (name, digest) in zip(
-        data["records"], manifest["batches"].items(), strict=True
+    workers, submitted = [], []
+    prefix = "R" if stage == "recheck" else "V"
+    for rec, task, (name, digest) in zip(
+        data["records"], manifest["tasks"], manifest["batches"].items(), strict=True
     ):
         material = (root / f"{name}.md").read_bytes()
-        seal = sha(encode([digest, sha((root / f"{name}.tsv").read_bytes())]))
-        if sha(material) != digest or rec["result"] != {"seal": seal}:
-            raise ValueError(f"预查包 {name} 交件漂移")
+        tsv = (root / f"{name}.tsv").read_bytes()
+        seal = sha(encode([digest, sha(tsv)]))
+        if (
+            rec["task"] != task
+            or sha(material) != digest
+            or rec["result"] != {"seal": seal}
+        ):
+            raise ValueError(f"{ROLES[stage]}包 {name} 交件漂移")
+        submitted.extend(
+            (f"{prefix}{name}:{i}", line.split("\t"))
+            for i, line in enumerate(tsv.decode("utf-8-sig").splitlines()[1:], 2)
+        )
         workers.append(
             {
                 "packet": name,
-                "role": "终审预查",
+                "role": ROLES[stage],
                 "id": rec["id"],
                 "model": rec["model"],
                 "reworked": False,
             }
         )
+    # 报告可以从汇总重算；还须对拍逐包原稿，免得漏掉本应逐项裁决的意见。
+    recorded = []
+    for row in data["issues"]:
+        fields = [
+            reference(row["path"], row["line"]),
+            row["quote"],
+            row["cite"],
+            row["issue"],
+        ]
+        if "new" in row:
+            fields.append(row["new"])
+        recorded.append((row["id"], fields))
+    if sorted(submitted) != sorted(recorded):
+        raise ValueError(f"{ROLES[stage]}意见与交件不符")
     return initial, first, report, data["issues"], workers
 
 
-def verify(folder, doc, token, *, show=False):
+def verify(folder, doc, token, *, show=False, stage="audit"):
     """应用、登记与历史统计使用同一套封存证据，不从当前工作树猜旧译。"""
     if "audit_route" not in doc and token is None:
         return [], []
-    _, first, _, issues, workers = sealed(folder, doc, token)
+    _, first, _, issues, workers = sealed(folder, doc, token, stage=stage)
     final = {(r["path"], r["line"]): r["before"] for r in first["rows"]}
     final.update({(r["path"], r["line"]): r["after"] for r in doc["rows"]})
     remaining = [
@@ -341,10 +483,34 @@ def verify(folder, doc, token, *, show=False):
     retained = [r["id"] for r in remaining]
     if show:
         print(
-            f"预查 --audit {token}；终态仍含所引片段，核实后保留才逐条 --retain 编号 理由：{', '.join(retained) or '无'}"
+            f"{ROLES[stage]} --{stage} {token}；终态仍含所引片段，核实后保留才逐条 --retain 编号 理由：{', '.join(retained) or '无'}"
         )
         if any(jp_align.vol_code(r["path"]) != doc["code"] for r in remaining):
             print(
                 "卷外独立问题也须当轮核实，确认有误用 P@卷码 补正；不同题不是保留理由。"
             )
+    return workers, retained
+
+
+def comparison(folder, doc, stage):
+    manifest = json.loads((folder / stage / "plan.json").read_bytes())
+    return reports.archived(folder, manifest["preview"], doc["identity"])
+
+
+def verify_round(folder, doc, token, late, *, require=False):
+    workers, retained = verify(folder, doc, token)
+    if late is not None or "recheck" in doc or (folder / "recheck").exists():
+        if not late or doc.get("recheck", late) != late:
+            raise ValueError(
+                "增量终审未收齐或指纹不符，请在 apply 加 --recheck 已审指纹"
+            )
+        more, remaining = verify(folder, doc, late, stage="recheck")
+        if "recheck" not in doc and comparison(folder, doc, "recheck") != doc:
+            raise ValueError("并非本次送审版，须在 recheck 收齐后重新预览")
+        workers.extend(more)
+        retained.extend(remaining)
+    elif require and any(risks(comparison(folder, doc, "audit"), doc)):
+        raise ValueError(
+            "有未复核的实质增量，请在定稿前 recheck D --start 当前预览指纹"
+        )
     return workers, retained

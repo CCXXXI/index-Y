@@ -56,6 +56,7 @@ def covered(text, old, longer):
 def describe(scopes, index, sources, root, stream):
     """已登记词只回命中文件；未登记旧串合并一遍补查。同行可含多个锚点。"""
     words = requested(scopes)
+    places = set()
     files = index.get("x_files", {}).copy()
     missing = [locator.Needle(w, None) for w in words if w not in files]
     if missing:
@@ -105,6 +106,7 @@ def describe(scopes, index, sources, root, stream):
                 if not count:
                     continue
                 hits += count
+                places.add((rel, n))
                 if not jp or not jp[n - 1]:
                     kind = (
                         "无原文豁免"
@@ -129,5 +131,6 @@ def describe(scopes, index, sources, root, stream):
             total += hits
         label = "；锚点 " + "、".join(anchors) if anchors else ""
         print(f"{old}：X {total} 处 / {len(volumes)} 卷{label}", file=stream)
-        for kind, places in groups.items():
-            print(f"  {kind}：{'、'.join(places)}", file=stream)
+        for kind, refs in groups.items():
+            print(f"  {kind}：{'、'.join(refs)}", file=stream)
+    return places

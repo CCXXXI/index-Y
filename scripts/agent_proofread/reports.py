@@ -3,22 +3,85 @@
 import json
 import re
 from collections import defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import jp_align
-from agent_proofread.review import sha, source_id
+from agent_proofread.review import reference, sha, source_id
 from agent_proofread.verify_findings import strip_cn
 
-ORIGINS = ("上报原位", "同题扩查", "主审补正", "合并修订", "未标来源")
+ORIGINS = ("上报原位", "同题扩查", "独立补正", "合并修订", "未标来源")
+markup = re.compile(r"<ruby\b[^>]*>.*?</ruby>|<[^>]+>").findall
 
 
 def source(reported, rule):
     tags = rule["origin"]
     if "P" in tags:
-        return "主审补正" if len(tags) == 1 else "合并修订"
+        return ORIGINS[2] if len(tags) == 1 else "合并修订"
     if reported:
         return "上报原位"
     return "同题扩查" if tags else "未标来源"
+
+
+def record_handoff(result, trace, refs):
+    """仅在交接表上解析物理行。合并稿、仲裁返修不能算作单个写者原稿。"""
+    writers = {e["packet"]: e for e in trace["editors"] if e["role"] != "增量复核"}
+    counts = defaultdict(int)
+    for hit in result["hits"]:
+        rule = result["rules"][hit["rule"] - 1]
+        label = refs[rule["section"], rule["old"]].partition(" ")[0]
+        line = label.removeprefix("edits.tsv:")
+        owners = trace["lines"][line]
+        if len(owners) > 1:
+            role = "合稿"
+        elif owners[0].startswith("复核/"):
+            role = "增量复核"
+        else:
+            writer = writers[owners[0].partition(":")[0]]
+            role = "仲裁返修包" if writer["reworked"] else writer["role"]
+        counts[role] += 1
+    result["handoff_hits"] = dict(counts)
+
+
+def revision_stats(first, doc, issues):
+    """只归属可对拍的替换；同一行的别处改动不是采纳证据。"""
+    before = {(r["path"], r["line"]): r["after"] for r in first["rows"]}
+    after = {(r["path"], r["line"]): r["after"] for r in doc["rows"]}
+    stats = {
+        "revision_lines": {
+            "新增": len(after.keys() - before.keys()),
+            "撤销": len(before.keys() - after.keys()),
+            "改写": sum(after[k] != before[k] for k in before.keys() & after.keys()),
+        }
+    }
+    if "handoff_hits" not in first:
+        return stats
+
+    def changes(snapshot):
+        for hit in snapshot["hits"]:
+            rule = snapshot["rules"][hit["rule"] - 1]
+            yield (hit["path"], hit["line"], tuple(hit["y_span"]), rule["new"]), rule
+
+    initial = dict(changes(first))
+    selected = set(doc.get("selected", []))
+    drafts = {
+        (t["path"], t["line"], e["section"], e["old"], e["new"])
+        for t in issues
+        if t["id"] in selected
+        for e in [t["edit"]]
+    }
+    if len(drafts) != len(selected):
+        raise ValueError("选稿来源与预查意见不符")
+    final = defaultdict(int)
+    for key, rule in changes(doc):
+        if key in initial:
+            role = "首稿沿用"
+        elif (key[0], key[1], rule["section"], rule["old"], rule["new"]) in drafts:
+            role = "预查选稿"
+        else:
+            role = "主审另拟"
+        final[role] += 1
+    return {**stats, "handoff_hits": first["handoff_hits"], "final_hits": dict(final)}
 
 
 def archived(folder, token, identity):
@@ -55,6 +118,75 @@ def locations(doc):
         page = doc["locate"].get(f"{Path(key[0]).name}:{key[1]}")
         result[key] = (r, edits[key], page)
     return result
+
+
+def consistency(doc):
+    """只列实际改动的交叉线索；同引文不保证同义，不据此选稿。"""
+    groups = defaultdict(lambda: defaultdict(set))
+    directions = defaultdict(set)
+    for (path, n), (row, edits, page) in locations(doc).items():
+        ref = reference(path, n)
+        after = strip_cn(row["after"])
+        jp = row["jp"] if not page else None
+        if jp:
+            groups["同原文", jp][after].add(ref)
+        before = strip_cn(row["before"])
+        if before:
+            groups["同旧译", before][after].add(ref)
+        for _, (a, b), _, rule in edits:
+            old, new = strip_cn(row["before"][a:b]), strip_cn(rule["new"])
+            if jp:
+                for anchor in re.findall(
+                    "「([^」]+)」", rule["note"].partition("；")[0]
+                ):
+                    if anchor in jp and len(anchor) >= 2:
+                        groups["同引文", anchor][new].add(ref)
+            if old == new or not (old and new):
+                continue
+            directions[old, new].add(ref)
+            # 长句里的反向单字改动须连同相同的词干比对，避免把无关的单字归到一起。
+            for op, i, j, k, l in SequenceMatcher(
+                None, old, new, autojunk=False
+            ).get_opcodes():
+                if op != "replace":
+                    continue
+                left, right = old[i:j], new[k:l]
+                if (
+                    min(i, k) >= 2
+                    and old[i - 2 : i] == new[k - 2 : k]
+                    and old[i - 2 : i].isalnum()
+                ):
+                    directions[old[i - 2 : j], new[k - 2 : l]].add(ref)
+                if (
+                    len(old[j : j + 2]) == 2
+                    and old[j : j + 2] == new[l : l + 2]
+                    and old[j : j + 2].isalnum()
+                ):
+                    directions[old[i : j + 2], new[k : l + 2]].add(ref)
+                if min(len(left), len(right)) >= 2:
+                    directions[left, right].add(ref)
+    lines = []
+    for (a, b), refs in sorted(directions.items()):
+        if a < b and (b, a) in directions and any(c.isalnum() for c in a + b):
+            lines.append(
+                f"反向 {a}→{b} {'、'.join(sorted(refs))}；{b}→{a} {'、'.join(sorted(directions[b, a]))}"
+            )
+    for (label, anchor), values in sorted(groups.items()):
+        if len(values) > 1 and len(set().union(*values.values())) > 1:
+            lines.append(
+                f"{label}「{anchor}」："
+                + "；".join(
+                    f"{value} {'、'.join(sorted(refs))}"
+                    for value, refs in sorted(values.items())
+                )
+            )
+    if not lines:
+        return ""
+    return (
+        f"# 跨包一致性疑点 {len(lines)} 组；仅比较本版修改，核对实际指代，不自动统一。\n"
+        + "\n".join(lines)
+        + "\n"
+    )
 
 
 def neighborhood(keys, current, sources):

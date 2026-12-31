@@ -362,7 +362,6 @@ def test_collect_review_md_drops_normal_flags_but_keeps_evidence(
             "line": 1,
             "quote": "词甲",
             "category": "误译存疑",
-            "confidence": "高",
             "issue": "问题一",
             "suggestion": "建议一",
             "jp_evidence": "誤字",
@@ -377,7 +376,6 @@ def test_collect_review_md_drops_normal_flags_but_keeps_evidence(
             "line": 2,
             "quote": "词乙",
             "category": "漏译存疑",
-            "confidence": "中",
             "issue": "问题二",
             "jp_evidence": "缺原文",
             "jp_ok": False,
@@ -446,7 +444,6 @@ def test_collect_shares_signal_context_and_only_offers_safe_drafts(corpus, monke
             "file": FILE,
             "line": 1,
             "quote": "同意",
-            "confidence": "中",
             "category": "误译存疑",
             "issue": "核对",
         }
@@ -485,7 +482,6 @@ def test_review_batches_follow_spine_and_cover_notes_and_late_hints(
             "file": FILE,
             "line": 1,
             "quote": "词甲",
-            "confidence": "中",
             "category": "语病",
             "issue": "第一\n问题",
         }
@@ -579,7 +575,6 @@ def test_partial_chapter_confirmation_keeps_owner_groups_and_pending(
             "line": n,
             "quote": f"字{n}",
             "category": "语病",
-            "confidence": "高",
             "issue": f"复核{n}\n说明" + "文" * 300,
         }
         for n in (1, 9, 3, 14)

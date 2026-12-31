@@ -126,6 +126,10 @@ def validate(folder, plan, record):
         print(f"块 {n} 派发 schema 缺失或有别，改按计划完整验证返回值")
     if plan["template"] not in record["instructions"]:
         raise ValueError(f"块 {n} 缺模板读件")
+    if any(
+        "index-x" in p.replace("\\", "/").casefold().split("/") for p in record["reads"]
+    ):
+        raise ValueError(f"块 {n} 初读越界：回执含 index-X 读件")
     for key in ("model", "id"):
         if not isinstance(record[key], str) or not record[key].strip():
             raise ValueError(f"块 {n} 缺少 {key}")
@@ -253,7 +257,7 @@ class Sources:
         return x, y, jp
 
 
-def trace(rel, records):
+def trace_rules(rel, records):
     """保留实际触发顺序和位置。同一行上的另一处变化不自动归因为回归。"""
     before = (X / rel).read_text(encoding="utf8")
     affected = defaultdict(list)
@@ -265,10 +269,14 @@ def trace(rel, records):
             n = before.count("\n", 0, m.start()) + 1
             col = m.start() - before.rfind("\n", 0, m.start())
             source = "_common" if r["section"] == "*" else r["section"]
-            affected[n].append(
-                f"{source}.tsv:{r['lineno']} @列{col} {m.group()}→{m.expand(r['new'])}"
-            )
+            where = r.get("ref") or f"{source}.tsv:{r['lineno']}"
+            affected[n].append(f"{where} @列{col} {m.group()}→{m.expand(r['new'])}")
         before = after
+    return before, affected
+
+
+def trace(rel, records):
+    before, affected = trace_rules(rel, records)
     if before != (Y / rel).read_text(encoding="utf8"):
         raise ValueError(f"{rel} 规则回放与 Y 不符")
     return affected
@@ -304,19 +312,8 @@ def rule_matches(pattern, stream):
     print(f"# 规则表匹配 {count} 行（含非规则行）", file=stream)
 
 
-def context(
-    positions,
-    around,
-    *,
-    stream=None,
-    shown=None,
-    seen=None,
-    sources=None,
-    find=None,
-    vol=None,
-    mark=None,
-):
-    """批量回读基线的指定位置；只在实际语料中解析标识，不自行拼装路径。"""
+def resolve_positions(positions, around, sources, *, find=None, vol=None):
+    """只在实际语料中解析标识，不自行拼装路径。"""
     if around < 0:
         raise ValueError("上下文行数不能为负")
     sources = sources or Sources()
@@ -341,9 +338,6 @@ def context(
                 windows[rel].update(
                     range(max(1, n - around), min(len(ys), n + around) + 1)
                 )
-    if find is not None:
-        scope = vol or "全卷"
-        print(f"# {scope} X/Y 正则匹配 {len(matched)} 行，* 标命中", file=stream)
     for pos in positions:
         name, _, span = pos.rpartition(":")
         if len(names[name]) != 1:
@@ -360,6 +354,27 @@ def context(
             windows[rel].update(
                 range(max(1, lo - around), min(length, hi + around) + 1)
             )
+    return windows, matched
+
+
+def context(
+    positions,
+    around,
+    *,
+    stream=None,
+    shown=None,
+    seen=None,
+    sources=None,
+    find=None,
+    vol=None,
+    mark=None,
+):
+    sources = sources or Sources()
+    windows, matched = resolve_positions(positions, around, sources, find=find, vol=vol)
+    if find is not None:
+        print(
+            f"# {vol or '全卷'} X/Y 正则匹配 {len(matched)} 行，* 标命中", file=stream
+        )
     print("# 基线对照（不含候选），省略 X 表示 X=Y", file=stream)
     for rel, lines in windows.items():
         if mark:
@@ -770,6 +785,7 @@ def query(
     vol=None,
     rules=None,
     scopes=None,
+    claim_volume=None,
     budget=None,
 ):
     """一次冻结、一次合并查询。全部成功后才交付读件。"""
@@ -786,7 +802,13 @@ def query(
     if scopes:
         indexed = evidence(folder)
         mark("旧串范围")
-        scope.describe(scopes, indexed[0], sources or Sources(), X, buffer)
+        places = scope.describe(scopes, indexed[0], sources or Sources(), X, buffer)
+        if claim_volume:
+            positions = list(positions or []) + [
+                f"{rel}:{n}"
+                for rel, n in sorted(places)
+                if rel.partition("/")[0] != claim_volume
+            ]
     if words or contrast:
         mark("词查索引")
         lookup(
@@ -1016,7 +1038,7 @@ def collect(
         lines.extend(
             [
                 "",
-                f"## {i} {f['file']}:{f['line']}{span} {f['category']} {f['confidence']}",
+                f"## {i} {f['file']}:{f['line']}{span} {f['category']}",
                 f"引文 {f['quote']}（{counts.get(f['quote'], '—')}）{suggestion}",
                 f["issue"],
                 f"原文引文：{f.get('jp_evidence') or '—'}"

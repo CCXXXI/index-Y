@@ -48,33 +48,77 @@ def check_rows(rows, parse):
 
 
 def revise(raw, changes):
-    """只改指定快照的五列候选，不增删行，也不改来源、顺序、BOM 和行尾。"""
-    columns = {"old": 1, "new": 2, "cite": 3, "reason": 4}
+    """所有坐标均取原表；先处理单格，最后一次拼接，未改行逐字保留。"""
+    columns = {"source": 0, "old": 1, "new": 2, "cite": 3, "reason": 4}
     lines = raw.decode().splitlines(keepends=True)
-    seen = set()
+    seen = {}
+    replacements = {}
 
     def change(number, field, value):
-        if not re.fullmatch(r"[1-9][0-9]*", number) or not 2 <= int(number) <= len(
-            lines
-        ):
+        if number == "append" and field == "row":
+            index = len(lines)
+        elif re.fullmatch(r"[1-9][0-9]*", number) and 2 <= int(number) <= len(lines):
+            index = int(number) - 1
+        else:
             raise ValueError(f"edits.tsv 行号无效：{number}")
         where = f"edits.tsv:{number}"
-        index = int(number) - 1
+        used = seen.setdefault(number, set())
+        if used and (field == "row" or "row" in used):
+            raise ValueError(f"{where} 整行替换不能重复或与字段修改混用")
+        if field == "row":
+            if not isinstance(value, list) or (not value and number == "append"):
+                raise ValueError(f"{where} 整行须用字符串数组，追加不得为空")
+            if any(not isinstance(s, str) or s.splitlines() != [s] for s in value):
+                raise ValueError(f"{where} 数组须为单行非空字符串，不得含换行")
+            used.add(field)
+            replacements[index] = value
+            return
         line = lines[index]
         body = line.splitlines()[0]
         cells = body.split("\t")
         if len(cells) != 5 or cells[0].startswith(("!", "?", "-")):
             raise ValueError(f"{where} 不是五列候选")
-        if field not in columns or (number, field) in seen:
+        if field not in columns or field in used:
             raise ValueError(f"{where} 未知或重复字段：{field}")
         if "\t" in value or (value and value.splitlines() != [value]):
             raise ValueError(f"{where} 字段不能含换行或制表符")
-        seen.add((number, field))
+        used.add(field)
         cells[columns[field]] = value
         lines[index] = "\t".join(cells) + line[len(body) :]
 
     check_rows(changes, change)
-    return "".join(lines).encode()
+    newline = "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+    tail = replacements.pop(len(lines), [])
+    for index, rows in replacements.items():
+        lines[index] = "".join(s + newline for s in rows)
+    result = "".join(lines)
+    if tail:
+        if result and not result.endswith(("\n", "\r")):
+            result += newline
+        result += "".join(s + newline for s in tail)
+    return result.encode()
+
+
+def retry_locations(raw, changes, error):
+    """局检报拟写表行号；仅对报错行给出重试所需的原表坐标。"""
+    sizes = {n: len(rows) for n, field, rows in changes if field == "row"}
+    if not sizes:
+        return
+    wanted = {int(n) for n in re.findall(r"edits\.tsv:(\d+)", str(error))}
+    end = len(raw.decode().splitlines()) + 1
+    target = 2
+    for n in range(2, end + 1):
+        key = "append" if n == end else str(n)
+        count = sizes.get(key, 0 if n == end else 1)
+        for i in range(1, count + 1):
+            if target in wanted:
+                source = (
+                    f"--splice {key} 第 {i} 行"
+                    if key in sizes
+                    else f"原表 edits.tsv:{n}"
+                )
+                yield f"拟写表 edits.tsv:{target} ← {source}"
+            target += 1
 
 
 def position(plan, address, where):

@@ -11,7 +11,7 @@ from xml.etree import ElementTree
 
 import jp_align
 from agent_proofread import apply_rules as ar
-from agent_proofread import audit, peer, progress, reports, scope, sheet
+from agent_proofread import audit, peer, progress, reports, review, scope, sheet
 from agent_proofread import verify_findings as vf
 from agent_proofread.review import (
     JP,
@@ -38,6 +38,7 @@ SCAN_FILES = {
     "delta": "delta.md",
     "audit": "audit/report.md",
     "first": "audit/first.md",
+    "recheck": "recheck/report.md",
 }
 
 
@@ -739,6 +740,21 @@ def preview(
         if "editors" in trace:
             if "audit_route" in trace:
                 result["audit_route"] = trace["audit_route"]
+                if take is not None:
+                    result["selected"] = ids
+                elif receipt_dir is None and "selected" in last:
+                    result["selected"] = last["selected"]
+                table = folder / "edits.tsv"
+                if (
+                    edited is None
+                    and table.is_file()
+                    and trace["sheet"] == sha(table.read_bytes())
+                ):
+                    reports.record_handoff(result, trace, refs)
+                if receipt_dir is None and (folder / "recheck").is_dir():
+                    result["recheck"] = sha(
+                        (folder / "recheck/accepted.json").read_bytes()
+                    )
             result["editors"] = trace["editors"]
             result["receipts"] = trace["receipts"]
             result["models"] = list(
@@ -809,8 +825,10 @@ def guide_preview(folder, token, header, materials, since, doc):
     report = "preview.md" if since is None else "delta.md"
     guide(folder / report, materials[report].decode())
     print(
-        f"定点回查：lookup {folder} --rows 编辑表行号 … --scan sheet,{Path(report).stem} 正则 --around 0"
+        f"定点回查：lookup {folder} --at 单元码:行号 …；续读：pages {folder} {Path(report).stem}"
     )
+    if hints := reports.consistency(doc):
+        review.deliver_recall(folder, hints, review.INLINE_BYTES // 2)
     print(f"修改后 preview {folder} --since {token}")
     suffix = ""
     if "audit_route" in doc:
@@ -821,6 +839,26 @@ def guide_preview(folder, token, header, materials, since, doc):
         digest = sha(ledger.read_bytes())
         audit.verify(folder, doc, digest, show=True)
         suffix = f" --audit {digest}"
+        if "recheck" in doc:
+            late = doc["recheck"]
+            audit.verify(folder, doc, late, show=True, stage="recheck")
+            suffix += f" --recheck {late}"
+            count = sum(
+                1 for _ in audit.risks(audit.comparison(folder, doc, "recheck"), doc)
+            )
+            print(f"送审后实质变动 {count} 行，由主审核对，不重复派发。")
+        elif (
+            json.loads((folder / "plan.json").read_bytes())["workflow"]["mode"]
+            == "full"
+        ):
+            count = sum(
+                1 for _ in audit.risks(audit.comparison(folder, doc, "audit"), doc)
+            )
+            if count:
+                print(
+                    f"相对首版实质变动 {count} 行。集中改完后一次 recheck {folder} --start {token}"
+                )
+                return
     print(f"确认后 apply {folder} --approve {token}{suffix}")
 
 
@@ -854,6 +892,13 @@ def scan_materials(folder, plan, keys, edited, output):
         ):
             raise ValueError(f"{path.name} 未生成或漂移")
         files[key] = raw
+    if "recheck" in keys:
+        ledger = folder / "recheck/accepted.json"
+        if not ledger.is_file():
+            raise ValueError("增量终审未收齐")
+        files["recheck"] = audit.sealed(
+            folder, doc, sha(ledger.read_bytes()), stage="recheck"
+        )[2]
     if keys & {"audit", "first"}:
         ledger = folder / "audit/accepted.json"
         if not ledger.is_file():
@@ -977,9 +1022,8 @@ def line_counts(doc):
 
 def markup_changes(doc):
     # 只提示编辑复核；修订注音本身可以是校对目标，XML 合法性另由整文件解析保证。
-    markup = re.compile(r"<ruby\b[^>]*>.*?</ruby>|<[^>]+>")
     for row in doc["rows"]:
-        if markup.findall(row["before"]) != markup.findall(row["after"]):
+        if reports.markup(row["before"]) != reports.markup(row["after"]):
             yield f"标记或 ruby 变化：{Path(row['path']).name}:{row['line']}"
 
 

@@ -1,4 +1,4 @@
-"""通读校对：prepare → collect → pack → seal → join → audit → 终审 → apply → finish。"""
+"""通读校对：prepare → collect → pack → seal → join → audit → 修订 → 按需 recheck → apply → finish。"""
 
 import argparse
 import io
@@ -21,6 +21,7 @@ from agent_proofread import (
     audit,
     batch,
     coordination,
+    final_review,
     packs,
     peer,
     plan_chunks,
@@ -119,7 +120,7 @@ def prepare(args):
     if policy["mode"] == "full":
         editor, deep = policy["routes"]
         print(
-            f"完整并行：初读、主编={editor}；深编、增量复核、包外补漏、终审预查={deep}。"
+            f"完整并行：初读、主编={editor}；深编、增量复核、包外补漏、终审预查、增量终审={deep}。"
         )
         print(
             "先核对实际可用路由与读件上限。初读收齐用 collect D 回执…，再 pack D，不写整卷表。"
@@ -283,9 +284,11 @@ def publish(stage, doc):
         raise
 
 
-def apply(folder, token, retain=(), audit_token=None):
+def apply(folder, token, retain=(), audit_token=None, late=None):
     doc = approved(folder, token)
-    _, unchanged = audit.verify(folder, doc, audit_token)
+    plan = frozen(folder)
+    full = plan["workflow"]["mode"] == "full"
+    _, unchanged = audit.verify_round(folder, doc, audit_token, late, require=full)
     required = doc.get("retained", []) + unchanged
     reasons = dict(retain)
     if (
@@ -296,7 +299,6 @@ def apply(folder, token, retain=(), audit_token=None):
         raise ValueError(
             f"请对保留原引的意见逐条 --retain 编号 理由，勿重复或越界：{required}"
         )
-    plan = frozen(folder)
     if doc["base"] != plan["base"] or doc["code"] != jp_align.vol_code(plan["vol"]):
         raise ValueError("预览不属于本轮")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -319,7 +321,7 @@ def apply(folder, token, retain=(), audit_token=None):
         clean()
         if head() != doc["base"] or approved(folder, token) != doc:
             raise ValueError("应用时输入漂移")
-        audit.verify(folder, doc, audit_token)
+        audit.verify_round(folder, doc, audit_token, late, require=full)
         publish(stage, doc)
     save(
         folder / "applied.json",
@@ -328,6 +330,7 @@ def apply(folder, token, retain=(), audit_token=None):
                 "approval": token,
                 **({"retain": reasons} if reasons else {}),
                 **({"audit": audit_token} if audit_token else {}),
+                **({"recheck": late} if late else {}),
             }
         ),
     )
@@ -383,12 +386,18 @@ def stats(folder):
     """只输出已应用快照的统计口径。历史复盘不以当前工作树或日文替代当时的产物。"""
     applied = json.loads((folder / "applied.json").read_bytes())
     doc = snapshot(folder, applied["approval"])
-    workers, unchanged = audit.verify(folder, doc, applied.get("audit"))
+    workers, unchanged = audit.verify_round(
+        folder, doc, applied.get("audit"), applied.get("recheck")
+    )
     preflight = {}
     if "audit_route" in doc:
         issues = json.loads((folder / "audit/accepted.json").read_bytes())["issues"]
         preflight = {
-            "audit_retained": len(unchanged),
+            **batch.reports.revision_stats(
+                audit.comparison(folder, doc, "audit"), doc, issues
+            ),
+            "audit_retained": sum(i.startswith("V") for i in unchanged),
+            "recheck_retained": sum(i.startswith("R") for i in unchanged),
             "audit_proposed": sum("new" in t for t in issues),
             "audit_selectable": sum("edit" in t for t in issues),
         }
@@ -417,6 +426,8 @@ def stats(folder):
             "seal": {},
             "join": {},
             "audit": {},
+            "recheck": {},
+            "pages": {},
             "check": {},
             "context": {},
             "lookup": {},
@@ -437,13 +448,22 @@ def stats(folder):
                 "--scope",
                 "--reports",
                 "--rows",
+                "--at",
                 "--scan",
                 "--tally",
                 "--index",
             ],
             "groups": {
-                "validation": ["check", "seal", "join", "audit", "preview", "delta"],
-                "query": ["context", "lookup"],
+                "validation": [
+                    "check",
+                    "seal",
+                    "join",
+                    "audit",
+                    "recheck",
+                    "preview",
+                    "delta",
+                ],
+                "query": ["context", "lookup", "pages"],
             },
         },
         "success": {
@@ -467,7 +487,7 @@ def stats(folder):
             "packs/*/edits.tsv",
             "packs/*/decisions.json",
         ],
-        "edit_flags": ["--set", "--retry", "--repair", "--take"],
+        "edit_flags": ["--set", "--splice", "--retry", "--repair", "--take"],
         "artifact": {
             "code": doc["code"],
             "characters": plan["chars"],
@@ -542,7 +562,14 @@ def finish(folder, models, do_commit, *, full=False):
     applied = json.loads((folder / "applied.json").read_bytes())
     token = applied["approval"]
     doc = approved(folder, token)
-    workers, _ = audit.verify(folder, doc, applied.get("audit"))
+    plan = json.loads((folder / "plan.json").read_bytes())
+    workers, _ = audit.verify_round(
+        folder,
+        doc,
+        applied.get("audit"),
+        applied.get("recheck"),
+        require=plan["workflow"]["mode"] == "full",
+    )
     base = doc["base"]
     code = doc["code"]
     models = list(dict.fromkeys(models + doc["models"] + [r["model"] for r in workers]))
@@ -684,14 +711,16 @@ def check(args, folder, plan, query, *, sources=None):
         if args.received:
             state.receive(args.received)
         remaining = query(state, doc, edited)
-    except ValueError, SystemExit:
+    except (ValueError, SystemExit) as exc:
         if edited is not None and inputs == batch.input_id(folder):
             raw = encode({"inputs": inputs, "changes": changes})
             token = sha(raw)
             (folder / "drafts").mkdir(exist_ok=True)
             save(folder / "drafts" / f"{token}.json", raw)
+            for location in sheet.retry_locations(original, changes, exc):
+                print(location)
             print(
-                f"字段未写入。复用 {len(changes)} 格：--retry {token} 后用 --set 改错格或 --drop 行号 字段 撤销，确认和查询另传。"
+                f"字段未写入。复用 {len(changes)} 项：--retry {token} 后用 --set 或 --splice 改原表坐标，--drop 行号 字段（整行用 row）撤销，确认和查询另传。"
             )
         raise
     if args.done or args.received or edited is not None:
@@ -707,7 +736,7 @@ def check(args, folder, plan, query, *, sources=None):
                     save(path, original)
                 raise
     if edited is not None:
-        print(f"已更新 {len(changes)} 个字段，须重新预览。")
+        print(f"已更新 {len(changes)} 项，须重新预览。")
     state.show(findings, doc, advancing=args.next)
     return remaining
 
@@ -724,7 +753,7 @@ def has_query(args):
 
 
 def has_scan(args):
-    return bool(args.scan or args.tally or args.rows)
+    return bool(args.scan or args.tally or args.rows or args.at)
 
 
 def read_stage(args, folder, plan, sources):
@@ -744,7 +773,10 @@ def read_stage(args, folder, plan, sources):
         used = 0
         if args.reports:
             used = review.recall(folder, args.reports, args.around)
-        if has_scan(args):
+        if args.at:
+            text = final_review.at(folder, plan, sources, args.at, edited)
+            used += review.deliver_recall(folder, text, review.INLINE_BYTES - used)
+        if args.scan or args.tally or args.rows:
             text = batch.scan(
                 folder,
                 plan,
@@ -771,6 +803,9 @@ def read_stage(args, folder, plan, sources):
                 vol=None if args.all_volumes else plan["vol"],
                 rules=args.rules,
                 scopes=args.scope,
+                claim_volume=plan["vol"]
+                if args.stage == "lookup" and args.claim is not None
+                else None,
                 budget=review.INLINE_BYTES - used,
             )
         if args.next and state is not None:
@@ -850,6 +885,10 @@ def main():
         ("seal", "确认已完整审读并交回指定包；改动后需重新交回"),
         ("join", "仅接受全套交件，归并并联合预览，通过后移交整卷表"),
         ("audit", "按首版交回预查意见，或收齐预查回执并按位置列出仲裁证据"),
+        (
+            "recheck",
+            "对首版后的实质增量独立终审一次；先 --start，再逐包 --seal，最后收件",
+        ),
     ):
         cmd = stages.add_parser(stage, help=help_text, description=help_text)
         cmd.add_argument("folder", type=Path, help="collect 成功的轮次目录")
@@ -873,17 +912,22 @@ def main():
                 nargs="*",
                 help="混合编辑的回执数组；收齐后冲突返修不用重传",
             )
-        elif stage == "audit":
+        elif stage in audit.ROLES:
             cmd.add_argument(
-                "receipts", type=Path, nargs="*", help="预查回执数组，全部收齐后传入"
+                "receipts", type=Path, nargs="*", help="回执数组，全部收齐后传入"
             )
-            cmd.add_argument("--seal", type=int, help="只核验本人预查包并返回交件指纹")
+            mode = cmd.add_mutually_exclusive_group()
+            mode.add_argument("--seal", type=int, help="只核验本人分件并返回交件指纹")
+            if stage == "recheck":
+                mode.add_argument(
+                    "--start", help="冻结当前预览指纹并生成一次性增量终审计划"
+                )
         elif stage == "seal":
             cmd.add_argument("number", type=int, help="已审包号")
             cmd.add_argument(
                 "--peer", action="store_true", help="只核验增量复核稿，不读在写的编辑表"
             )
-    for stage in (*reading, "preview", "apply", "finish", "stats"):
+    for stage in (*reading, "preview", "apply", "finish", "stats", "pages"):
         cmd = stages.add_parser(stage)
         cmd.add_argument("folder", type=Path, help="prepare 输出的本轮目录")
         if stage in reading:
@@ -906,6 +950,7 @@ def main():
                 scan=[],
                 tally=[],
                 rows=[],
+                at=[],
             )
             cmd.add_argument(
                 "--around",
@@ -932,6 +977,13 @@ def main():
                 help="正则 [query-*.md 文件名 …]，回查本轮既有报告，合并 --around 行邻文",
             )
             if stage != "collect":
+                cmd.add_argument(
+                    "--at",
+                    nargs="+",
+                    action="extend",
+                    metavar="位置",
+                    help="按单元码:行号回查 X、Y、当前试排、JP、触发规则及已收意见",
+                )
                 cmd.add_argument(
                     "--rows",
                     type=int,
@@ -1009,9 +1061,9 @@ def main():
                 help="登记已完整取回的批号或起批-末批，仅跳过 --next，不替代 --done",
             )
             base = cmd.add_mutually_exclusive_group()
-            base.add_argument("--sheet", help="改字段时须指定当前 edits.tsv 的 SHA-256")
+            base.add_argument("--sheet", help="改表时须指定当前 edits.tsv 的 SHA-256")
             base.add_argument(
-                "--retry", help="复用局检失败的字段草稿指纹，--set 只补改动的格子"
+                "--retry", help="复用失败草稿；--set、--splice 仍用原表行号"
             )
             cmd.add_argument(
                 "--drop",
@@ -1019,7 +1071,12 @@ def main():
                 default=[],
                 nargs=2,
                 metavar=("行号", "字段"),
-                help="重试时撤销草稿中的单格修改，保留基线原值",
+                help="重试时撤销单格或整行修改（如 --drop 2 row 或 --drop append row）",
+            )
+            cmd.add_argument(
+                "--splice",
+                type=Path,
+                help="JSON 文件：原表行号→完整 TSV 行数组，空数组删除，append 键追加；可与其他行 --set 合用",
             )
             cmd.add_argument(
                 "--preview",
@@ -1033,7 +1090,7 @@ def main():
                 action="append",
                 nargs="+",
                 metavar=("行号", "字段或值"),
-                help="行号后跟一对或多对字段和值（old/new/cite/reason），另一行另用 --set；整批局检通过才写入",
+                help="行号后跟一对或多对字段和值（source/old/new/cite/reason），另一行另用 --set；整批局检通过才写入",
             )
             cmd.add_argument(
                 "--done",
@@ -1068,16 +1125,27 @@ def main():
             )
         elif stage == "apply":
             cmd.add_argument("--audit", help="已审全的预查报告对应的收件指纹")
+            cmd.add_argument("--recheck", help="已审全的增量终审报告对应的收件指纹")
             cmd.add_argument(
                 "--retain",
                 nargs=2,
                 action="append",
                 default=[],
                 metavar=("编号", "理由"),
-                help="增量复核指出的旧译仍保留，逐条说明理由",
+                help="终稿仍含复核、预查或增量终审所引片段，逐条说明理由",
             )
             cmd.add_argument(
                 "--approve", required=True, help="已审 preview.json 的 SHA-256"
+            )
+        elif stage == "pages":
+            cmd.add_argument(
+                "report", choices=("preview", "delta", "audit", "first", "recheck")
+            )
+            cmd.add_argument(
+                "--read",
+                nargs="+",
+                metavar="报告指纹或起行:行数",
+                help="登记实际已读段，第一项为报告指纹；只供续读，不等于批准",
             )
         elif stage == "stats":
             cmd.description = "交付后按需复盘：输出已应用轮次的阶段、回执 ID 与产物计数，交运行环境适配器配对。"
@@ -1103,12 +1171,21 @@ def main():
         raise ValueError("不属于本仓库的校对轮次目录")
     if args.stage == "check":
         args.changes = field_changes(args.changes or [])
+        if args.splice is not None:
+            rows = json.loads(
+                args.splice.read_bytes(), object_pairs_hook=packs.unique_dict
+            )
+            if not isinstance(rows, dict) or not rows:
+                raise ValueError("--splice 须为非空 JSON 对象")
+            args.changes.extend(
+                (number, "row", value) for number, value in rows.items()
+            )
         if isinstance(args.index, str):
             args.index = review.search_pattern(args.index)
         if args.drop and args.retry is None:
             p.error("--drop 须与 --retry 同用")
         if args.retry is None and bool(args.changes) != (args.sheet is not None):
-            p.error("--sheet 与 --set 须同时指定")
+            p.error("--sheet 与 --set 或 --splice 须同时指定")
         if args.since is not None and not args.preview:
             p.error("check --since 须同时指定 --preview")
     if args.stage == "stats":
@@ -1123,7 +1200,7 @@ def main():
     if args.stage == "lookup":
         if not (has_query(args) or args.reports or has_scan(args)):
             p.error(
-                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--rows、--scan 或 --tally"
+                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--at、--rows、--scan 或 --tally"
             )
         if args.claim is not None and has_scan(args):
             p.error("--claim 不可与终审回查同用")
@@ -1147,11 +1224,20 @@ def main():
             ):
                 raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
             if args.stage == "apply":
-                return apply(folder, args.approve, args.retain, args.audit)
+                return apply(
+                    folder, args.approve, args.retain, args.audit, args.recheck
+                )
             if args.stage == "finish":
                 return finish(folder, args.model, args.commit, full=args.full)
             sources = review.Sources()
             plan = frozen(folder, sources)
+            if args.stage == "pages":
+                files = batch.scan_materials(
+                    folder, plan, {args.report}, None, sys.stdout
+                )
+                return final_review.pages(
+                    folder, batch.SCAN_FILES[args.report], files[args.report], args.read
+                )
             if plan["workflow"]["mode"] == "full":
                 joined = (folder / "joined.json").is_file()
                 if args.stage in ("check", "preview") and not joined:
@@ -1173,8 +1259,11 @@ def main():
                     request=args.repair,
                     route=args.audit,
                 )
-            if args.stage == "audit":
+            if args.stage in audit.ROLES:
                 token = sha((folder / "preview.json").read_bytes())
+                start = args.stage == "recheck" and args.start is not None
+                if start and (args.start != token or args.receipts):
+                    raise ValueError("送审指纹不符或同时收件")
                 return audit.collect(
                     folder,
                     plan,
@@ -1183,6 +1272,8 @@ def main():
                     token,
                     args.seal,
                     args.receipts,
+                    stage=args.stage,
+                    start=start,
                 )
             if (
                 args.stage in ("preview", "check", "collect")
@@ -1196,6 +1287,16 @@ def main():
                     if not ledger.is_file():
                         raise ValueError("预查未收齐，保留归并首版，只读审阅")
                     audit.verify(folder, doc, sha(ledger.read_bytes()))
+                    if (folder / "recheck").exists():
+                        late = folder / "recheck/accepted.json"
+                        if not late.is_file():
+                            raise ValueError("增量终审未收齐，保留送审版，只读审阅")
+                        audit.verify_round(
+                            folder,
+                            doc,
+                            sha(ledger.read_bytes()),
+                            sha(late.read_bytes()),
+                        )
             if args.stage == "preview":
                 selection = None
                 if args.take:

@@ -143,6 +143,37 @@ def simulate(folder, doc, sources):
     return batch.simulate(folder, doc, sources, tables)
 
 
+def test_replay_keeps_unassigned_context_edits_together_per_section(env, tmp_path):
+    replay = importlib.import_module("replay_proof_packs")
+    root, folder, make_sources = env
+    # 两卷各有一对定界与邻文，卷内顺序均可执行。按单行轮转会凭空造出 01↔02。
+    (batch.X / REL2).write_text(DEFAULT_X2.replace("共用", "异文"), encoding="utf8")
+    _sync_y(root)
+    first, second = "错字错字(?=旧字)", "另卷(?=异文)"
+    original = (
+        batch.sheet.HEADER + "\n"
+        f"P@S1_01\t{first}\t正字\t誤字\t改\n"
+        f"P@S1_02\t{second}\t他卷\t共有\t改\n"
+        "P@S1_02\t异文\t新文\t共有\t改\n"
+        "P@S1_01\t旧字\t新字\t誤字\t改\n"
+    ).encode()
+    (folder / "edits.tsv").write_bytes(original)
+    controls = dict(replay.packs.EMPTY, bounds={first: "错字错字", second: "另卷"})
+    (folder / "decisions.json").write_bytes(replay.encode(controls))
+    plan, sources = {"vol": VOL1, "scopes": []}, make_sources()
+    packets = {name: replay.packs.Packet(name, [], set(), b"") for name in ("01", "02")}
+    parts, order, stats = replay.split(folder, plan, packets, [], sources, tmp_path)
+    assert stats["unassigned_P"] == 4
+    assert replay.packs.combine(parts, [], order=order)[0] == original
+    assert sorted([e.section for e in part.entries] for part in parts) == [
+        ["S1_01", "S1_01"],
+        ["S1_02", "S1_02"],
+    ]
+    raw, doc, _, _ = replay.packs.combine(sorted(parts, key=lambda p: p.name), [])
+    tables, _ = batch.sheet.read(folder, plan, doc, [], sources=sources, edited=raw)
+    assert len(batch.simulate(folder, doc, sources, tables)["hits"]) == 4
+
+
 def base_doc(**extra):
     return {"accept": [1], "reject": {}, "replace": {}, **extra}
 
@@ -560,12 +591,29 @@ def test_revise_only_named_cells_preserving_other_bytes():
     changes = [("5", "old", "同文"), ("5", "new", ""), ("5", "cite", "いる")]
     expected = (prefix + "P@01:4\t同文\t\tいる\t改。").encode()
     assert batch.sheet.revise(raw, changes) == expected
+    assert batch.sheet.revise(raw, [("5", "source", "1@01:4")]) == raw.replace(
+        b"P@", b"1@"
+    )
+    assert (
+        batch.sheet.revise(raw, [("2", "row", []), ("append", "row", ["-1\t保留"])])
+        == (raw.decode().replace("-1\t不改。\n", "") + "\r\n-1\t保留\r\n").encode()
+    )
+    assert list(
+        batch.sheet.retry_locations(
+            raw,
+            [("2", "row", []), ("3", "row", ["a", "b", "c"])],
+            "edits.tsv:3，edits.tsv:6",
+        )
+    ) == [
+        "拟写表 edits.tsv:3 ← --splice 3 第 2 行",
+        "拟写表 edits.tsv:6 ← 原表 edits.tsv:5",
+    ]
     for n in ("0", "1", "2", "3", "4", "6", "-1", "x"):
         with pytest.raises(ValueError):
             batch.sheet.revise(raw, [(n, "new", "别字")])
     for args in [
         changes * 2,
-        [("5", "source", "1")],
+        [("5", "unknown", "1")],
         [("5", "new", "a\tb")],
         [("5", "new", "a\n")],
         [("5", "new", "a\u2028b")],

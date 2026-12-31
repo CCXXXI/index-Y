@@ -153,7 +153,6 @@ def receipts(folder):
         "category": "误译存疑",
         "jp_evidence": "誤字",
         "issue": "修复",
-        "confidence": "高",
     }
     out = []
     for i, task in enumerate(tasks, 1):
@@ -580,8 +579,8 @@ def test_source_links_follow_changed_quotes_not_whole_line(repo):
     doc = json.loads(text(folder, "preview.json"))
     same = sorted((h["offset"], h["reported"]) for h in doc["hits"] if h["line"] == 2)
     assert same == [(4, [1, 2]), (6, [1]), (8, [])]
-    assert "上报原位 2、同题扩查 1、主审补正 1" in log
-    assert "上报原位 0、同题扩查 1、主审补正 0" in log
+    assert "上报原位 2、同题扩查 1、独立补正 1" in log
+    assert "上报原位 0、同题扩查 1、独立补正 0" in log
     assert "上报 2 项，采纳 2 项；3 条规则，5 次命中，变更 3 行" in log
     preview = text(folder, "preview.md")
     assert "前错字错字旧字" in preview and "开头正字正字新字" in preview
@@ -617,7 +616,7 @@ def test_three_columns_leave_unexplained_hits_unassigned(repo):
     folder = collect_wave(repo)
     log = run(repo, "preview", folder)
     assert "未标来源 1" in log
-    assert "主审补正 0" in log
+    assert "独立补正 0" in log
     assert "回查原文页 text/page.xhtml：誤字共有" in text(folder, "preview.md")
 
 
@@ -1467,7 +1466,7 @@ def test_explicit_punctuation_selection_and_drift(repo):
     log = run(repo, "preview", folder)
     token = sha(text(folder, "preview.json"))
     doc = json.loads(text(folder, "preview.json"))
-    assert "offset:limit" in log and "主审补正 2" in log
+    assert "offset:limit" in log and "独立补正 2" in log
     assert "显式候选 1 条，预填 2 条" in log
     assert [r["origin"] for r in doc["rules"]] == [["1"], ["P"], ["P"]]
     assert [r["new"] for r in doc["rules"][1:]] == [

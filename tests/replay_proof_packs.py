@@ -16,6 +16,7 @@ import tempfile
 from collections import Counter, defaultdict
 from contextlib import closing, redirect_stdout
 from importlib import import_module
+from itertools import cycle
 from pathlib import Path
 
 import pytest
@@ -77,6 +78,8 @@ def split(folder, plan, packets, findings, sources, tmp):
     by_key = defaultdict(list)
     shared = []
     unassigned = 0
+    slots = cycle(packets)
+    supplemental = defaultdict(lambda: next(slots))
     located = {}
     for key in controls.get("locate", {}):
         file, n = key.rsplit(":", 1)
@@ -106,8 +109,8 @@ def split(folder, plan, packets, findings, sources, tmp):
             elif e.anchor and (ref := f"{e.section}-{e.anchor[1:]}") in shown:
                 name = shown[ref]
             else:
-                # 未记批号的 P 没有唯一历史归属，轮转分摊，不倒推语义来源。
-                name = list(packets)[unassigned % len(packets)]
+                # 无归属的 P 按规则段分摊，避免把各卷独立的定界与邻文拆成循环依赖。
+                name = supplemental[e.section]
                 unassigned += 1
             tags[name].append("P")
         for name, items in tags.items():
@@ -194,11 +197,28 @@ def audit_coverage(folder, stage, plan, findings, sources, first, token, origina
     """先按首版生成并核对实际派发材料，再用终稿量覆盖；不将覆盖解释为检出。"""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(review, "ROOT", ROOT)
+        _, proposed = run.audit.build(
+            folder, plan, first | {"audit_route": "offline"}, token, findings, sources
+        )
+        expanded = Counter(
+            (p, n) for _, places in proposed.values() for p, n, _, _ in places.values()
+        )
+        assert all(n == 1 for n in expanded.values())
+        hints = batch.reports.consistency(first)
         if "audit_route" in first:
+            _, late = run.audit.build(
+                folder, plan, original, sha(encode(original)), [], sources, first=first
+            )
+            rechecked = Counter(
+                (p, n) for _, places in late.values() for p, n, _, _ in places.values()
+            )
+            assert all(n == 1 for n in rechecked.values())
             template = stage / "audit.md"
             relative = run.audit.TEMPLATE.relative_to(ROOT).as_posix()
             template.write_bytes(lib.git("show", f"{plan['base']}:{relative}"))
             patch.setattr(run.audit, "TEMPLATE", template)
+            if "邻行供连读，不单独报。" in template.read_text(encoding="utf8"):
+                patch.setattr(run.audit, "own_neighbors", lambda *_: None)
         manifest, packets = run.audit.build(
             folder,
             plan,
@@ -235,6 +255,22 @@ def audit_coverage(folder, stage, plan, findings, sources, first, token, origina
     assert set(tips.values()) <= assigned
     final = {(r["path"], r["line"]): r["after"] for r in original["rows"]}
     added = final.keys() - initial.keys()
+    extras = expanded.keys() - assigned
+    assert assigned <= expanded.keys()
+    assert all(batch.jp_align.vol_code(p) != first["code"] for p, _ in extras)
+    if "audit_route" in first:
+        baseline = {
+            (r["path"], r["line"]): r["before"]
+            for doc in (first, original)
+            for r in doc["rows"]
+        }
+        delta = {k for k, b in baseline.items() if initial.get(k, b) != final.get(k, b)}
+        assert rechecked.keys() <= delta
+        assert all(
+            re.sub("[？！]", "", initial.get(k, baseline[k]))
+            == re.sub("[？！]", "", final.get(k, baseline[k]))
+            for k in delta - rechecked.keys()
+        )
     return {
         "packets": len(packets),
         "positions": len(assigned),
@@ -249,6 +285,19 @@ def audit_coverage(folder, stage, plan, findings, sources, first, token, origina
         "retained": sum(tips[i] in assigned for i in original.get("retained", [])),
         "added": len(added),
         "added_covered": len(added & assigned),
+        "current_neighbor_assignments": len(extras),
+        "added_in_neighbors": len(added & extras),
+        "current_added_covered": len(added & expanded.keys()),
+        "consistency_groups": max(0, len(hints.splitlines()) - 1),
+        "reverse_groups": sum(s.startswith("反向 ") for s in hints.splitlines()),
+        **(
+            {
+                "delta_review_positions": len(rechecked),
+                "delta_review_packets": len(late),
+            }
+            if "audit_route" in first
+            else {}
+        ),
     }
 
 
@@ -345,7 +394,17 @@ def compare(original, stage, *, ordered):
     def removals(doc):
         return {section: Counter(keys) for section, keys in doc["replace"].items()}
 
-    for key in original.keys() - {"inputs", "reports", "rules", "hits", "files"}:
+    # 实交者、选稿和增量终审属于首版交接及封存意见，不由拆分终稿的回放负载推断。
+    for key in original.keys() - {
+        "inputs",
+        "reports",
+        "rules",
+        "hits",
+        "files",
+        "handoff_hits",
+        "selected",
+        "recheck",
+    }:
         if key == "replace":
             assert removals(result) == removals(original), key
         else:
@@ -391,6 +450,17 @@ def replay(folder, fix, tmp, patch):
     relative = plan_chunks.TEMPLATE.relative_to(ROOT).as_posix()
     template.write_bytes(lib.git("show", f"{base}:{relative}"))
     patch.setattr(plan_chunks, "TEMPLATE", template)
+    # 旧模板的派发只传外壳。还原历史参数、来源标题与当时的预览字段，不改存档或验收 schema。
+    envelope = (
+        "items" not in plan["tasks"][0]["output_schema"]["properties"]["findings"]
+    )
+    if envelope:
+        patch.setattr(plan_chunks, "READER_SCOPE", "")
+        origins = batch.reports.ORIGINS
+        patch.setattr(
+            batch.reports, "ORIGINS", (*origins[:2], "主审补正", *origins[3:])
+        )
+        patch.setattr(batch.reports, "record_handoff", lambda *_: None)
     sources = review.Sources()
     actual = plan_chunks.make_plan(
         plan["vol"],
@@ -403,6 +473,9 @@ def replay(folder, fix, tmp, patch):
         line_chars=plan.get("line_chars"),
         workflow=plan.get("workflow"),
     )
+    if envelope:
+        for task in actual["tasks"]:
+            task["output_schema"]["properties"]["findings"].pop("items", None)
     assert (
         dict(actual, base=base, original=review.source_id([original["code"]], sources))
         == plan
@@ -419,10 +492,9 @@ def replay(folder, fix, tmp, patch):
         parallel = {key: trace[key] for key in ("editors", "tips", "receipts")}
         if "audit_route" in trace:
             parallel["audit_route"] = trace["audit_route"]
-            run.audit.verify(
-                folder,
-                original,
-                json.loads((folder / "applied.json").read_bytes())["audit"],
+            applied = json.loads((folder / "applied.json").read_bytes())
+            run.audit.verify_round(
+                folder, original, applied["audit"], applied.get("recheck")
             )
         initial = handoff(
             folder, tmp / "handoff", plan, state, findings, sources, parallel, original
