@@ -160,18 +160,39 @@ def test_freeze_before_first_receipt(project):
 
 @pytest.mark.wsl_fast
 def test_missing_routes_never_downgrade(project):
+    rt.git(project, "config", "--local", "--unset", "indexy.proofreadRoutes")
     for names in (None, "one", "same same", "one two three"):
         if names:
             routes(project, names)
         rt.run(project, "prepare", rt.CODE, error="indexy.proofreadRoutes")
+        if names != "one":
+            rt.run(
+                project, "prepare", rt.CODE, "--manual", error="indexy.proofreadRoutes"
+            )
         assert not (project / ".triage/agent_proofread").exists()
-    rt.run(project, "prepare", rt.CODE, "--manual", "--target-chars", "14")
+
+
+@pytest.mark.parametrize("names", ["reader", "reader deep"])
+def test_manual_freezes_only_the_reader(project, names):
+    routes(project, names)
+    log = rt.run(project, "prepare", rt.CODE, "--manual", "--target-chars", "14")
     [folder] = (project / ".triage/agent_proofread").iterdir()
     plan = json.loads(rt.text(folder, "plan.json"))
-    assert plan["workflow"] == {"mode": "manual"}
-    assert all("option" not in t for t in plan["tasks"])
-    rt.dump(folder / "readers.json", rt.receipts(folder))
-    rt.run(project, "collect", folder, folder / "readers.json")
+    assert "初读=reader" in log
+    assert plan["workflow"] == {"mode": "manual", "routes": ["reader"]}
+    routes(project, "other another")
+    jobs = json.loads(rt.run(project, "tasks", folder, "initial"))["tasks"]
+    assert jobs == plan["tasks"] and all(t["option"] == "reader" for t in jobs)
+    path = folder / "readers.json"
+    records = rt.receipts(folder)
+    task = records[0]["task"].copy()
+    del task["option"]
+    for bad in (task, dict(task, option="other")):
+        rt.dump(path, [dict(records[0], task=bad)])
+        rt.run(project, "collect", folder, path, error="初读路由")
+        assert not (folder / "accepted.json").exists()
+    rt.dump(path, records)
+    rt.run(project, "collect", folder, path)
     assert "sweep" not in json.loads(rt.text(folder, "review.json"))
     rt.candidates(folder)
     rt.run(project, "preview", folder)

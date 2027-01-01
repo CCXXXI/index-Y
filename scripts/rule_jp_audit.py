@@ -5,6 +5,7 @@
 
 用法：
     uv run python scripts/rule_jp_audit.py units          # 生成单元 + 批次文件
+    uv run python scripts/rule_jp_audit.py tasks 本轮目录 1 2  # 导出指定批次的派发 JSON
     uv run python scripts/rule_jp_audit.py verify 判定.json  # 机械复核 LLM 判定
 
 单元口径：
@@ -24,6 +25,7 @@ import argparse
 import hashlib
 import html
 import json
+import subprocess
 import sys
 from bisect import bisect_right
 from pathlib import Path
@@ -40,6 +42,7 @@ JP_ROOT = ROOT.parent / "index-jp"
 SAMPLE_PER_RULE = 3
 BATCH_SIZE = 60
 X_LINE_CAP = 400  # 命中行截断（围绕命中点开窗）
+VERDICTS = ("ok", "wrong", "stale_evidence", "uncertain")
 
 KANA = re.compile(r"[ぁ-んァ-ヶ]")
 QUOTE = re.compile(r"「([^」]+)」")
@@ -353,6 +356,64 @@ def cmd_units(out_dir: Path) -> None:
     print(f"out: {out_dir}")
 
 
+# ---------- tasks 子命令 ----------
+
+
+def cmd_tasks(folder: Path, numbers: list[int]) -> None:
+    """仅输出本轮指定批次的派发参数，不调用模型。"""
+    key = "indexy.ruleAuditRoute"
+    config = subprocess.run(
+        ["git", "config", "--local", "--get-all", key],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        check=False,
+    )
+    pins = config.stdout.decode().splitlines()
+    if config.returncode or len(pins) != 1 or len(pins[0].split()) != 4:
+        sys.exit(
+            f"请在本仓库配置唯一的路由：git config --local {key} '路由 提供方 模型 推理强度'"
+        )
+    print(f"派发及收件须核对：{pins[0]}", file=sys.stderr)
+    route = pins[0].split()[0]
+    fields = {
+        "id": {"type": "string"},
+        "verdict": {"enum": list(VERDICTS)},
+        "reason": {"type": "string", "minLength": 1},
+        "jp_evidence": {"type": "string"},
+    }
+    item = {"type": "object", "required": list(fields), "properties": fields}
+    schema = {
+        "type": "object",
+        "required": ["verdicts"],
+        "properties": {"verdicts": {"type": "array", "items": item}},
+    }
+    folder = folder.resolve()
+    units = json.loads((folder / "units.json").read_bytes())
+    if len(set(numbers)) != len(numbers):
+        sys.exit("批次号重复")
+    tasks = []
+    for number in numbers:
+        path = folder / f"batch_{number:02d}.json"
+        start = (number - 1) * BATCH_SIZE
+        if not 0 <= start < len(units) or not path.is_file():
+            sys.exit(f"批次号越界或文件缺失：{number}")
+        if json.loads(path.read_bytes()) != units[start : start + BATCH_SIZE]:
+            sys.exit(f"批次与本轮清单不符：{number}")
+        tasks.append(
+            {
+                "option": route,
+                "goal": (
+                    '判定员不读主审手册。先 skill_view(name="rule-jp-audit", file_path="templates/judge.md")，'
+                    f"用 read_file 读完 {JP_ROOT.resolve().as_posix()}/AGENTS.md 和 {path.as_posix()}。"
+                    "只读，按模板独立判定，仅返回 JSON。"
+                ),
+                "output_schema": schema,
+            }
+        )
+    lines = (json.dumps(t, ensure_ascii=False, separators=(",", ":")) for t in tasks)
+    print('{"tasks":[\n' + ",\n".join(lines) + "\n]}")
+
+
 # ---------- verify 子命令 ----------
 
 
@@ -381,7 +442,7 @@ def cmd_verify(units_path: Path, verdicts_path: Path) -> None:
         if vid in seen:
             errors.append(f"重复判定: {vid}")
         seen.add(vid)
-        if verdict not in ("ok", "wrong", "stale_evidence", "uncertain"):
+        if verdict not in VERDICTS:
             errors.append(f"{vid}: 非法 verdict {verdict!r}")
         if not isinstance(v.get("reason"), str) or not v["reason"].strip():
             errors.append(f"{vid}: 缺少非空 reason")
@@ -432,6 +493,9 @@ def main() -> None:
         default=Path.home() / ".cache" / "rule_jp_audit",
         help="单元/批次输出目录（运行产物，不入库）",
     )
+    pt = sub.add_parser("tasks", help="按本机固定路由导出一波派发 JSON，不调用模型")
+    pt.add_argument("folder", type=Path, help="本轮 units 输出目录")
+    pt.add_argument("numbers", type=int, nargs="+", help="批次号（从 1 起）")
     pv = sub.add_parser("verify", help="机械复核 LLM 判定")
     pv.add_argument("verdicts", type=Path, help="汇总的判定 JSON")
     pv.add_argument(
@@ -442,6 +506,8 @@ def main() -> None:
     args = p.parse_args()
     if args.cmd == "units":
         cmd_units(args.out)
+    elif args.cmd == "tasks":
+        cmd_tasks(args.folder, args.numbers)
     else:
         cmd_verify(args.units, args.verdicts)
 

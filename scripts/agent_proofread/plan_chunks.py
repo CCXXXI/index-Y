@@ -8,7 +8,7 @@ bw_aligned pass 卷（Y 物理行号 ≡ 日文对齐单元行号，由 check_y_
 
 输出计划：完整 output_schema 只放计划顶层公共字段（源为模板【output_schema】节）供
 collect 验收；tasks 每项含精简 goal（材料绝对正斜杠路径、主区间指引与自载模板
-指令）和短传输 output_schema，完整轮次带初读路由，可逐项原样交 delegate_task。
+指令）、初读路由和短传输 output_schema，可逐项原样交 delegate_task。
 show 逐行打印可直接复制的 task JSON。分派按上下文大小、并发上限和复核能力分波。
 切块规则：
 - 按 EPUB 的 OPF spine 阅读顺序选取正文；作品级包装页（Cover/Back_cover/
@@ -212,6 +212,25 @@ def pair_text(i, c, code, aligned_dir, overlap, line_chars=None):
     return os.linesep.join([*lines, ""])
 
 
+def workflow(*, manual: bool) -> dict:
+    """初读沿用主编路由，集中主审不派深编。"""
+    if Path.cwd().resolve() != ROOT.resolve():
+        raise ValueError("请在本仓库根目录执行")
+    from sync.lib_triage import git
+
+    key = "indexy.proofreadRoutes"
+    routes = git("config", "--local", "--default", "", "--get", key).decode().split()
+    allowed = (1, 2) if manual else (2,)
+    if len(routes) not in allowed or len(set(routes)) != len(routes):
+        raise ValueError(
+            f"请配置两个不同的路由：git config --local {key} '主编路由 深编路由'；"
+            "仅派初读时可只配置主编路由"
+        )
+    if manual:
+        return {"mode": "manual", "routes": routes[:1]}
+    return {"mode": "full", "routes": routes}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -229,8 +248,16 @@ def main() -> int:
     )
     args = ap.parse_args()
 
+    try:
+        policy = workflow(manual=True)
+    except ValueError as exc:
+        ap.error(str(exc))
     doc = make_plan(
-        args.vol, args.target_chars, args.overlap, line_chars=args.line_chars
+        args.vol,
+        args.target_chars,
+        args.overlap,
+        line_chars=args.line_chars,
+        workflow=policy,
     )
     show(doc)
     return 0
@@ -342,11 +369,7 @@ def make_plan(
 
     transport = shape(schema)
     transport["properties"] = {k: shape(v) for k, v in schema["properties"].items()}
-    option = (
-        {"option": workflow["routes"][0]}
-        if workflow and workflow["mode"] == "full"
-        else {}
-    )
+    option = {"option": workflow["routes"][0]} if workflow is not None else {}
     return {
         "vol": vol,
         **({"workflow": workflow} if workflow is not None else {}),

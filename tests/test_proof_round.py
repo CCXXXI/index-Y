@@ -85,6 +85,7 @@ def build_repo(tmp_path: Path) -> Path:
         git(p, "init", "-q")
         git(p, "config", "user.name", "Test")
         git(p, "config", "user.email", "test@example.invalid")
+    git(root, "config", "--local", "indexy.proofreadRoutes", "reader deep")
     shutil.copytree(
         ROOT / "scripts", root / "scripts", ignore=shutil.ignore_patterns("__pycache__")
     )

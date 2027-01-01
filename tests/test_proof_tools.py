@@ -3,10 +3,12 @@ from __future__ import annotations
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 import types
 from pathlib import Path
 
+import jsonschema
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -265,6 +267,63 @@ def test_audit_rejects_missing_original_until_listed_even_with_stale_alignment(
     units.write_text(json.dumps([unit]), encoding="utf-8")
     with pytest.raises(SystemExit):
         audit.cmd_verify(units, verdicts)
+
+
+def test_audit_tasks_require_local_route_and_preserve_batch_identity(tmp_path):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    shutil.copytree(
+        REPO / "scripts",
+        tmp_path / "scripts",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    script = tmp_path / "scripts/rule_jp_audit.py"
+    batch = tmp_path / "batch_01.json"
+    batch.write_text('[{"id":"test"}]', encoding="utf8")
+    (tmp_path / "units.json").write_bytes(batch.read_bytes())
+
+    def tasks(*numbers):
+        return subprocess.run(
+            [sys.executable, str(script), "tasks", ".", *numbers],
+            check=False,
+            cwd=tmp_path,
+            capture_output=True,
+            encoding="utf8",
+        )
+
+    key = "indexy.ruleAuditRoute"
+    for value in (None, "reader", "reader provider model effort extra"):
+        if value:
+            subprocess.run(
+                ["git", "config", "--local", key, value], cwd=tmp_path, check=True
+            )
+        failed = tasks("1")
+        assert failed.returncode and not failed.stdout and key in failed.stderr
+    pin = "reader provider model effort"
+    subprocess.run(["git", "config", "--local", key, pin], cwd=tmp_path, check=True)
+    result = tasks("1")
+    assert result.returncode == 0 and pin in result.stderr
+    [task] = json.loads(result.stdout)["tasks"]
+    assert task["option"] == "reader" and batch.as_posix() in task["goal"]
+    assert "templates/judge.md" in task["goal"]
+    record = {"id": "test", "verdict": "ok", "reason": "已核对", "jp_evidence": ""}
+    schema = task["output_schema"]
+    jsonschema.validate({"verdicts": [record]}, schema)
+    for field in record:
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(
+                {"verdicts": [{k: v for k, v in record.items() if k != field}]}, schema
+            )
+    for numbers in (("0",), ("1", "1"), ("2",)):
+        bad = tasks(*numbers)
+        assert bad.returncode and not bad.stdout and "批次" in bad.stderr
+    batch.write_text("[]", encoding="utf8")
+    bad = tasks("1")
+    assert bad.returncode and not bad.stdout and "批次" in bad.stderr
+    subprocess.run(
+        ["git", "config", "--local", "--add", key, pin], cwd=tmp_path, check=True
+    )
+    bad = tasks("1")
+    assert bad.returncode and not bad.stdout and key in bad.stderr
 
 
 def test_audit_verify_accepts_evidence_from_the_supplied_sample(
@@ -963,6 +1022,8 @@ def test_plan_chunks_does_not_grow_target_to_limit_chunk_count(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture,
 ):
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    monkeypatch.setattr("sync.lib_triage.git", lambda *args: b"reader deep\n")
     module = load_module(
         "test_proof_plan_chunks_fixed_target",
         "scripts/agent_proofread/plan_chunks.py",
@@ -983,8 +1044,29 @@ def test_plan_chunks_does_not_grow_target_to_limit_chunk_count(
     assert "-> 12 块（目标 2 字符/块" in output
     assert "不修改任何文件" not in output
     assert "scratch" in output
+    jobs = [
+        json.loads(line) for line in output.splitlines()[:-1] if line.startswith("{")
+    ]
+    assert len(jobs) == 12 and all(t["option"] == "reader" for t in jobs)
     schema = json.loads(output.splitlines()[-1])
     assert "jp_evidence" in schema["properties"]["findings"]["items"]["required"]
+
+
+def test_plan_chunks_rejects_foreign_repository_routes(tmp_path, monkeypatch, capsys):
+    module = load_module(
+        "test_plan_route_root", "scripts/agent_proofread/plan_chunks.py", monkeypatch
+    )
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(
+        ["git", "config", "--local", "indexy.proofreadRoutes", "foreign"],
+        cwd=tmp_path,
+        check=True,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["plan_chunks.py", "VOL"])
+    with pytest.raises(SystemExit) as exc:
+        module.main()
+    assert exc.value.code == 2 and "本仓库根目录" in capsys.readouterr().err
 
 
 def test_plan_chunks_has_no_chunk_count_cap(

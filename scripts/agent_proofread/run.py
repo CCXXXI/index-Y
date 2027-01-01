@@ -68,18 +68,6 @@ def alignment(root):
         raise ValueError("中日行结构不一致")
 
 
-def workflow(manual):
-    if manual:
-        return {"mode": "manual"}
-    key = "indexy.proofreadRoutes"
-    routes = git("config", "--local", "--default", "", "--get", key).decode().split()
-    if len(routes) != 2 or routes[0] == routes[1]:
-        raise ValueError(
-            f"完整并行须在本机配置两个不同的路由：git config --local {key} '主编路由 深编路由'"
-        )
-    return {"mode": "full", "routes": routes}
-
-
 def prepare(args):
     budgets = {k: getattr(args, f"{k}_kib") for k in plan_chunks.DEFAULT_BATCH_KIB}
     if any(v <= 0 for v in budgets.values()):
@@ -92,7 +80,7 @@ def prepare(args):
     if not code:
         raise ValueError("无法解析卷码")
     status_row((ROOT / STATUS).read_text(encoding="utf8"), code)
-    policy = workflow(args.manual)
+    policy = plan_chunks.workflow(manual=args.manual)
     clean()
     alignment(review.Y)
     original = source_id([code])
@@ -126,7 +114,9 @@ def prepare(args):
             "先核对实际可用路由与读件上限。初读收齐用 collect D 回执…，再 pack D，不写整卷表。"
         )
     else:
-        print("手动模式：初读后集中主审，collect D 回执… --next。")
+        print(
+            f"手动模式：初读={policy['routes'][0]}，收齐后集中主审，collect D 回执… --next。"
+        )
     print("分包目标（KiB）：" + "、".join(f"{k}={v}" for k, v in budgets.items()))
     plan_chunks.describe(plan)
     print(f"用 tasks {folder} initial 导出初读派发参数。")
@@ -929,7 +919,7 @@ def main():
     prep.add_argument(
         "--manual",
         action="store_true",
-        help="仅按明确要求改用集中主审；默认完整并行，路由取本仓库本机 indexy.proofreadRoutes",
+        help="仅按明确要求改用集中主审；两种模式初读均取本机 indexy.proofreadRoutes 首项",
     )
     prep.add_argument("--target-chars", type=int)
     prep.add_argument("--overlap", type=int, default=10)

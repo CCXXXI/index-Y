@@ -17,7 +17,7 @@ description: "Use when agent 通读校对：按章分派子 agent 通读整卷 Y
 - 主审开工前必读 `index-X/docs/translation-spec.md`（尤其「语义与信息」「证据边界」）及 `index-X/.agents/skills/translation-term-unification/SKILL.md`「已裁定结论索引」指向的 `index-X/docs/translation-name-rulings.md`。已裁定锚点不得翻案，历史理由查 index-X 提交。编辑和复核按需查；**初读员不查 index-X**，包括规范、裁定和历史。
 - 完整并行须由维护者在本机配置两个不同且获准处理本卷中日材料及必要邻文的路由：`git config --local indexy.proofreadRoutes '主编路由 深编路由'`。前者做逐行双语初读和主编，后者做深编、独立复核、补漏及两阶段终审，须能处理复杂语义和跨卷核验。主审须有深编级长上下文推理、整卷裁决和本地交付能力。
 - 准备前核对 `git config --local --get indexy.proofreadRoutes`、本会话委派工具的 `option`、对应模型及推理强度、权限、并发与读件上限。路由别名不证明实际用模。条件不具备、路由不符或额度不足时停止受影响部分，报告缺口和续点，不擅改配置、换路由、另开主审或降级。
-- **仅维护者明确要求集中主审时**，按[手动模式](references/manual.md)用 `prepare <卷> --manual`。仍须派发并验收初读，之后集中写表，回到整卷终审。模式、路由与分包目标在准备时冻结。
+- **仅维护者明确要求集中主审时**，按[手动模式](references/manual.md)用 `prepare <卷> --manual`。初读同样显式使用 `indexy.proofreadRoutes` 首项，允许只配置主编路由，不用工具默认值。验收初读后集中写表，回到整卷终审。模式、路由与分包目标在准备时冻结。
 
 ## 各阶段共用的派发与验收
 
