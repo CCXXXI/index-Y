@@ -2,6 +2,12 @@
 
 从 Y 根目录运行，材料路径相对 `.triage/`。先按主流程确认轮次并读 `../index-jp/AGENTS.md`。已有任务或判定时先按[在途恢复](recovery.md)核实续点，不重新导出或重建整批。
 
+## 分片审查路由
+
+本机用 `git config --local indexy.syncReviewRoute '路由 提供方 模型 推理强度'` 固定获准处理本项目中日文的路由。选型时用相同的校正前分片独立盲审，先核交件、取材范围和引文，再在共同合格的分片上比较漏报和误报。按原因复核，区分上游修订和 Y 规则效果；同一错误批量复现时另计主审需复核的块数。
+
+派发前读 `git config --local --get indexy.syncReviewRoute`，核对本会话可选路由及其提供方、模型和推理强度。每个任务用第一项显式设置 `delegate_task` 的 `option`，收件时逐任务核对实际路由。未配置、不可用或不符时暂停受影响的分片，保留已验结果并报告，不自行换用其他路由。
+
 ## 准备与派发
 
 1. 新材料运行 `uv run python scripts/sync/prepare_review.py`。核对 `review_blocks.json`、`jp_text/`、`review_chunks/` 和 `review_prompts/`。只有逐字全半角映射（如 `＆→&`）可由脚本自动写入 `verdicts/auto.jsonl`，上标、圈号等其他兼容变换仍审。若本轮允许且决定[抽样](sampling.md)，先生成计划再派发。

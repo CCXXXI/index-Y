@@ -597,3 +597,17 @@ def test_review_prompts_use_portable_repository_paths() -> None:
         assert "ccxxx" not in prompt
         assert "index-Y 仓库根目录" in prompt
     assert "由运行环境提供实际路径" in pr.PROMPT
+
+
+@pytest.mark.parametrize(
+    "prompt", [pr.PROMPT, pr.PROMPT_ALIGNED], ids=["search", "aligned"]
+)
+def test_review_prompts_distinguish_rendered_text_and_direct_evidence(
+    prompt: str,
+) -> None:
+    assert "old、new 分别是 Y 的 HEAD 与工作区文本" in prompt
+    assert "index-X/EPUB/" in prompt and "rules/" in prompt
+    assert "new=上游新译文" not in prompt
+    evidence = next(line for line in prompt.splitlines() if "旁证" in line)
+    assert "unlocated" in evidence and "jp 留空" in evidence
+    assert "Note.xhtml" in prompt

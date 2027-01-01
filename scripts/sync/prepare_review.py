@@ -55,9 +55,15 @@ SMALL = 20  # 小于此块数的文件参与合并
 CLUSTER_MIN = 3  # 同形态块达到此数即整簇成任务（批量替换波）
 JP_REPO = "../index-jp"  # 相对仓库根的位置（AGENTS.md 约定同级目录）
 
+REVIEW_CONTEXT = """背景：你在 index-Y 仓库根目录做上游同步分流的审查，逐块鉴定《魔禁》系列粉丝翻译修订。
+任务 JSON 的 blocks 中，old、new 分别是 Y 的 HEAD 与工作区文本，不是上游 X 原文。遇到与上游裁定不一致的写法，先按 files 和 ranges 核对 index-X/EPUB/ 和 rules/。Y 按规则采用不同写法本身不是退化，仍须核实是否误伤、旧键失配或丢失原意。
+非豁免语义块的分页引文须直接支持判定。仅有原图或正文旁证、找不到对应分页原文时，判 unlocated，jp 留空，在 reason 记录核实结果。Note.xhtml 的译注按事实核查，保留 semantic、unlocated。"""
+
 # 行号直读提示词（任务全部块落在 bw_aligned pass 卷且逐块定位成功时）。
 # 原文已按行号对齐，无需关键词检索；行号失配是诚实失败形态，判 unlocated。
-PROMPT_ALIGNED = r"""背景：你在 index-Y 仓库根目录做上游同步分流的审查。任务 JSON 的 blocks 为 [{id, files, old, new, jp_loc}]，old=旧译文，new=上游新译文（《魔禁》系列粉丝翻译修订）。绝大多数改动是正常改进，你的任务是逐块鉴定。
+PROMPT_ALIGNED = (
+    REVIEW_CONTEXT
+    + r"""
 
 日文原文已与译文逐行对齐（复用上游对齐管线，门禁 0 问题）：每块的 jp_loc 列出 files 各次出现的 {file（译文文件）, line（该文件中译文行号）, jp（对应的日文行剥标签文本）, context（前后行，L行号: 文本）}。直接以 jp 行对照判定。另附全卷对齐原文供扩大上下文（〔单元 L行号〕前缀，已剥 <rt> 注音和标签）：
 @ALIGNED_TXT@
@@ -80,6 +86,7 @@ PROMPT_ALIGNED = r"""背景：你在 index-Y 仓库根目录做上游同步分�
 输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制分页原文，每个连续片段须在同一页命中，跨页或省略处用 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
 
 FINAL SUMMARY 要求：ok/suspect/unsure/unlocated 各多少；suspect/unsure/unlocated 的 id 各附一句话理由。"""
+)
 
 # 混合任务附加段（任务内仅部分块带 jp_loc 时）：直读块免检索，未定位块走关键词检索。
 HYBRID_NOTE = """
@@ -96,7 +103,9 @@ CLUSTER_NOTE = """
 
 # 子代理提示词模板。@JP_TXT@/@JP_TXT_FIRST@/@N@ 为占位符。
 # 判定词汇与检索纪律的权威版本就在此模板内。
-PROMPT = r"""背景：你在 index-Y 仓库根目录做上游同步分流的审查。任务 JSON 的 blocks 为 [{id, files, old, new}]，old=旧译文，new=上游新译文（《魔禁》系列粉丝翻译修订）。绝大多数改动是正常改进，你的任务是逐块鉴定。
+PROMPT = (
+    REVIEW_CONTEXT
+    + r"""
 
 日文原文纯文本（每行一页，前缀〔p-NNN〕，已剥 <rt> 注音和标签、归并空白）：
 @JP_TXT@
@@ -124,6 +133,7 @@ for m in re.finditer("锚点", txt):
 输出：逐块向 verdict 文件追加一行 JSON：{"id": <块id>, "verdict": "ok"|"suspect"|"unsure"|"unlocated", "cls": "form"|"semantic", "jp": "<原文片段，form 级留空>", "reason": "<≤30字>"}。jp 字段逐字复制分页原文，每个连续片段须在同一页命中，跨页或省略处用 … 分段；聚合端逐段逐字核验，未匹配须回源核实。每审完一批就追加写盘。禁止修改仓库中除该 verdict 文件以外的任何文件。
 
 FINAL SUMMARY 要求：ok/suspect/unsure/unlocated 各多少；suspect/unsure/unlocated 的 id 各附一句话理由。"""
+)
 
 
 def parse_blocks(triage: str) -> list[dict[str, Any]]:
