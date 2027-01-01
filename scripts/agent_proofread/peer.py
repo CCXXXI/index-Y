@@ -8,15 +8,35 @@ from agent_proofread.review import encode, save, sha
 
 TEMPLATE = review.ROOT / ".agents/skills/agent-proofread/templates/packet.md"
 HEADER = "位置\t旧译\t引文\t问题"
+SEAL_PATTERN = "^[0-9a-f]{64}$"
+
+
+def sealed_task(role, path, route):
+    """交件格式在传输时即检查；收件仍按实交材料核对完整指纹。"""
+    return {
+        "option": route,
+        "goal": f"{role}：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
+        "output_schema": {
+            "type": "object",
+            "required": ["seal"],
+            "additionalProperties": False,
+            "properties": {
+                "seal": {"type": "string", "pattern": SEAL_PATTERN, "maxLength": 64}
+            },
+        },
+    }
+
+
+def packet_roles(packet):
+    if packet.ids:
+        return ("主编", "增量复核")
+    return ("包外补漏" if packet.sweep else "深编",)
 
 
 def roles(packets):
     for p in packets.values():
-        if p.ids:
-            yield p, "主编"
-            yield p, "增量复核"
-        else:
-            yield p, "包外补漏" if p.sweep else "深编"
+        for role in packet_roles(p):
+            yield p, role
 
 
 def dispatch(folder, packets, routes):
@@ -29,18 +49,15 @@ def dispatch(folder, packets, routes):
     template = TEMPLATE.read_text(encoding="utf8")
     for p in packets.values():
         prefix = template.format(
-            directory=folder.relative_to(review.ROOT).as_posix(), number=p.name
+            directory=folder.relative_to(review.ROOT).as_posix(),
+            number=p.name,
+            roles="、".join(packet_roles(p)),
         )
         p.material = prefix.encode() + b"\n" + p.material
     tasks = []
     for p, role in roles(packets):
         path = folder / "packs" / p.name / "review.md"
-        tasks.append(
-            {
-                "option": routes[0 if role == "主编" else 1],
-                "goal": f"{role}：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
-            }
-        )
+        tasks.append(sealed_task(role, path, routes[0 if role == "主编" else 1]))
     return {"routes": routes, "tasks": tasks}
 
 
@@ -181,7 +198,7 @@ def submit(folder, plan, packets, manifest, inputs, sources, paths):
             not isinstance(result, dict)
             or set(result) != {"seal"}
             or not isinstance(result["seal"], str)
-            or not re.fullmatch("[a-f0-9]{64}", result["seal"])
+            or not re.fullmatch(SEAL_PATTERN, result["seal"])
         ):
             raise ValueError(f"{p.name} {role} 缺交回指纹")
         changed = result["seal"] != token

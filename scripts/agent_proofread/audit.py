@@ -159,12 +159,7 @@ def build(folder, plan, doc, token, findings, sources, *, first=None):
         packets[name] = raw, owned
         batches[name] = sha(raw)
         path = folder / stage / f"{name}.md"
-        tasks.append(
-            {
-                "option": doc["audit_route"],
-                "goal": f"{ROLES[stage]}：read_file 完整读取 {path.as_posix()}，按首部指令独立交回。",
-            }
-        )
+        tasks.append(peer.sealed_task(ROLES[stage], path, doc["audit_route"]))
     manifest = {"preview": token, "tasks": tasks, "batches": batches}
     if first is not None:
         manifest["audit"] = sha((folder / "audit/accepted.json").read_bytes())
@@ -195,10 +190,8 @@ def guide(folder, stage="audit"):
     path = folder / stage / "plan.json"
     tasks = json.loads(path.read_bytes())["tasks"]
     print(
-        f"{ROLES[stage]} {len(tasks)} 包：按 {path} 的 tasks 派发；可同时审读预览。收齐前不改表。"
+        f"{ROLES[stage]} {len(tasks)} 包：用 tasks {folder} {stage} 导出派发参数；可同时审读预览。收齐前不改表。"
     )
-    for task in tasks:
-        print(json.dumps(task, ensure_ascii=False))
 
 
 def notes(root, name, packet):
@@ -260,9 +253,7 @@ def materials(folder, plan, sources, doc, token):
     return manifest, packets
 
 
-def collect(
-    folder, plan, sources, doc, token, number, receipts, *, stage="audit", start=False
-):
+def assignments(folder, plan, sources, doc, token, stage, *, start=False):
     root = folder / stage
     if (root / "accepted.json").exists():
         raise ValueError(f"{ROLES[stage]}已经收齐")
@@ -287,11 +278,26 @@ def collect(
             raise ValueError(
                 "先 recheck D --start 当前预览指纹；已启动的送审版不得变化"
             )
-        if start:
-            for name, (body, _) in packets.items():
-                if (root / f"{name}.md").read_bytes() != body:
-                    raise ValueError("增量终审材料漂移")
-            return guide(folder, stage)
+    return manifest, packets, prior
+
+
+def verify_packets(root, packets):
+    for name, (body, _) in packets.items():
+        path = root / f"{name}.md"
+        if path.resolve() != path or path.read_bytes() != body:
+            raise ValueError(f"{ROLES[root.name]}材料漂移：{name}")
+
+
+def collect(
+    folder, plan, sources, doc, token, number, receipts, *, stage="audit", start=False
+):
+    root = folder / stage
+    manifest, packets, prior = assignments(
+        folder, plan, sources, doc, token, stage, start=start
+    )
+    if start:
+        verify_packets(root, packets)
+        return guide(folder, stage)
     if number is not None:
         name = f"{number:02}"
         if name not in packets or receipts:
@@ -322,6 +328,7 @@ def collect(
     review.guide(root / "report.md", report.decode())
     print(f"已验收 {len(records)} 包，{len(issues)} 项；完整审读报告，逐项仲裁。")
     if stage == "recheck":
+        digest = manifest["audit"]
         verify(folder, doc, digest, show=True)
         verify(folder, doc, sha(data), show=True, stage=stage)
         print(
@@ -495,6 +502,50 @@ def verify(folder, doc, token, *, show=False, stage="audit"):
 def comparison(folder, doc, stage):
     manifest = json.loads((folder / stage / "plan.json").read_bytes())
     return reports.archived(folder, manifest["preview"], doc["identity"])
+
+
+def primary_refs(material):
+    return re.findall(r"^\* ([^\t\n]+)\t", material.decode(), re.MULTILINE)
+
+
+def review_stats(folder, first, sent, doc):
+    """只算已验收的实派主位置与终稿逐行同文，不把邻文、整份快照或模拟分包当作独审。"""
+
+    def primary(stage):
+        root = folder / stage
+        batches = json.loads((root / "plan.json").read_bytes())["batches"]
+        refs = set()
+        for name, digest in batches.items():
+            raw = (root / f"{name}.md").read_bytes()
+            if sha(raw) != digest:
+                raise ValueError(f"{ROLES[stage]}材料漂移：{name}")
+            refs.update(primary_refs(raw))
+        return refs
+
+    initial = primary("audit")
+    late = primary("recheck") if sent is not None else set()
+    first_rows = {(r["path"], r["line"]): r["after"] for r in first["rows"]}
+    sent_rows = (
+        {(r["path"], r["line"]): r["after"] for r in sent["rows"]}
+        if sent is not None
+        else {}
+    )
+    off = {"本卷": 0, "附带": 0}
+    counts = {s: {"首版同文": 0, "增审同文": 0, "其余": 0} for s in off}
+    for row in doc["rows"]:
+        k = row["path"], row["line"]
+        ref = reference(*k)
+        scope = "本卷" if jp_align.vol_code(k[0]) == doc["code"] else "附带"
+        if k not in first_rows and ref not in initial:
+            off[scope] += 1
+        if ref in initial and first_rows.get(k) == row["after"]:
+            label = "首版同文"
+        elif ref in late and sent_rows.get(k) == row["after"]:
+            label = "增审同文"
+        else:
+            label = "其余"
+        counts[scope][label] += 1
+    return {"review_lines": counts, "added_off_packet": off}
 
 
 def verify_round(folder, doc, token, late, *, require=False):

@@ -331,6 +331,10 @@ def test_second_pass_uses_first_not_last_delta_and_closes_once(
     rt.run(root, *start)
     sub = folder / "recheck"
     material = rt.text(sub, "01.md")
+    wave = rt.run(root, "tasks", folder, "recheck")
+    frozen = json.loads(rt.text(sub, "plan.json"))["tasks"]
+    assert json.loads(wave) == {"tasks": frozen}
+    assert "output_schema" in frozen[0]
     assert "* S1_01-01:6\t" in material and "* S1_02-01:2\t" in material
     assert "* S1_01-01:2\t" not in material and "* S1_02-01:3\t" not in material
     rt.write(
@@ -389,6 +393,15 @@ def test_second_pass_uses_first_not_last_delta_and_closes_once(
     assert stats["handoff_hits"] == {"主编": 3, "包外补漏": 1, "增量复核": 1}
     assert stats["final_hits"] == {"首稿沿用": 4, "预查选稿": 1, "主审另拟": 1}
     assert stats["revision_lines"] == {"新增": 1, "改写": 1, "撤销": 0}
+    # 增审只计实际派发且与终稿逐字相同的位置；送审后另改的附带卷不计。
+    assert stats["review_lines"]["本卷"]["增审同文"] == 1
+    assert stats["review_lines"]["附带"]["其余"] == 1
+    assert stats["review_lines"]["附带"]["增审同文"] == 0
+    assert stats["added_off_packet"]["附带"] == 1  # 首版未涉及该卷，增审才纳入
+    for scope in ("本卷", "附带"):
+        assert sum(stats["review_lines"][scope].values()) == sum(
+            stats["lines"][scope].values()
+        )
     assert "初读 1" not in json.dumps(stats, ensure_ascii=False)
     assert "extra-model" in rt.run(root, "finish", folder, "--model", "chief")
     rt.write(sub / "01.tsv", "tamper")

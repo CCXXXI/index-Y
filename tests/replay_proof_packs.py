@@ -60,6 +60,26 @@ def baseline(root, base, pin, patch):
     patch.setattr(x2y, "RULES_DIR", root / "rules")
 
 
+def assign_pages(pages, by_key, aux):
+    """回查页按 X 全文件匹配的起行归包：定界的前后断言可以跨行。"""
+    files = defaultdict(dict)
+    for key in pages:
+        file, n = key.rsplit(":", 1)
+        files[file][int(n)] = key
+    for file, lines in files.items():
+        [path] = review.X.rglob(file)
+        code = batch.jp_align.vol_code(path.relative_to(review.X).as_posix())
+        text = path.read_text(encoding="utf8")
+        for (section, old), names in by_key.items():
+            if section not in (code, "_common"):
+                continue
+            for match in batch.ar.re.finditer(old, text):
+                if key := lines.get(text.count("\n", 0, match.start()) + 1):
+                    for name in names:
+                        aux[name].setdefault("locate", {})[key] = pages[key]
+    assert {k for a in aux.values() for k in a.get("locate", {})} == pages.keys()
+
+
 def split(folder, plan, packets, findings, sources, tmp):
     """仅以写前索引和输入表拆件，不读批准版的规则、命中或排序。"""
     owner = {key: p.name for p in packets.values() for key in p.ids}
@@ -80,14 +100,6 @@ def split(folder, plan, packets, findings, sources, tmp):
     unassigned = 0
     slots = cycle(packets)
     supplemental = defaultdict(lambda: next(slots))
-    located = {}
-    for key in controls.get("locate", {}):
-        file, n = key.rsplit(":", 1)
-        [path] = review.X.rglob(file)
-        located[key] = (
-            batch.jp_align.vol_code(path.relative_to(review.X).as_posix()),
-            path.read_text(encoding="utf8").splitlines()[int(n) - 1],
-        )
 
     def put(name, line, rank):
         local[name].append(line)
@@ -116,9 +128,6 @@ def split(folder, plan, packets, findings, sources, tmp):
         for name, items in tags.items():
             first.setdefault(e.section, name)
             by_key[e.section, e.old].append(name)
-            for key, (code, text) in located.items():
-                if e.section in (code, "_common") and batch.ar.re.search(e.old, text):
-                    aux[name].setdefault("locate", {})[key] = controls["locate"][key]
             if e.old in controls.get("bounds", {}):
                 aux[name].setdefault("bounds", {})[e.old] = controls["bounds"][e.old]
             if e.anchor.startswith("!"):
@@ -136,7 +145,7 @@ def split(folder, plan, packets, findings, sources, tmp):
             # 原键重写必须随同键候选交回（含拆开的多来源），不能交给同卷首包。
             for name in by_key.get((section, old), [first[section]]):
                 aux[name]["replace"].setdefault(section, []).append(old)
-    assert {k for a in aux.values() for k in a.get("locate", {})} == located.keys()
+    assign_pages(controls.get("locate", {}), by_key, aux)
     parts = []
     for name, packet in reversed(packets.items()):
         path = tmp / name
@@ -239,7 +248,7 @@ def audit_coverage(folder, stage, plan, findings, sources, first, token, origina
         assert issues == ledger["issues"]
     main = Counter()
     for raw, positions in packets.values():
-        refs = re.findall(r"^\* ([^\t\n]+)\t", raw.decode(), re.MULTILINE)
+        refs = run.audit.primary_refs(raw)
         assert Counter(refs) == Counter(positions.keys())
         main.update((p, n) for p, n, _, _ in positions.values())
     assert all(n == 1 for n in main.values())
@@ -404,6 +413,7 @@ def compare(original, stage, *, ordered):
         "handoff_hits",
         "selected",
         "recheck",
+        "withdrawals",
     }:
         if key == "replace":
             assert removals(result) == removals(original), key
@@ -450,6 +460,18 @@ def replay(folder, fix, tmp, patch):
     relative = plan_chunks.TEMPLATE.relative_to(ROOT).as_posix()
     template.write_bytes(lib.git("show", f"{base}:{relative}"))
     patch.setattr(plan_chunks, "TEMPLATE", template)
+    # 仅回放时按历史模板恢复当时的传输外形；仍逐项核对实派、原计划和完整指纹。
+    if "editors" in original:
+        packet = packs.peer.TEMPLATE.relative_to(ROOT).as_posix()
+        if "{roles}" not in lib.git("show", f"{base}:{packet}").decode():
+            current_task = packs.peer.sealed_task
+
+            def old_task(*args):
+                task = current_task(*args)
+                del task["output_schema"]
+                return task
+
+            patch.setattr(packs.peer, "sealed_task", old_task)
     # 旧模板的派发只传外壳。还原历史参数、来源标题与当时的预览字段，不改存档或验收 schema。
     envelope = (
         "items" not in plan["tasks"][0]["output_schema"]["properties"]["findings"]

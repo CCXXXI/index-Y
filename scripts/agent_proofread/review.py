@@ -172,8 +172,8 @@ def validate(folder, plan, record):
     return n
 
 
-def merge(folder, plan, paths):
-    """逐波累积；部分失败保留成功块，同一块不允许静默换件。"""
+def accepted_tasks(folder, plan, paths=(), *, partial=False):
+    """逐波验收；导出任务时只复核现有账本，允许尚有缺块。"""
     ledger = folder / "accepted.json"
     accepted = {}
     owners = set()
@@ -195,13 +195,20 @@ def merge(folder, plan, paths):
                 if path == ledger:
                     raise ValueError(f"已验回执损坏：{exc}") from exc
                 errors.append(str(exc))
-    ordered = [accepted[k] for k in sorted(accepted)]
-    if paths and ordered:
-        save(ledger, encode(ordered))
-    if gaps := set(range(1, len(plan["tasks"]) + 1)) - accepted.keys():
+    accepted = dict(sorted(accepted.items()))
+    if paths and accepted:
+        save(ledger, encode(list(accepted.values())))
+    if not partial and (
+        gaps := set(range(1, len(plan["tasks"]) + 1)) - accepted.keys()
+    ):
         errors.append(f"缺块 {sorted(gaps)}；已保留 {sorted(accepted)}")
     if errors:
         raise ValueError("\n".join(errors))
+    return accepted
+
+
+def merge(folder, plan, paths):
+    ordered = list(accepted_tasks(folder, plan, paths).values())
     unique = {}
     for record in ordered:
         for f in record["result"]["findings"]:
@@ -785,7 +792,7 @@ def query(
     vol=None,
     rules=None,
     scopes=None,
-    claim_volume=None,
+    outside_volume=None,
     budget=None,
 ):
     """一次冻结、一次合并查询。全部成功后才交付读件。"""
@@ -803,11 +810,11 @@ def query(
         indexed = evidence(folder)
         mark("旧串范围")
         places = scope.describe(scopes, indexed[0], sources or Sources(), X, buffer)
-        if claim_volume:
+        if outside_volume:
             positions = list(positions or []) + [
                 f"{rel}:{n}"
                 for rel, n in sorted(places)
-                if rel.partition("/")[0] != claim_volume
+                if rel.partition("/")[0] != outside_volume
             ]
     if words or contrast:
         mark("词查索引")

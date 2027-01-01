@@ -227,11 +227,9 @@ def pack(folder, plan, routes=None, *, sources=None):
         )
     if tasks:
         print(
-            f"混合派发 {len(tasks)} 项，按 packs/plan.json 的 tasks 核对回执，不重复派发。"
-            f"全部交回后 join {folder} 编辑和复核回执…："
+            f"混合派发 {len(tasks)} 项，用 tasks {folder} packs 导出派发参数，按 packs/plan.json 核对回执，不重复派发。"
+            f"全部交回后 join {folder} 编辑和复核回执…"
         )
-        for task in tasks:
-            print(json.dumps(task, ensure_ascii=False, separators=(",", ":")))
 
 
 @dataclass

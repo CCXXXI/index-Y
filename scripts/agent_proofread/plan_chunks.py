@@ -367,7 +367,7 @@ def make_plan(
     }
 
 
-def show(doc):
+def describe(doc):
     tasks = doc["tasks"]
     n = len({part[0] for parts in doc["scopes"] for part in parts})
     print(
@@ -375,11 +375,15 @@ def show(doc):
     )
     if "line_chars" in doc:
         print(f"初读行长已核验：每行至多 {doc['line_chars']} 字符（含上下文）。")
+
+
+def show(doc):
+    describe(doc)
     print(
         "以下每行是一个完整 task JSON，原样复制、按波组成 delegate_task 的 tasks 数组即可"
         "（仓库只读，定位清单仅写 scratch；任务内 output_schema 仅为传输约束）："
     )
-    for t in tasks:
+    for t in doc["tasks"]:
         print(json.dumps(t, ensure_ascii=False, separators=(",", ":")))
     print(
         "\nplan 公共字段 output_schema（完整 schema，供 collect 验收，勿逐块传给任务）:"

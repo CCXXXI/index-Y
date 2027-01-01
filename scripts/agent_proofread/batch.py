@@ -685,6 +685,18 @@ def preview(
     inputs = input_id(folder)
     identity = sha(encode(plan) + (folder / "accepted.json").read_bytes())
     previous = reports.snapshot(folder, since, identity) if since is not None else None
+    # --since 只选择展示基准；跨版回退始终从上次成功发布的预览接续。
+    last = None
+    latest = folder / "preview.json"
+    if latest.is_file():
+        last_token = sha(latest.read_bytes())
+        last = (
+            previous
+            if last_token == since
+            else reports.archived(folder, last_token, identity)
+        )
+    elif (folder / "previews").exists() and any((folder / "previews").glob("*.json")):
+        raise ValueError("缺少上次成功预览，不能核对撤回")
     sources = sources or Sources()
     edited = None
     if take is not None:
@@ -730,8 +742,7 @@ def preview(
             "editors" in trace or (folder / "packs/received.json").exists()
         ):
             # 归并后只允许修整卷表，不能重预览时静默删去复核意见或更换交件人。
-            last = json.loads((folder / "preview.json").read_bytes())
-            if any(
+            if last is None or any(
                 last.get(k) != trace.get(k)
                 for k in ("editors", "tips", "receipts", "peer_added", "audit_route")
             ):
@@ -742,7 +753,7 @@ def preview(
                 result["audit_route"] = trace["audit_route"]
                 if take is not None:
                     result["selected"] = ids
-                elif receipt_dir is None and "selected" in last:
+                elif last is not None and "selected" in last:
                     result["selected"] = last["selected"]
                 table = folder / "edits.tsv"
                 if (
@@ -769,6 +780,8 @@ def preview(
                 for t in trace["tips"]
                 if t["quote"] in after.get((t["path"], t["line"]), t["quote"])
             ]
+    if last is not None and (lost := reports.withdrawals(last, result)):
+        result["withdrawals"] = lost
     header = summary(result, details=False)
     if take is not None:
         actual = {(r["path"], r["line"]): r["after"] for r in result["rows"]}
@@ -789,15 +802,22 @@ def preview(
     (folder / "previews").mkdir(exist_ok=True)
     outputs = {**materials, f"previews/{token}.json": raw, "preview.json": raw}
     if edited is not None:
-        save_selection(folder, {"edits.tsv": edited, **outputs})
-    else:
-        for name, data in outputs.items():
-            save(folder / name, data)
-        if since is None:
-            (folder / "delta.md").unlink(missing_ok=True)
+        outputs = {"edits.tsv": edited, **outputs}
+    save_selection(folder, outputs)
+    if since is None:
+        (folder / "delta.md").unlink(missing_ok=True)
     if receipt_dir is not None:
         return
-    guide_preview(folder, token, header, materials, since, result)
+    guide_preview(
+        folder,
+        token,
+        header,
+        materials,
+        since,
+        result,
+        previous=previous,
+        sources=sources,
+    )
 
 
 def save_selection(folder, outputs):
@@ -820,14 +840,16 @@ def save_selection(folder, outputs):
         raise
 
 
-def guide_preview(folder, token, header, materials, since, doc):
+def guide_preview(
+    folder, token, header, materials, since, doc, *, previous=None, sources=None
+):
     print(header)
     report = "preview.md" if since is None else "delta.md"
     guide(folder / report, materials[report].decode())
     print(
         f"定点回查：lookup {folder} --at 单元码:行号 …；续读：pages {folder} {Path(report).stem}"
     )
-    if hints := reports.consistency(doc):
+    if hints := reports.consistency(doc, previous=previous, sources=sources):
         review.deliver_recall(folder, hints, review.INLINE_BYTES // 2)
     print(f"修改后 preview {folder} --since {token}")
     suffix = ""
@@ -1041,6 +1063,13 @@ def summary(doc, *, details=True):
     for sec, olds in doc["replace"].items():
         result.extend(f"{sec} 取代旧规则：{o}" for o in olds)
     if not details:
+        if doc.get("withdrawals"):
+            result.append(
+                "疑似撤回：漏改须修正并重新预览；有意撤回逐处 --retain W编号 理由。"
+            )
+            result.extend(
+                f"{label} {where}" for label, where in reports.withdrawal_labels(doc)
+            )
         result.extend(markup_changes(doc))
         return "\n".join(result)
     by_rule = defaultdict(Counter)

@@ -120,12 +120,75 @@ def locations(doc):
     return result
 
 
-def consistency(doc):
+def changed_spans(start, old, new):
+    """剔除为命中而保留的上下文，坐标始终落在写前 Y。"""
+    return [
+        (start + i, start + j)
+        for op, i, j, _, _ in SequenceMatcher(
+            None, old, new, autojunk=False
+        ).get_opcodes()
+        if op != "equal"
+    ]
+
+
+def withdrawals(previous, doc):
+    """按旧 Y 上的独立命中追踪回退。改写、拆合或换规则不等于撤回。"""
+    current = locations(doc)
+    pending = {
+        (t["path"], t["line"], *t["span"], t["new"]): t
+        for t in previous.get("withdrawals", [])
+    }
+    for key, (row, edits, _) in locations(previous).items():
+        if key in current and row["after"] == current[key][0]["after"]:
+            continue
+        for _, (a, b), _, rule in edits:
+            pending[*key, a, b, rule["new"]] = {
+                "path": key[0],
+                "line": key[1],
+                "span": [a, b],
+                "old": row["before"][a:b],
+                "new": rule["new"],
+            }
+
+    def touched(key, prior):
+        if key not in current:
+            return False
+        start, end = prior["span"]
+        changes = changed_spans(start, prior["old"], prior["new"])
+        a, b = changes[0][0], changes[-1][1]
+        # 单点插入（如叠用问叹）在重复字间可有多种等价对齐，保留其原始锚点。
+        if a == b:
+            a, b = start, end
+        row, edits, _ = current[key]
+        for _, (lo, hi), _, rule in edits:
+            if start == end == lo == hi:
+                return True
+            if lo >= end or start >= hi:
+                continue
+            for i, j in changed_spans(lo, row["before"][lo:hi], rule["new"]):
+                # 插入点可以落在改写区的边上；两个独立的相邻命中则已在上面排除。
+                if (i == j and a <= i <= b) or (i < b and a < j):
+                    return True
+        return False
+
+    return [t for key, t in sorted(pending.items()) if not touched(key[:2], t)]
+
+
+def withdrawal_labels(doc):
+    for i, t in enumerate(doc.get("withdrawals", []), 1):
+        a, b = t["span"]
+        place = f"Y{a + 1}:{b}" if a < b else f"Y 第 {a + 1} 列前插入"
+        yield (
+            f"W{i}",
+            f"{reference(t['path'], t['line'])} {place} 原修订 {t['old']}→{t['new']}",
+        )
+
+
+def consistency_groups(items):
     """只列实际改动的交叉线索；同引文不保证同义，不据此选稿。"""
     groups = defaultdict(lambda: defaultdict(set))
     directions = defaultdict(set)
-    for (path, n), (row, edits, page) in locations(doc).items():
-        ref = reference(path, n)
+    for ref, (row, edits, page) in items.items():
         after = strip_cn(row["after"])
         jp = row["jp"] if not page else None
         if jp:
@@ -165,26 +228,70 @@ def consistency(doc):
                     directions[old[i : j + 2], new[k : l + 2]].add(ref)
                 if min(len(left), len(right)) >= 2:
                     directions[left, right].add(ref)
-    lines = []
+
+    def labels(keys):
+        return "、".join(sorted(reference(*key) for key in keys))
+
+    result = {}
     for (a, b), refs in sorted(directions.items()):
         if a < b and (b, a) in directions and any(c.isalnum() for c in a + b):
-            lines.append(
-                f"反向 {a}→{b} {'、'.join(sorted(refs))}；{b}→{a} {'、'.join(sorted(directions[b, a]))}"
+            result["反向", a, b] = (
+                f"反向 {a}→{b} {labels(refs)}；{b}→{a} {labels(directions[b, a])}",
+                refs | directions[b, a],
             )
     for (label, anchor), values in sorted(groups.items()):
         if len(values) > 1 and len(set().union(*values.values())) > 1:
-            lines.append(
+            result[label, anchor] = (
                 f"{label}「{anchor}」："
                 + "；".join(
-                    f"{value} {'、'.join(sorted(refs))}"
-                    for value, refs in sorted(values.items())
-                )
+                    f"{value} {labels(refs)}" for value, refs in sorted(values.items())
+                ),
+                set().union(*values.values()),
             )
-    if not lines:
+    return result
+
+
+def consistency(doc, *, previous=None, sources=None):
+    current = locations(doc)
+    groups = consistency_groups(current)
+    if previous is not None:
+        before = locations(previous)
+        prior = consistency_groups(before)
+        if not groups and not prior:
+            return ""
+        unchanged = {}
+
+        def reusable(key):
+            if key not in unchanged:
+                unchanged[key] = before.get(key) == current[key] and neighborhood(
+                    [key], before, sources
+                ) == neighborhood([key], current, sources)
+            return unchanged[key]
+
+        lines = []
+        for key, (text, refs) in groups.items():
+            if key not in prior:
+                lines.append(f"新增 {text}")
+            elif prior[key] != (text, refs) or not all(map(reusable, refs)):
+                lines.append(f"变动 {text}")
+        reused = len(groups) - len(lines)
+        lines.extend(
+            f"失效 {text}" for k, (text, _) in prior.items() if k not in groups
+        )
+        return (
+            "\n".join(
+                [
+                    f"# 跨包一致性疑点 {len(groups)} 组；复用 {reused} 组。仅列增删及证据或邻文变动；不自动统一。",
+                    *lines,
+                ]
+            )
+            + "\n"
+        )
+    if not groups:
         return ""
     return (
-        f"# 跨包一致性疑点 {len(lines)} 组；仅比较本版修改，核对实际指代，不自动统一。\n"
-        + "\n".join(lines)
+        f"# 跨包一致性疑点 {len(groups)} 组；仅比较本版修改，核对实际指代，不自动统一。\n"
+        + "\n".join(text for text, _ in groups.values())
         + "\n"
     )
 
@@ -301,12 +408,60 @@ def annotate(entries, doc, current, sources, *, changed=None):
             entries[key] += f"（{source}：{tip['quote']}→{tip['new']}）"
 
 
+def shared_reasons(before, current, changed, sources, refs):
+    """只折叠单命中、仅改理由的重复对照；不折叠新引文、变动邻文或新来源。"""
+    groups = defaultdict(list)
+    for key in sorted(changed):
+        row, edits, page = current[key]
+        old_row, prior, old_page = before[key]
+        if row != old_row or page != old_page or len(edits) != 1 or len(prior) != 1:
+            continue
+        x, (a, b), _, rule = edits[0]
+        old = prior[0][-1]
+        if edits[0][:-1] != prior[0][:-1] or old | {"note": rule["note"]} != rule:
+            continue
+        cite, sep, _ = rule["note"].partition("；")
+        if (
+            not sep
+            or not cite.startswith("原文「")
+            or cite != old["note"].partition("；")[0]
+        ):
+            continue
+        if neighborhood([key], before, sources) != neighborhood(
+            [key], current, sources
+        ):
+            continue
+        groups[rule["section"], rule["old"]].append(
+            (key, f"{reference(*key)} X{x + 1}/Y{a + 1}:{b}")
+        )
+    collapsed = set()
+    lines = []
+    for signature, group in groups.items():
+        if len(group) < 2:
+            continue
+        key = group[0][0]
+        old = before[key][1][0][-1]
+        rule = current[key][1][0][-1]
+        lines.append(
+            f"仅改理由 {refs[signature].split()[0]} {rule['section']} {rule['old']}→{rule['new']}：{old['note']} → {rule['note']}（{len(group)} 处，正文及邻文不变）"
+        )
+        for position, label in group:
+            collapsed.add(position)
+            lines.append(f"  {label}")
+    return lines, collapsed
+
+
 def delta(previous, current, sources, token, header, refs, doc):
     before = locations(previous)
     added = current.keys() - before.keys()
     removed = before.keys() - current.keys()
     changed = {k for k in before.keys() & current.keys() if before[k] != current[k]}
     header += f"\n对比 {token}：新增 {len(added)}、变动 {len(changed)}、撤销 {len(removed)} 行。"
+    tips = {(t["path"], t["line"]) for t in doc.get("tips", [])}
+    notes, collapsed = shared_reasons(before, current, changed - tips, sources, refs)
+    if notes:
+        header += "\n" + "\n".join(notes)
+        changed -= collapsed
     entries = neighborhood(added | removed | changed, current, sources)
     for key in added:
         entries[key] = "新增 " + entry(current[key], refs, detailed=True)

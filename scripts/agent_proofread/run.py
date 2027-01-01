@@ -8,7 +8,7 @@ import re
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from datetime import date as day
 from itertools import batched
 from pathlib import Path
@@ -128,7 +128,8 @@ def prepare(args):
     else:
         print("手动模式：初读后集中主审，collect D 回执… --next。")
     print("分包目标（KiB）：" + "、".join(f"{k}={v}" for k, v in budgets.items()))
-    plan_chunks.show(plan)
+    plan_chunks.describe(plan)
+    print(f"用 tasks {folder} initial 导出初读派发参数。")
 
 
 def frozen(folder, sources=None):
@@ -284,21 +285,33 @@ def publish(stage, doc):
         raise
 
 
+def verify_reasons(doc, unchanged, retain):
+    required = (
+        doc.get("retained", [])
+        + unchanged
+        + [label for label, _ in batch.reports.withdrawal_labels(doc)]
+    )
+    reasons = dict(retain)
+    if (
+        len(reasons) != len(retain)
+        or set(reasons) != set(required)
+        or any(
+            not isinstance(reason, str) or not reason.strip()
+            for reason in reasons.values()
+        )
+    ):
+        raise ValueError(
+            f"请对保留原引的意见及有意撤回的修订逐条 --retain 编号 理由，勿重复或越界：{required}"
+        )
+    return reasons
+
+
 def apply(folder, token, retain=(), audit_token=None, late=None):
     doc = approved(folder, token)
     plan = frozen(folder)
     full = plan["workflow"]["mode"] == "full"
     _, unchanged = audit.verify_round(folder, doc, audit_token, late, require=full)
-    required = doc.get("retained", []) + unchanged
-    reasons = dict(retain)
-    if (
-        len(reasons) != len(retain)
-        or set(reasons) != set(required)
-        or any(not reason.strip() for reason in reasons.values())
-    ):
-        raise ValueError(
-            f"请对保留原引的意见逐条 --retain 编号 理由，勿重复或越界：{required}"
-        )
+    reasons = verify_reasons(doc, unchanged, retain)
     if doc["base"] != plan["base"] or doc["code"] != jp_align.vol_code(plan["vol"]):
         raise ValueError("预览不属于本轮")
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -389,13 +402,17 @@ def stats(folder):
     workers, unchanged = audit.verify_round(
         folder, doc, applied.get("audit"), applied.get("recheck")
     )
+    verify_reasons(doc, unchanged, applied.get("retain", {}))
     preflight = {}
     if "audit_route" in doc:
         issues = json.loads((folder / "audit/accepted.json").read_bytes())["issues"]
+        first = audit.comparison(folder, doc, "audit")
+        sent = (
+            audit.comparison(folder, doc, "recheck") if applied.get("recheck") else None
+        )
         preflight = {
-            **batch.reports.revision_stats(
-                audit.comparison(folder, doc, "audit"), doc, issues
-            ),
+            **batch.reports.revision_stats(first, doc, issues),
+            **audit.review_stats(folder, first, sent, doc),
             "audit_retained": sum(i.startswith("V") for i in unchanged),
             "recheck_retained": sum(i.startswith("R") for i in unchanged),
             "audit_proposed": sum("new" in t for t in issues),
@@ -421,6 +438,7 @@ def stats(folder):
         "fingerprint": sha(raw),
         "program": Path(__file__).relative_to(ROOT).as_posix(),
         "actions": {
+            "tasks": {},
             "collect": {},
             "pack": {},
             "seal": {},
@@ -446,6 +464,8 @@ def stats(folder):
                 "--rules",
                 "--contrast",
                 "--scope",
+                "--outside",
+                "--consistency",
                 "--reports",
                 "--rows",
                 "--at",
@@ -563,13 +583,14 @@ def finish(folder, models, do_commit, *, full=False):
     token = applied["approval"]
     doc = approved(folder, token)
     plan = json.loads((folder / "plan.json").read_bytes())
-    workers, _ = audit.verify_round(
+    workers, unchanged = audit.verify_round(
         folder,
         doc,
         applied.get("audit"),
         applied.get("recheck"),
         require=plan["workflow"]["mode"] == "full",
     )
+    verify_reasons(doc, unchanged, applied.get("retain", {}))
     base = doc["base"]
     code = doc["code"]
     models = list(dict.fromkeys(models + doc["models"] + [r["model"] for r in workers]))
@@ -753,7 +774,7 @@ def has_query(args):
 
 
 def has_scan(args):
-    return bool(args.scan or args.tally or args.rows or args.at)
+    return bool(args.scan or args.tally or args.rows or args.at or args.consistency)
 
 
 def read_stage(args, folder, plan, sources):
@@ -773,6 +794,15 @@ def read_stage(args, folder, plan, sources):
         used = 0
         if args.reports:
             used = review.recall(folder, args.reports, args.around)
+        if args.consistency:
+            token = sha((folder / "preview.json").read_bytes())
+            hints = (
+                batch.reports.consistency(approved(folder, token))
+                or "无跨包一致性疑点\n"
+            )
+            used += review.deliver_recall(
+                folder, f"# 预览 {token}\n{hints}", review.INLINE_BYTES - used
+            )
         if args.at:
             text = final_review.at(folder, plan, sources, args.at, edited)
             used += review.deliver_recall(folder, text, review.INLINE_BYTES - used)
@@ -803,8 +833,8 @@ def read_stage(args, folder, plan, sources):
                 vol=None if args.all_volumes else plan["vol"],
                 rules=args.rules,
                 scopes=args.scope,
-                claim_volume=plan["vol"]
-                if args.stage == "lookup" and args.claim is not None
+                outside_volume=plan["vol"]
+                if args.stage == "lookup" and (args.claim is not None or args.outside)
                 else None,
                 budget=review.INLINE_BYTES - used,
             )
@@ -833,6 +863,45 @@ def read_stage(args, folder, plan, sources):
     return query()
 
 
+def task_wave(args, folder, plan, sources):
+    """只从验过的原计划选任务。未收齐不代表未派发，在途槽位由调用者排除。"""
+    phase = args.phase
+    done = set()
+    if phase == "initial":
+        jobs = plan["tasks"]
+        done = set(review.accepted_tasks(folder, plan, partial=True))
+    elif phase == "packs":
+        root = folder / "packs"
+        if (root / "received.json").exists():
+            raise ValueError("编辑回执已经收齐，不再派发")
+        if not root.is_dir():
+            raise ValueError("须先 pack")
+        _, _, parts, data = packs.layout(folder, plan)
+        for part in parts.values():
+            part.verify(root)
+        jobs = json.loads(data).get("tasks", [])
+    else:
+        token = sha((folder / "preview.json").read_bytes())
+        manifest, packets, _ = audit.assignments(
+            folder, plan, sources, approved(folder, token), token, phase
+        )
+        audit.verify_packets(folder / phase, packets)
+        jobs = manifest["tasks"]
+    slots = args.slots or args.exclude or []
+    selected = set(slots)
+    if (
+        len(selected) != len(slots)
+        or any(not 1 <= n <= len(jobs) for n in slots)
+        or (args.limit is not None and args.limit < 1)
+    ):
+        raise ValueError(f"波次下标重复、越界或上限无效（计划共 {len(jobs)} 项）")
+    if args.slots and selected & done:
+        raise ValueError(f"波次包含已验收任务：{sorted(selected & done)}")
+    if not args.slots:
+        selected = set(range(1, len(jobs) + 1)) - selected - done
+    return [jobs[i - 1] for i in sorted(selected)[: args.limit]]
+
+
 @contextmanager
 def stage_result(folder, name, fingerprint):
     """记录实际执行的阶段；合并命令仍只有一个外部工具窗口。"""
@@ -843,8 +912,8 @@ def stage_result(folder, name, fingerprint):
         status = "ok"
     finally:
         elapsed = (perf_counter_ns() - start) // 1_000_000
-        # 只读查询的标准输出可直接与保存的查询正文对拍。
-        stream = sys.stderr if name in ("context", "lookup") else sys.stdout
+        # 不把阶段标记混入可直接使用的查询正文或派发 JSON。
+        stream = sys.stderr if name in ("context", "lookup", "tasks") else sys.stdout
         print(
             f"@stage {folder.name} {name} {status} {elapsed} {fingerprint}",
             file=stream,
@@ -867,6 +936,22 @@ def main():
     prep.add_argument(
         "--line-chars", type=int, help="初读工具的单行字符上限，超长对照正文无损折行"
     )
+    wave = stages.add_parser(
+        "tasks", help="校验冻结计划并导出一波原始派发 JSON，不启动任务"
+    )
+    wave.add_argument("folder", type=Path)
+    wave.add_argument("phase", choices=("initial", "packs", *audit.ROLES))
+    selection = wave.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--slots",
+        type=int,
+        nargs="+",
+        help="仅取指定任务下标（1 起，不是包号），按计划顺序",
+    )
+    selection.add_argument(
+        "--exclude", type=int, nargs="+", help="排除已派或在途的原计划下标"
+    )
+    wave.add_argument("--limit", type=int, help="筛选后最多取几项")
     for key, label in (
         ("review", "常规审读"),
         ("sweep", "包外补漏"),
@@ -951,6 +1036,7 @@ def main():
                 tally=[],
                 rows=[],
                 at=[],
+                consistency=False,
             )
             cmd.add_argument(
                 "--around",
@@ -1099,10 +1185,21 @@ def main():
                 help="确认已审批号或 query-*.md 文件名；不推断采纳",
             )
         elif stage == "lookup":
-            cmd.add_argument(
+            scopes = cmd.add_mutually_exclusive_group()
+            scopes.add_argument(
                 "--claim",
                 type=int,
                 help="写者包号：认领 --scope 跨卷扩查；不影响本地裁决",
+            )
+            scopes.add_argument(
+                "--outside",
+                action="store_true",
+                help="一次附查 --scope 所有卷外落点及邻文，按位置合并，不认领",
+            )
+            cmd.add_argument(
+                "--consistency",
+                action="store_true",
+                help="完整展开当前已核验预览的跨包一致性疑点",
             )
             cmd.add_argument(
                 "words", nargs="*", help="本轮已索引的中文引文、词或日文锚点"
@@ -1132,7 +1229,7 @@ def main():
                 action="append",
                 default=[],
                 metavar=("编号", "理由"),
-                help="终稿仍含复核、预查或增量终审所引片段，逐条说明理由",
+                help="终稿保留原引或有意撤回既有修订（W 编号），逐条说明理由",
             )
             cmd.add_argument(
                 "--approve", required=True, help="已审 preview.json 的 SHA-256"
@@ -1198,9 +1295,11 @@ def main():
     if args.stage in reading and args.all_volumes and args.find is None:
         p.error("--all-volumes 须与 --find 同用")
     if args.stage == "lookup":
+        if args.outside and not args.scope:
+            p.error("--outside 须与 --scope 同用")
         if not (has_query(args) or args.reports or has_scan(args)):
             p.error(
-                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--at、--rows、--scan 或 --tally"
+                "lookup 需要查询词、--contrast、--context、--find、--rules、--scope、--reports、--at、--consistency、--rows、--scan 或 --tally"
             )
         if args.claim is not None and has_scan(args):
             p.error("--claim 不可与终审回查同用")
@@ -1219,7 +1318,7 @@ def main():
             if (
                 (folder / "packs").exists()
                 and not (folder / "joined.json").exists()
-                and args.stage not in ("pack", "seal", "join")
+                and args.stage not in ("pack", "seal", "join", "tasks")
                 and (args.stage not in ("context", "lookup") or has_scan(args))
             ):
                 raise ValueError("编辑包尚未归并，请逐包 seal 后 join")
@@ -1231,6 +1330,14 @@ def main():
                 return finish(folder, args.model, args.commit, full=args.full)
             sources = review.Sources()
             plan = frozen(folder, sources)
+            if args.stage == "tasks":
+                with redirect_stdout(sys.stderr):
+                    jobs = task_wave(args, folder, plan, sources)
+                lines = (
+                    json.dumps(job, ensure_ascii=False, separators=(",", ":"))
+                    for job in jobs
+                )
+                return print('{"tasks":[\n' + ",\n".join(lines) + "\n]}")
             if args.stage == "pages":
                 files = batch.scan_materials(
                     folder, plan, {args.report}, None, sys.stdout

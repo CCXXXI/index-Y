@@ -51,7 +51,7 @@ def run(root, *args, error=None):
         assert result.returncode and error in log, log
     else:
         assert not result.returncode, log
-        if args[0] in ("context", "lookup"):
+        if args[0] in ("context", "lookup", "tasks"):
             assert f"@stage {Path(args[1]).name} {args[0]} ok " in result.stderr
             return result.stdout
     return log

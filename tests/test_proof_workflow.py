@@ -32,6 +32,8 @@ def test_complete_by_default(project):
     assert plan["batch_kib"] == {"review": 20, "sweep": 24, "audit": 64}
     assert plan["workflow"] == {"mode": "full", "routes": ["writer", "deep"]}
     assert "完整并行" in log and all(t["option"] == "writer" for t in plan["tasks"])
+    first_wave = rt.run(project, "tasks", folder, "initial", "--limit", "1")
+    assert json.loads(first_wave) == {"tasks": plan["tasks"][:1]}
     # 改本机配置不能改变已经派出的计划，缺、错路由不按初读默认值接收。
     routes(project, "other another")
     records = rt.receipts(folder)
@@ -45,6 +47,11 @@ def test_complete_by_default(project):
         rt.dump(path, [dict(records[0], task=task)])
         rt.run(project, "collect", folder, path, error="路由")
         assert not (folder / "accepted.json").exists()
+    rt.dump(path, records[:1])
+    rt.run(project, "collect", folder, path, error="缺块")
+    remaining = rt.run(project, "tasks", folder, "initial")
+    assert json.loads(remaining) == {"tasks": plan["tasks"][1:]}
+    rt.run(project, "tasks", folder, "initial", "--slots", "1", error="已验收")
     rt.dump(path, records)
     result = rt.run(project, "collect", folder, path)
     assert "pack " in result and "check D --done" not in result
@@ -80,6 +87,9 @@ def test_complete_by_default(project):
     audit = folder / "audit"
     [job] = json.loads(rt.text(audit, "plan.json"))["tasks"]
     assert job["option"] == "deep"
+    wave = rt.run(project, "tasks", folder, "audit")
+    assert json.loads(wave) == {"tasks": [job]}
+    assert "output_schema" in job
     first = rt.text(folder, "preview.json")
     token = rt.sha(first)
     apply = ("apply", folder, "--approve", token)
@@ -87,6 +97,7 @@ def test_complete_by_default(project):
     rt.run(project, *apply, error="预查")
     assert not (folder / "applied.json").exists()
     deliver(project, folder, audit)
+    rt.run(project, "tasks", folder, "audit", error="已经收齐")
     rt.run(project, *apply, error="预查")
     # 即使重算了损坏的预览指纹，也不能把缺少复核或预查的版本当成完整轮次。
     for field in ("editors", "audit_route"):

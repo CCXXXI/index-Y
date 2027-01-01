@@ -217,7 +217,14 @@ def test_preflight_requires_original_reads_and_final_arbitration(copy_repo, tmp_
     assert initial != final
     assert f"--approve {final} --audit {token}" in instructions
     rt.run(root, "apply", folder, "--approve", final, "--audit", "0" * 64, error="预查")
-    rt.run(root, "apply", folder, "--approve", final, "--audit", token)
+    args = ("apply", folder, "--approve", final, "--audit", token)
+    rt.run(root, *args, error="W4")
+    assert not (folder / "applied.json").exists()
+    rt.run(
+        root,
+        *args,
+        *(s for n in range(1, 5) for s in ("--retain", f"W{n}", "重审后保留原译")),
+    )
     spec = json.loads(rt.run(root, "stats", folder))
     assert spec["artifact"]["editors"][-1]["id"] == "audit1"
     assert "inspector" in rt.run(root, "finish", folder, "--model", "reviewer")
