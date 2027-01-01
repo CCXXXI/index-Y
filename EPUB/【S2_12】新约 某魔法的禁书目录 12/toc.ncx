@@ -37,7 +37,7 @@
     </navPoint>
     <navPoint id="num_5" playOrder="5">
       <navLabel>
-        <text>第一章 包子与类钻高塔 to_the_DIANOID.</text>
+        <text>第一章 包子与钻石 to_the_DIANOID.</text>
       </navLabel>
       <content src="OEBPS/Text/S2_12-02_Chapter1.xhtml"/>
       <navPoint id="num_6" playOrder="6">
